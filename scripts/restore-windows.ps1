@@ -1,4 +1,4 @@
-﻿# Script de emergencia 100% seguro: restaura la barra de tareas, estado AppBar, WorkArea, Explorador y plan de energía.
+﻿# Script de restauración 100% seguro: restaura la barra de tareas, AppBar, WorkArea, asociaciones del Explorador y Registro de Windows.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type @"
 using System;
@@ -15,6 +15,7 @@ public class WinRestore {
     [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("shell32.dll")] public static extern uint SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
     [DllImport("user32.dll", SetLastError = true)] public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref RECT pvParam, uint fWinIni);
+    [DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
 }
 "@
 
@@ -41,9 +42,53 @@ $rc = New-Object WinRestore+RECT
 $rc.Left = 0; $rc.Top = 0; $rc.Right = $b.Width; $rc.Bottom = $b.Height - 48
 [void][WinRestore]::SystemParametersInfo(0x002F, 0, [ref]$rc, 0x0002)
 
+# Limpieza completa del Explorador, Directory\shell, ProgIDs y asociaciones de AuraOS
 Remove-Item "HKCU:\Software\Classes\Directory\shell\open_aurafiles" -Recurse -Force -ErrorAction SilentlyContinue
-Remove-ItemProperty "HKCU:\Software\Classes\Directory\shell" -Name "(default)" -ErrorAction SilentlyContinue
+$dirShell = Get-ItemProperty "HKCU:\Software\Classes\Directory\shell" -ErrorAction SilentlyContinue
+if ($dirShell -and $dirShell.'(default)' -eq 'open_aurafiles') {
+    Remove-ItemProperty "HKCU:\Software\Classes\Directory\shell" -Name "(default)" -ErrorAction SilentlyContinue
+}
+$dirShellKey = Get-Item "HKCU:\Software\Classes\Directory\shell" -ErrorAction SilentlyContinue
+if ($dirShellKey -and $dirShellKey.SubKeyCount -eq 0 -and $dirShellKey.ValueCount -eq 0) {
+    Remove-Item "HKCU:\Software\Classes\Directory\shell" -Force -ErrorAction SilentlyContinue
+}
 Remove-Item "HKCU:\Software\Classes\Directory\Background\shell\open_aurafiles" -Recurse -Force -ErrorAction SilentlyContinue
 
-& powercfg /setactive 381b4222-f694-41f0-9685-ff5bb260df2e 2>$null
-Write-Host "Barra de tareas, posición, WorkArea, Explorador de Windows y plan de energía restaurados correctamente." -ForegroundColor Green
+foreach ($pidName in @("AuraOS.PDF", "AuraOS.Photos", "AuraOS.Player", "AuraOS.Notes", "AuraOS.Beats")) {
+    Remove-Item "HKCU:\Software\Classes\$pidName" -Recurse -Force -ErrorAction SilentlyContinue
+}
+$allExts = @(
+    ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ico",
+    ".mp4", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".mp3", ".wav", ".flac", ".ogg",
+    ".txt", ".md", ".json", ".log", ".ini", ".cfg", ".toml", ".yaml", ".ps1", ".flp", ".lsp"
+)
+foreach ($ext in $allExts) {
+    Remove-Item "HKCU:\Software\Classes\SystemFileAssociations\$ext\shell\open_auraos" -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($owp in @(
+        "HKCU:\Software\Classes\$ext\OpenWithProgids",
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$ext\OpenWithProgids"
+    )) {
+        $props = Get-ItemProperty $owp -ErrorAction SilentlyContinue
+        if ($props) {
+            $props.PSObject.Properties | Where-Object { $_.Name -like "AuraOS.*" } | ForEach-Object {
+                Remove-ItemProperty $owp -Name $_.Name -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+$muiPath = "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache"
+$mui = Get-ItemProperty $muiPath -ErrorAction SilentlyContinue
+if ($mui) {
+    $mui.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' -and $_.Name -like '*Aura*' } | ForEach-Object {
+        Remove-ItemProperty $muiPath -Name $_.Name -ErrorAction SilentlyContinue
+    }
+}
+
+Remove-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "AuraShell" -ErrorAction SilentlyContinue
+Remove-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" -Name "AuraShell" -ErrorAction SilentlyContinue
+Remove-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize" -Name "StartupDelayInMSec" -ErrorAction SilentlyContinue
+Remove-Item "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AuraShell" -Recurse -Force -ErrorAction SilentlyContinue
+
+try { [WinRestore]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero) } catch {}
+Write-Host "Barra de tareas, WorkArea, Explorador de Windows y asociaciones restaurados por completo." -ForegroundColor Green

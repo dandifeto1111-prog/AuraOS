@@ -74,7 +74,7 @@ pub fn render_power_menu(ctx: &mut DrawCtx<'_>, state: &AppState, hits: &mut Vec
             theme::CORAL,
             Action::PowerShutdownConfirm,
         ),
-        ("pwr_restore", "Restaurar Windows", "Salir de AuraOS (Ctrl+Alt+W)", VectorIcon::Refresh, theme::TEXT_SECONDARY, Action::RestoreWindowsAndExit),
+        ("pwr_restore", "Restaurar Windows", "Desinstalar AuraOS y volver a Windows", VectorIcon::Refresh, theme::TEXT_SECONDARY, Action::RestoreWindowsAndExit),
     ];
 
     for (idx, (id, title, sub, icon, accent, action)) in rows.into_iter().enumerate() {

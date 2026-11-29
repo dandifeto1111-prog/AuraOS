@@ -323,8 +323,11 @@ impl GpuEngine {
             match rx.try_recv() {
                 Ok(resp) => {
                     self.pending_keys.remove(&resp.key);
-                    if self.decoded_cache.len() > 640 {
-                        self.decoded_cache.clear();
+                    if self.decoded_cache.len() > 160 {
+                        self.decoded_cache.retain(|k, _| k.starts_with("ico:"));
+                        if self.decoded_cache.len() > 160 {
+                            self.decoded_cache.clear();
+                        }
                     }
                     self.decoded_cache.insert(resp.key, resp.data);
                     got_any = true;
@@ -1522,7 +1525,7 @@ impl<'a> DrawCtx<'a> {
         }
         let key = format!("ico:{}", path.to_lowercase());
         if !self.bmp_cache.contains_key(&key) {
-            if self.bmp_cache.len() > 600 {
+            if self.bmp_cache.len() > 180 {
                 self.bmp_cache.clear();
             }
             if self.gpu.asset_tx.is_some() {
@@ -1573,7 +1576,7 @@ impl<'a> DrawCtx<'a> {
         }
         let key = format!("img:{}", path.to_lowercase());
         if !self.bmp_cache.contains_key(&key) {
-            if self.bmp_cache.len() > 600 {
+            if self.bmp_cache.len() > 180 {
                 self.bmp_cache.clear();
             }
             if self.gpu.asset_tx.is_some() {

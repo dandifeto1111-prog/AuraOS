@@ -5,10 +5,13 @@
 //! - Open Windows tracker, native File Picker, .lnk resolver, Power actions
 
 use crate::models::{KeyboardLayoutEntry, RunningWindow};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, MAX_PATH, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -364,10 +367,177 @@ pub fn restore_windows_safely() {
     set_keep_awake(false);
     crate::window_styler::restore_all_styled_windows();
     unregister_top_appbar();
-    if TASKBAR_HIDDEN_BY_US.load(Ordering::Relaxed) {
-        set_taskbar_visibility(true);
-        let (sw, sh) = screen_size();
-        set_work_area(0, 0, sw, sh - 48);
+    set_taskbar_visibility(true);
+    let (sw, sh) = screen_size();
+    set_work_area(0, 0, sw, sh - 48);
+}
+
+fn delete_hkcu_aura_owp(subkey: &str) {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+        KEY_READ, KEY_SET_VALUE,
+    };
+    let sk = to_wide(subkey);
+    let mut hk = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sk.as_ptr()), 0, KEY_READ | KEY_SET_VALUE, &mut hk).is_err() {
+            return;
+        }
+        let mut to_del: Vec<String> = Vec::new();
+        let mut idx = 0u32;
+        loop {
+            let mut nbuf = [0u16; 256];
+            let mut nlen = nbuf.len() as u32;
+            if RegEnumValueW(hk, idx, PWSTR(nbuf.as_mut_ptr()), &mut nlen, None, None, None, None).is_err() {
+                break;
+            }
+            let name = String::from_utf16_lossy(&nbuf[..nlen as usize]);
+            if name.starts_with("AuraOS.") || name.to_lowercase().contains("aura") {
+                to_del.push(name);
+            }
+            idx += 1;
+            if idx > 256 {
+                break;
+            }
+        }
+        for name in to_del {
+            let wn = to_wide(&name);
+            let _ = RegDeleteValueW(hk, PCWSTR(wn.as_ptr()));
+        }
+        let _ = RegCloseKey(hk);
+    }
+}
+
+fn clean_aura_registry_complete() {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
+        RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE,
+    };
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(to_wide(r"Software\Classes\Directory\shell\open_aurafiles").as_ptr()));
+        let mut hk_dir = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(to_wide(r"Software\Classes\Directory\shell").as_ptr()),
+            0,
+            KEY_READ | KEY_SET_VALUE,
+            &mut hk_dir,
+        )
+        .is_ok()
+        {
+            let mut vtype = REG_VALUE_TYPE::default();
+            let mut buf = [0u16; 128];
+            let mut sz = (buf.len() * 2) as u32;
+            if RegQueryValueExW(hk_dir, PCWSTR::null(), None, Some(&mut vtype), Some(buf.as_mut_ptr() as *mut u8), Some(&mut sz)).is_ok()
+                && vtype == REG_SZ
+            {
+                let cur = from_wide(&buf);
+                if cur.eq_ignore_ascii_case("open_aurafiles") {
+                    let _ = RegDeleteValueW(hk_dir, PCWSTR::null());
+                }
+            }
+            let _ = RegCloseKey(hk_dir);
+        }
+        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(to_wide(r"Software\Classes\Directory\shell").as_ptr()));
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(to_wide(r"Software\Classes\Directory\Background\shell\open_aurafiles").as_ptr()));
+
+        for prog in ["AuraOS.PDF", "AuraOS.Photos", "AuraOS.Player", "AuraOS.Notes", "AuraOS.Beats"] {
+            let k = format!(r"Software\Classes\{}", prog);
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(to_wide(&k).as_ptr()));
+        }
+
+        let exts = [
+            ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ico",
+            ".mp4", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".mp3", ".wav", ".flac", ".ogg",
+            ".txt", ".md", ".json", ".log", ".ini", ".cfg", ".toml", ".yaml", ".ps1", ".flp", ".lsp",
+        ];
+        for ext in exts {
+            let sfa = format!(r"Software\Classes\SystemFileAssociations\{}\shell\open_auraos", ext);
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(to_wide(&sfa).as_ptr()));
+            delete_hkcu_aura_owp(&format!(r"Software\Classes\{}\OpenWithProgids", ext));
+            delete_hkcu_aura_owp(&format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{}\OpenWithProgids", ext));
+        }
+
+        delete_hkcu_aura_owp(r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache");
+
+        for (sub, val) in [
+            (r"Software\Microsoft\Windows\CurrentVersion\Run", "AuraShell"),
+            (r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", "AuraShell"),
+            (r"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec"),
+        ] {
+            let mut hk = HKEY::default();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(to_wide(sub).as_ptr()), 0, KEY_SET_VALUE, &mut hk).is_ok() {
+                let _ = RegDeleteValueW(hk, PCWSTR(to_wide(val).as_ptr()));
+                let _ = RegCloseKey(hk);
+            }
+        }
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(to_wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AuraShell").as_ptr()));
+
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+}
+
+/// Complete, zero-trace uninstall triggered from "Restaurar Windows":
+/// restores taskbar/WorkArea/DWM/shortcuts/file associations and triggers AuraShell-Setup --uninstall-silent!
+pub fn perform_complete_uninstall_and_restore() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    restore_windows_safely();
+    clean_aura_registry_complete();
+
+    // Remove Desktop / OneDrive Desktop / Startup / Start Menu shortcuts immediately
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        for rel in ["Desktop\\AuraShell.lnk", "Desktop\\AuraFiles.lnk", "OneDrive\\Desktop\\AuraShell.lnk", "OneDrive\\Desktop\\AuraFiles.lnk"] {
+            let p = Path::new(&up).join(rel);
+            if p.exists() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    if let Ok(ad) = std::env::var("APPDATA") {
+        let st_lnk = Path::new(&ad).join(r"Microsoft\Windows\Start Menu\Programs\Startup\AuraShell.lnk");
+        if st_lnk.exists() {
+            let _ = std::fs::remove_file(&st_lnk);
+        }
+        let sm_dir = Path::new(&ad).join(r"Microsoft\Windows\Start Menu\Programs\AuraShell");
+        if sm_dir.exists() {
+            let _ = std::fs::remove_dir_all(&sm_dir);
+        }
+    }
+
+    // Ensure stock Windows Explorer is running
+    let _ = std::process::Command::new("tasklist.exe")
+        .args(["/FI", "IMAGENAME eq explorer.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).to_lowercase();
+            if !s.contains("explorer.exe") {
+                let _ = std::process::Command::new("explorer.exe").spawn();
+            }
+        });
+
+    let inst_dir = crate::models::app_data_dir();
+    let setup = inst_dir.join("AuraShell-Setup.exe");
+    if setup.exists() {
+        let _ = std::process::Command::new(&setup)
+            .arg("--uninstall-silent")
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    } else if inst_dir.exists() {
+        let dir_str = inst_dir.to_string_lossy().replace('"', "");
+        let cmd_str = format!(
+            "ping 127.0.0.1 -n 3 >nul & taskkill /F /IM AuraWallpaper.exe /IM AuraSettings.exe /IM AuraFiles.exe /IM AuraTasks.exe /IM AuraPDF.exe /IM AuraPhotos.exe /IM AuraPlayer.exe /IM AuraNotes.exe /IM AuraShot.exe /IM AuraLock.exe >nul 2>&1 & rmdir /s /q \"{}\"",
+            dir_str
+        );
+        let _ = std::process::Command::new("cmd.exe")
+            .args(["/C", &cmd_str])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
     }
 }
 
@@ -460,6 +630,34 @@ pub fn get_process_info(pid: u32) -> (String, String) {
     if pid == 0 {
         return (String::new(), String::new());
     }
+    static PROC_CACHE: Mutex<Option<HashMap<u32, (String, String, Instant)>>> = Mutex::new(None);
+    let now = Instant::now();
+    if let Ok(g) = PROC_CACHE.lock() {
+        if let Some(map) = g.as_ref() {
+            if let Some((name, path, at)) = map.get(&pid) {
+                if now.duration_since(*at).as_secs() < 15 {
+                    return (name.clone(), path.clone());
+                }
+            }
+        }
+    }
+    let res = query_process_info_uncached(pid);
+    if !res.0.is_empty() {
+        if let Ok(mut g) = PROC_CACHE.lock() {
+            let map = g.get_or_insert_with(HashMap::new);
+            if map.len() > 256 {
+                map.retain(|_, (_, _, at)| now.duration_since(*at).as_secs() < 15);
+                if map.len() > 256 {
+                    map.clear();
+                }
+            }
+            map.insert(pid, (res.0.clone(), res.1.clone(), now));
+        }
+    }
+    res
+}
+
+fn query_process_info_uncached(pid: u32) -> (String, String) {
     unsafe {
         // Primary: PROCESS_QUERY_LIMITED_INFORMATION + QueryFullProcessImageNameW works on sandboxed
         // Edge/Chrome audio processes, Store UWP apps (Spotify/WhatsApp), and anti-cheat games!
@@ -1538,36 +1736,40 @@ pub fn is_daw_project_ext(ext: &str) -> bool {
 
 pub fn resolve_aurabeats_path() -> Option<std::path::PathBuf> {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let p = Path::new(&local).join("AuraBeats").join("AuraBeats.exe");
-        if p.exists() {
-            return Some(p);
+        for cand in [
+            Path::new(&local).join("AuraBeats").join("AuraBeats.exe"),
+            Path::new(&local).join("AuraShell").join("AuraBeats").join("AuraBeats.exe"),
+        ] {
+            if cand.exists() {
+                return Some(cand);
+            }
         }
     }
     if let Some(p) = resolve_aura_app_path("AuraBeats.exe") {
         return Some(p);
     }
-    let dev = std::path::PathBuf::from(
-        r"C:\Users\danil\.gemini\antigravity\scratch\AuraBeats\target\release\AuraBeats.exe",
-    );
-    if dev.exists() {
-        return Some(dev);
+    for dev in [
+        r"D:\AuraBeats\target\release\AuraBeats.exe",
+        r"D:\AuraBeats\target\release\lemonstudio.exe",
+    ] {
+        let p = std::path::PathBuf::from(dev);
+        if p.exists() {
+            return Some(p);
+        }
     }
     None
 }
 
 pub fn resolve_aurabeats_icon_path() -> Option<std::path::PathBuf> {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let p1 = Path::new(&local).join("AuraBeats").join("AuraBeats_256.png");
-        if p1.exists() {
-            return Some(p1);
-        }
-        let p2 = Path::new(&local)
-            .join("AuraShell")
-            .join("assets")
-            .join("icons")
-            .join("AuraBeats_256.png");
-        if p2.exists() {
-            return Some(p2);
+        for cand in [
+            Path::new(&local).join("AuraBeats").join("AuraBeats_256.png"),
+            Path::new(&local).join("AuraShell").join("AuraBeats_256.png"),
+            Path::new(&local).join("AuraShell").join("assets").join("icons").join("AuraBeats_256.png"),
+        ] {
+            if cand.exists() {
+                return Some(cand);
+            }
         }
     }
     if let Ok(cur) = std::env::current_exe() {
@@ -1582,9 +1784,7 @@ pub fn resolve_aurabeats_icon_path() -> Option<std::path::PathBuf> {
             }
         }
     }
-    let dev = std::path::PathBuf::from(
-        r"C:\Users\danil\.gemini\antigravity\scratch\AuraOS-Rust\assets\icons\AuraBeats_256.png",
-    );
+    let dev = std::path::PathBuf::from(r"D:\AURAOS\assets\icons\AuraBeats_256.png");
     if dev.exists() {
         return Some(dev);
     }
@@ -1592,16 +1792,117 @@ pub fn resolve_aurabeats_icon_path() -> Option<std::path::PathBuf> {
 }
 
 pub fn launch_aurabeats(project_file: Option<&str>) -> bool {
-    let Some(exe) = resolve_aurabeats_path() else {
-        return false;
-    };
-    let mut cmd = std::process::Command::new(&exe);
-    if let Some(f) = project_file {
-        if !f.trim().is_empty() {
-            cmd.arg(f);
+    if let Some(exe) = resolve_aurabeats_path() {
+        let mut cmd = std::process::Command::new(&exe);
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
+        if let Some(f) = project_file {
+            if !f.trim().is_empty() {
+                cmd.arg(f);
+            }
+        }
+        return cmd.spawn().is_ok();
+    }
+    if project_file.is_none() {
+        let setup = crate::models::app_data_dir().join("AuraShell-Setup.exe");
+        if setup.exists() {
+            let _ = std::process::Command::new(&setup).arg("--install-aurabeats").spawn();
         }
     }
-    cmd.spawn().is_ok()
+    false
+}
+
+pub fn resolve_artcraft_path() -> Option<std::path::PathBuf> {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let ac_dir = Path::new(&local).join("ArtCraft");
+        for name in ["artcraft-launcher.exe", "ArtCraft Launcher.exe", "ArtCraft.exe"] {
+            let p = ac_dir.join(name);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(&ac_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let sub_exe = p.join("artcraft-launcher.exe");
+                    if sub_exe.exists() {
+                        return Some(sub_exe);
+                    }
+                }
+            }
+        }
+        for rel in [
+            r"Programs\ArtCraft Launcher\artcraft-launcher.exe",
+            r"Programs\ArtCraft Launcher\ArtCraft Launcher.exe",
+            r"Programs\ArtCraft\artcraft-launcher.exe",
+        ] {
+            let p = Path::new(&local).join(rel);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    for pf in [
+        r"C:\Program Files\ArtCraft Launcher\artcraft-launcher.exe",
+        r"C:\Program Files\ArtCraft Launcher\ArtCraft Launcher.exe",
+        r"C:\Program Files\ArtCraft\artcraft-launcher.exe",
+    ] {
+        let p = std::path::PathBuf::from(pf);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn resolve_artcraft_icon_path() -> Option<std::path::PathBuf> {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        for cand in [
+            Path::new(&local).join("ArtCraft").join("ArtCraft_256.png"),
+            Path::new(&local).join("AuraShell").join("ArtCraft_256.png"),
+            Path::new(&local).join("AuraShell").join("assets").join("icons").join("ArtCraft_256.png"),
+        ] {
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let p1 = dir.join("ArtCraft_256.png");
+            if p1.exists() {
+                return Some(p1);
+            }
+            let p2 = dir.join("assets").join("icons").join("ArtCraft_256.png");
+            if p2.exists() {
+                return Some(p2);
+            }
+        }
+    }
+    let dev = std::path::PathBuf::from(r"D:\AURAOS\assets\icons\ArtCraft_256.png");
+    if dev.exists() {
+        return Some(dev);
+    }
+    None
+}
+
+pub fn launch_artcraft() -> bool {
+    if let Some(exe) = resolve_artcraft_path() {
+        let mut cmd = std::process::Command::new(&exe);
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
+        return cmd.spawn().is_ok();
+    }
+    let setup = crate::models::app_data_dir().join("AuraShell-Setup.exe");
+    if setup.exists() {
+        let _ = std::process::Command::new(&setup).arg("--install-artcraft").spawn();
+    } else {
+        launch_target("https://getartcraft.com/", "");
+    }
+    false
 }
 
 pub fn count_aurabeats_plugins() -> usize {

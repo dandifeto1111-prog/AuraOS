@@ -454,14 +454,32 @@ pub fn scan_all_apps(custom: &CustomItemsStore) -> Vec<AppEntry> {
         }
     }
 
-    // Always register AuraBeats DAW (Aura Studio) when installed so it appears in Launchpad & Spotlight!
+    // Always register AuraBeats DAW & ArtCraft Suite (Aura Studio) when installed!
     if let Some(p) = crate::win32_shell::resolve_aurabeats_path() {
         let p_str = p.to_string_lossy().to_string();
         if seen.insert("aurabeats daw".to_string()) {
             apps.push(AppEntry {
                 name: "AuraBeats DAW".to_string(),
                 target: p_str.clone(),
-                icon_path: p_str,
+                icon_path: crate::win32_shell::resolve_aurabeats_icon_path()
+                    .map(|ic| ic.to_string_lossy().to_string())
+                    .unwrap_or(p_str),
+                category: "Studio".to_string(),
+                is_web: false,
+                is_custom: false,
+                custom_id: None,
+            });
+        }
+    }
+    if let Some(p) = crate::win32_shell::resolve_artcraft_path() {
+        let p_str = p.to_string_lossy().to_string();
+        if seen.insert("artcraft suite".to_string()) {
+            apps.push(AppEntry {
+                name: "ArtCraft Suite".to_string(),
+                target: p_str.clone(),
+                icon_path: crate::win32_shell::resolve_artcraft_icon_path()
+                    .map(|ic| ic.to_string_lossy().to_string())
+                    .unwrap_or(p_str),
                 category: "Studio".to_string(),
                 is_web: false,
                 is_custom: false,

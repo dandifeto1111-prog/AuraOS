@@ -196,24 +196,26 @@ fn check_remote_manifest_update(url: &str) -> Option<UpdateInfo> {
     })
 }
 
-/// Spawns a silent background update watcher (checks 6s after start, then every 45s)
+/// Spawns a silent background update watcher (checks 8s after start, local dev every 60s, remote every 5 min)
 pub fn spawn_update_watcher(settings: ShellSettings) -> Receiver<UpdateInfo> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(6));
+        std::thread::sleep(Duration::from_secs(8));
+        let mut tick = 0u32;
         loop {
             if let Some(upd) = check_local_source_update() {
                 if tx.send(upd).is_err() {
                     break;
                 }
-            } else if !settings.update_manifest_url.trim().is_empty() {
+            } else if tick % 5 == 0 && !settings.update_manifest_url.trim().is_empty() {
                 if let Some(upd) = check_remote_manifest_update(&settings.update_manifest_url) {
                     if tx.send(upd).is_err() {
                         break;
                     }
                 }
             }
-            std::thread::sleep(Duration::from_secs(45));
+            tick = tick.wrapping_add(1);
+            std::thread::sleep(Duration::from_secs(60));
         }
     });
     rx

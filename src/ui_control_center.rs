@@ -738,7 +738,7 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
     let btn_res = Rect::new(lx + cw - 134.0, y, 134.0, 30.0);
     ctx.fill_rrect(btn_res, 11.0, theme::CORAL_BG);
     ctx.draw_text_center("Restaurar Windows", btn_res, TextStyle::Body11Med, theme::CRISP_WHITE);
-    hits.push(HitRegion { id: "cc_restore".into(), rect: btn_res, action: Action::RestoreWindowsAndExit, right_action: None, tooltip: None, slider: None });
+    hits.push(HitRegion { id: "cc_restore".into(), rect: btn_res, action: Action::RestoreWindowsAndExit, right_action: None, tooltip: Some("Desinstalar AuraOS por completo y volver a Windows".into()), slider: None });
 
     let total_content_h = (y + scroll) + 46.0;
     ctx.pop_clip();

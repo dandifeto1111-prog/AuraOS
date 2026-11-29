@@ -1515,8 +1515,8 @@ impl SettingsRuntime {
                 win32_shell::launch_target("ms-settings:", "");
             }
             SetAct::RestoreWindowsTaskbar => {
-                win32_shell::restore_windows_safely();
-                self.show_toast("Barra clásica de Windows restaurada", true);
+                win32_shell::perform_complete_uninstall_and_restore();
+                unsafe { PostQuitMessage(0); }
             }
         }
     }
@@ -2745,12 +2745,12 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
             let uc = Rect::new(cx, y, cw, 92.0);
             ctx.fill_card(uc, 16.0, theme::SURFACE, theme::accent_border());
             ctx.draw_text(
-                &format!("AuraOS v{} (Aura Studio · AuraBeats · Motor 60 FPS)", env!("CARGO_PKG_VERSION")),
+                &format!("AuraOS v{} (Aura Studio · AuraBeats · ArtCraft · Motor 60 FPS)", env!("CARGO_PKG_VERSION")),
                 Rect::new(uc.x + 16.0, uc.y + 14.0, 560.0, 24.0),
                 TextStyle::Title16Semi,
                 theme::TEXT_PRIMARY,
             );
-            ctx.draw_text("AuraShell · AuraWallpaper · AuraBeats DAW · AuraPDF · AuraPhotos · AuraShot · AuraTasks · AuraFiles", Rect::new(uc.x + 16.0, uc.y + 42.0, cw - 32.0, 18.0), TextStyle::Body11Reg, theme::TEXT_SECONDARY);
+            ctx.draw_text("AuraShell · AuraWallpaper · AuraBeats DAW · ArtCraft · AuraPDF · AuraPhotos · AuraShot · AuraTasks · AuraFiles", Rect::new(uc.x + 16.0, uc.y + 42.0, cw - 32.0, 18.0), TextStyle::Body11Reg, theme::TEXT_SECONDARY);
             ctx.draw_text("Actualizaciones automáticas silenciosas compatibles con GitHub Releases y Discord", Rect::new(uc.x + 16.0, uc.y + 63.0, cw - 32.0, 16.0), TextStyle::Small10Med, theme::accent_light());
             y += 108.0;
 
@@ -2787,9 +2787,9 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
             ctx.draw_text_center("Configuración clásica Windows", b2, TextStyle::Body11Med, theme::TEXT_SECONDARY);
             hits.push(Hit { id: "upd_win".into(), rect: b2, act: SetAct::OpenClassicWinSettings, slider: None });
 
-            let b3 = Rect::new(b2.x + 232.0, y, 210.0, 38.0);
+            let b3 = Rect::new(b2.x + 232.0, y, 224.0, 38.0);
             ctx.fill_card(b3, 11.0, theme::CORAL_BG, theme::CORAL);
-            ctx.draw_text_center("Restaurar barra Windows", b3, TextStyle::Body11Med, theme::CORAL);
+            ctx.draw_text_center("Restaurar Windows (Desinstalar)", b3, TextStyle::Body11Med, theme::CORAL);
             hits.push(Hit { id: "upd_res".into(), rect: b3, act: SetAct::RestoreWindowsTaskbar, slider: None });
         }
     }

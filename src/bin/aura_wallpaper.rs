@@ -26,11 +26,15 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, SetPriorityClass, WaitForSingleObject,
+    BELOW_NORMAL_PRIORITY_CLASS, PROCESS_SYNCHRONIZE,
+};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -85,8 +89,55 @@ struct WpRuntime {
     ipc_hwnd: HWND,
     backend: WorkerBackend,
     parent_pid: u32,
+    screen_w: i32,
+    screen_h: i32,
     paused: bool,
     trim_countdown: u8,
+    idle_ms: u32,
+    cur_ms: u32,
+    boost_until: Option<Instant>,
+    last_cursor: POINT,
+}
+
+fn is_on_battery() -> bool {
+    unsafe {
+        let mut sps = SYSTEM_POWER_STATUS::default();
+        if GetSystemPowerStatus(&mut sps).is_ok() {
+            return sps.BatteryFlag != 128 && sps.BatteryFlag != 255 && sps.ACLineStatus == 0;
+        }
+    }
+    false
+}
+
+fn shader_render_budget(sw: i32, sh: i32, perf_mode: bool) -> (u32, u32, u32) {
+    let on_bat = is_on_battery();
+    if perf_mode || on_bat {
+        let rw = (sw.max(640) as u32 / 2).clamp(640, 1024);
+        let rh = (sh.max(360) as u32 / 2).clamp(360, 576);
+        let ms = if on_bat { 50 } else { 45 };
+        (rw, rh, ms)
+    } else {
+        let rw = ((sw.max(1280) as u32 * 3) / 4).clamp(960, 1440);
+        let rh = ((sh.max(720) as u32 * 3) / 4).clamp(540, 810);
+        (rw, rh, 33)
+    }
+}
+
+fn update_adaptive_shader_timer(rt: &mut WpRuntime, now: Instant, moved_or_clicked: bool, on_desk: bool) {
+    if moved_or_clicked && on_desk {
+        rt.boost_until = Some(now + Duration::from_millis(1400));
+    }
+    let want_ms = if rt.boost_until.map(|t| now < t).unwrap_or(false) {
+        16
+    } else {
+        rt.idle_ms
+    };
+    if want_ms != rt.cur_ms {
+        rt.cur_ms = want_ms;
+        unsafe {
+            SetTimer(rt.hwnd, TIMER_WAVES_FRAME, want_ms, None);
+        }
+    }
 }
 
 thread_local! {
@@ -262,6 +313,20 @@ unsafe extern "system" fn wp_worker_proc(
                         if rt.paused {
                             return;
                         }
+                        let now = Instant::now();
+                        let mut moved_or_clicked = false;
+                        let mut on_desk_flag = false;
+                        let mut pt = POINT::default();
+                        let has_cursor = GetCursorPos(&mut pt).is_ok();
+                        if has_cursor {
+                            on_desk_flag = is_point_on_desktop(pt);
+                            if (pt.x - rt.last_cursor.x).abs() >= 3 || (pt.y - rt.last_cursor.y).abs() >= 3 {
+                                rt.last_cursor = pt;
+                                moved_or_clicked = true;
+                            }
+                        }
+                        let sw_f = rt.screen_w.max(1) as f32;
+                        let sh_f = rt.screen_h.max(1) as f32;
                         match &mut rt.backend {
                             WorkerBackend::Waves {
                                 renderer,
@@ -269,21 +334,18 @@ unsafe extern "system" fn wp_worker_proc(
                                 prev_lbtn_down,
                                 ..
                             } => {
-                                let now = Instant::now();
-                                let dt = now.duration_since(*last_tick).as_secs_f32().clamp(0.004, 0.05);
+                                let dt = now.duration_since(*last_tick).as_secs_f32().clamp(0.004, 0.06);
                                 *last_tick = now;
 
-                                // Poll cursor for interactive silk hover swell + desktop click spikes (Vanguard-safe!)
-                                let mut pt = POINT::default();
-                                if GetCursorPos(&mut pt).is_ok() {
-                                    let u = (pt.x as f32 / renderer.width.max(1) as f32).clamp(0.0, 1.0);
-                                    let v = (pt.y as f32 / renderer.height.max(1) as f32).clamp(0.0, 1.0);
-                                    let on_desk = is_point_on_desktop(pt);
-                                    renderer.update_mouse(u, v, on_desk, dt);
+                                if has_cursor {
+                                    let u = (pt.x as f32 / sw_f).clamp(0.0, 1.0);
+                                    let v = (pt.y as f32 / sh_f).clamp(0.0, 1.0);
+                                    renderer.update_mouse(u, v, on_desk_flag, dt);
 
                                     let ldown = (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0;
-                                    if ldown && !*prev_lbtn_down && on_desk {
+                                    if ldown && !*prev_lbtn_down && on_desk_flag {
                                         renderer.spawn_click_spike(u, v, 1.25);
+                                        moved_or_clicked = true;
                                     }
                                     *prev_lbtn_down = ldown;
                                 }
@@ -296,20 +358,18 @@ unsafe extern "system" fn wp_worker_proc(
                                 prev_lbtn_down,
                                 ..
                             } => {
-                                let now = Instant::now();
-                                let dt = now.duration_since(*last_tick).as_secs_f32().clamp(0.004, 0.05);
+                                let dt = now.duration_since(*last_tick).as_secs_f32().clamp(0.004, 0.06);
                                 *last_tick = now;
 
-                                let mut pt = POINT::default();
-                                if GetCursorPos(&mut pt).is_ok() {
-                                    let u = (pt.x as f32 / renderer.width.max(1) as f32).clamp(0.0, 1.0);
-                                    let v = (pt.y as f32 / renderer.height.max(1) as f32).clamp(0.0, 1.0);
-                                    let on_desk = is_point_on_desktop(pt);
-                                    renderer.update_mouse(u, v, on_desk, dt);
+                                if has_cursor {
+                                    let u = (pt.x as f32 / sw_f).clamp(0.0, 1.0);
+                                    let v = (pt.y as f32 / sh_f).clamp(0.0, 1.0);
+                                    renderer.update_mouse(u, v, on_desk_flag, dt);
 
                                     let ldown = (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0;
-                                    if ldown && !*prev_lbtn_down && on_desk {
+                                    if ldown && !*prev_lbtn_down && on_desk_flag {
                                         renderer.spawn_click_wave(u, v);
+                                        moved_or_clicked = true;
                                     }
                                     *prev_lbtn_down = ldown;
                                 }
@@ -322,20 +382,18 @@ unsafe extern "system" fn wp_worker_proc(
                                 prev_lbtn_down,
                                 ..
                             } => {
-                                let now = Instant::now();
-                                let dt = now.duration_since(*last_tick).as_secs_f32().clamp(0.004, 0.05);
+                                let dt = now.duration_since(*last_tick).as_secs_f32().clamp(0.004, 0.06);
                                 *last_tick = now;
 
-                                let mut pt = POINT::default();
-                                if GetCursorPos(&mut pt).is_ok() {
-                                    let u = (pt.x as f32 / renderer.width.max(1) as f32).clamp(0.0, 1.0);
-                                    let v = (pt.y as f32 / renderer.height.max(1) as f32).clamp(0.0, 1.0);
-                                    let on_desk = is_point_on_desktop(pt);
-                                    renderer.update_mouse(u, v, on_desk, dt);
+                                if has_cursor {
+                                    let u = (pt.x as f32 / sw_f).clamp(0.0, 1.0);
+                                    let v = (pt.y as f32 / sh_f).clamp(0.0, 1.0);
+                                    renderer.update_mouse(u, v, on_desk_flag, dt);
 
                                     let ldown = (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0;
-                                    if ldown && !*prev_lbtn_down && on_desk {
+                                    if ldown && !*prev_lbtn_down && on_desk_flag {
                                         renderer.spawn_click(u, v);
+                                        moved_or_clicked = true;
                                     }
                                     *prev_lbtn_down = ldown;
                                 }
@@ -344,6 +402,7 @@ unsafe extern "system" fn wp_worker_proc(
                             }
                             WorkerBackend::Video { .. } => {}
                         }
+                        update_adaptive_shader_timer(rt, now, moved_or_clicked, on_desk_flag);
                     }
                 }
             });
@@ -749,6 +808,7 @@ fn main() {
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
         let sw = GetSystemMetrics(SM_CXSCREEN).max(1280);
         let sh = GetSystemMetrics(SM_CYSCREEN).max(720);
 
@@ -763,9 +823,7 @@ fn main() {
             let preset = gradient_waves::preset_by_key(&waves_key).unwrap_or(&gradient_waves::PRESETS[0]);
             let color = gradient_waves::custom_color_rgb().unwrap_or(preset.wave_color);
 
-            // Render at native resolution (capped to 1920x1080 normal or 1280x720 perf -> ultra-low GPU!)
-            let rw = if perf_mode { (sw as u32).min(1280) } else { (sw as u32).min(1920) };
-            let rh = if perf_mode { (sh as u32).min(720) } else { (sh as u32).min(1080) };
+            let (rw, rh, frame_ms) = shader_render_budget(sw, sh, perf_mode);
 
             let Ok(mut renderer) = GpuWavesRenderer::new_for_hwnd(hwnd, rw, rh, preset, color) else {
                 let _ = DestroyWindow(hwnd);
@@ -777,7 +835,6 @@ fn main() {
             renderer.render_frame(0.016, 0);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-            let frame_ms = if perf_mode { 33u32 } else { 16u32 };
             let m_set = to_wide("WM_AURAOS_SETTINGS_CHANGED");
             let wm_settings_changed = RegisterWindowMessageW(PCWSTR(m_set.as_ptr()));
 
@@ -793,8 +850,14 @@ fn main() {
                         wm_settings_changed,
                     },
                     parent_pid,
+                    screen_w: sw,
+                    screen_h: sh,
                     paused: start_paused,
                     trim_countdown: 3,
+                    idle_ms: frame_ms,
+                    cur_ms: frame_ms,
+                    boost_until: None,
+                    last_cursor: POINT::default(),
                 });
             });
 
@@ -820,8 +883,7 @@ fn main() {
             };
             let settings = load_settings();
             let preset = holo_mosaic::preset_by_key(&holo_key).unwrap_or(&holo_mosaic::PRESETS[0]);
-            let rw = if perf_mode { (sw as u32).min(1280) } else { (sw as u32).min(1920) };
-            let rh = if perf_mode { (sh as u32).min(720) } else { (sh as u32).min(1080) };
+            let (rw, rh, frame_ms) = shader_render_budget(sw, sh, perf_mode);
 
             let sat = if settings.holo_saturation >= 0.0 {
                 Some(settings.holo_saturation)
@@ -846,7 +908,6 @@ fn main() {
             renderer.render_frame(0.016, 0);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-            let frame_ms = if perf_mode { 33u32 } else { 16u32 };
             let m_set = to_wide("WM_AURAOS_SETTINGS_CHANGED");
             let wm_settings_changed = RegisterWindowMessageW(PCWSTR(m_set.as_ptr()));
 
@@ -862,8 +923,14 @@ fn main() {
                         wm_settings_changed,
                     },
                     parent_pid,
+                    screen_w: sw,
+                    screen_h: sh,
                     paused: start_paused,
                     trim_countdown: 3,
+                    idle_ms: frame_ms,
+                    cur_ms: frame_ms,
+                    boost_until: None,
+                    last_cursor: POINT::default(),
                 });
             });
 
@@ -888,8 +955,7 @@ fn main() {
                 return;
             };
             let preset = reactbits_shaders::preset_by_key(&rb_key).unwrap_or(&reactbits_shaders::PRESETS[0]);
-            let rw = if perf_mode { (sw as u32).min(1280) } else { (sw as u32).min(1920) };
-            let rh = if perf_mode { (sh as u32).min(720) } else { (sh as u32).min(1080) };
+            let (rw, rh, frame_ms) = shader_render_budget(sw, sh, perf_mode);
 
             let Ok(mut renderer) = GpuReactBitsRenderer::new_for_hwnd(hwnd, rw, rh, preset) else {
                 let _ = DestroyWindow(hwnd);
@@ -901,7 +967,6 @@ fn main() {
             renderer.render_frame(0.016, 0);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-            let frame_ms = if perf_mode { 33u32 } else { 16u32 };
             let m_set = to_wide("WM_AURAOS_SETTINGS_CHANGED");
             let wm_settings_changed = RegisterWindowMessageW(PCWSTR(m_set.as_ptr()));
 
@@ -917,8 +982,14 @@ fn main() {
                         wm_settings_changed,
                     },
                     parent_pid,
+                    screen_w: sw,
+                    screen_h: sh,
                     paused: start_paused,
                     trim_countdown: 3,
+                    idle_ms: frame_ms,
+                    cur_ms: frame_ms,
+                    boost_until: None,
+                    last_cursor: POINT::default(),
                 });
             });
 
@@ -959,21 +1030,22 @@ fn main() {
         });
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
+        let low_pow = perf_mode || is_on_battery();
         let target_w = if max_w_arg > 0 {
             max_w_arg
-        } else if perf_mode {
+        } else if low_pow {
             1280
         } else {
-            (sw as u32).clamp(1280, 2560)
+            (sw as u32).clamp(1280, 1920)
         };
         let target_h = if max_h_arg > 0 {
             max_h_arg
-        } else if perf_mode {
+        } else if low_pow {
             720
         } else {
-            (sh as u32).clamp(720, 1440)
+            (sh as u32).clamp(720, 1080)
         };
-        let target_fps = if perf_mode { max_fps.min(30) } else { max_fps.clamp(24, 60) };
+        let target_fps = if low_pow { max_fps.min(24) } else { max_fps.clamp(24, 60) };
 
         let frame_pending = Arc::new(AtomicBool::new(false));
         let pending_cb = frame_pending.clone();
@@ -1015,8 +1087,14 @@ fn main() {
                     last_seq: 0,
                 },
                 parent_pid,
+                screen_w: sw,
+                screen_h: sh,
                 paused: start_paused,
                 trim_countdown: 3,
+                idle_ms: 33,
+                cur_ms: 33,
+                boost_until: None,
+                last_cursor: POINT::default(),
             });
         });
 

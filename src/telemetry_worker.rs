@@ -10,6 +10,7 @@ use crate::system;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 #[derive(Debug, Clone, Copy)]
 pub enum TelemetryCmd {
@@ -52,6 +53,7 @@ impl TelemetryWorker {
         std::thread::spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
 
             // Warm initial cache immediately after launch so first Control Center open is 0ms!
@@ -77,7 +79,7 @@ impl TelemetryWorker {
 
             loop {
                 // Coalesce on-demand requests cleanly without busy spinning
-                match cmd_rx.recv_timeout(Duration::from_millis(500)) {
+                match cmd_rx.recv_timeout(Duration::from_millis(1500)) {
                     Ok(first_cmd) => {
                         let mut want_cc = matches!(first_cmd, TelemetryCmd::RefreshControlCenter);
                         let mut want_ov = matches!(first_cmd, TelemetryCmd::RefreshOverview);
@@ -127,8 +129,8 @@ impl TelemetryWorker {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
 
-                // Lightweight cached-SMTC + master volume check every 1.5s (0 COM manager allocations!)
-                if last_fast.elapsed() >= Duration::from_millis(1500) {
+                // Lightweight cached-SMTC + master volume check every 2.0s (0 COM manager allocations!)
+                if last_fast.elapsed() >= Duration::from_millis(2000) {
                     let (mv, mm) = audio::get_master_volume();
                     let np = audio::get_now_playing();
                     let _ = upd_tx.send(TelemetryUpdate::FastMedia {
@@ -139,8 +141,8 @@ impl TelemetryWorker {
                     last_fast = Instant::now();
                 }
 
-                // Network radio WinRT check: 20s idle (refreshed instantly when opening Control Center!)
-                if last_net.elapsed() >= Duration::from_secs(20) {
+                // Network radio WinRT check: 30s idle (refreshed instantly when opening Control Center!)
+                if last_net.elapsed() >= Duration::from_secs(30) {
                     let _ = upd_tx.send(TelemetryUpdate::Network(radios::query_radio_states()));
                     last_net = Instant::now();
                 }

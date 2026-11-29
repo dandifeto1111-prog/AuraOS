@@ -1749,6 +1749,25 @@ impl GpuReactBitsRenderer {
                 .map_err(|e| format!("CreateTargetForHwnd: {e}"))?;
             let dcomp_visual = dcomp_dev.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
             dcomp_visual.SetContent(&sc).map_err(|e| format!("SetContent: {e}"))?;
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            if windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc).is_ok() {
+                let dest_w = (rc.right - rc.left).max(1) as f32;
+                let dest_h = (rc.bottom - rc.top).max(1) as f32;
+                if (dest_w as u32) != w || (dest_h as u32) != h {
+                    let _ = dcomp_visual.SetBitmapInterpolationMode(
+                        windows::Win32::Graphics::DirectComposition::DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    );
+                    let mat = windows::Foundation::Numerics::Matrix3x2 {
+                        M11: dest_w / (w as f32),
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: dest_h / (h as f32),
+                        M31: 0.0,
+                        M32: 0.0,
+                    };
+                    let _ = dcomp_visual.SetTransform2(&mat);
+                }
+            }
             dcomp_target.SetRoot(&dcomp_visual).map_err(|e| format!("SetRoot: {e}"))?;
             dcomp_dev.Commit().map_err(|e| format!("Commit: {e}"))?;
 

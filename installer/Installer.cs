@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -34,6 +35,8 @@ namespace AuraShellInstaller
         public string HardwareTier { get; set; }
         public string LastInstalledVersion { get; set; }
         public List<string> InstalledModules { get; set; }
+        public bool AuraBeatsInstalled { get; set; }
+        public bool ArtCraftInstalled { get; set; }
     }
 
     public enum HardwareTier
@@ -376,6 +379,8 @@ namespace AuraShellInstaller
         public bool LaunchAfter { get; set; }
         public bool PreserveExistingSettings { get; set; }
         public bool ApplyHardwareProfileToSettings { get; set; }
+        public bool InstallAuraBeats { get; set; }
+        public bool InstallArtCraft { get; set; }
         public HashSet<string> SelectedModules { get; set; }
 
         public InstallOptions()
@@ -394,24 +399,61 @@ namespace AuraShellInstaller
             LaunchAfter = true;
             PreserveExistingSettings = true;
             ApplyHardwareProfileToSettings = true;
+            InstallAuraBeats = true;
+            InstallArtCraft = true;
             SelectedModules = new HashSet<string>(InstallerProgram.AllSuiteStems, StringComparer.OrdinalIgnoreCase);
         }
     }
 
+    public enum StandaloneTaskMode
+    {
+        FullWizard,
+        InstallAuraBeatsOnly,
+        InstallArtCraftOnly
+    }
+
     public static class InstallerProgram
     {
+        public const string TargetVersion = "5.7.0";
         public static readonly string InstallDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "AuraShell");
+        public static readonly string AuraBeatsDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "AuraBeats");
+        public static readonly string ArtCraftDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "ArtCraft");
 
         public const string ApbScriptUrl = "https://raw.githubusercontent.com/OptiJuegos/host/refs/heads/main/APBOptimizer.ps1";
         public const string LatestReleaseApiUrl = "https://api.github.com/repos/dandifeto1111-prog/AuraOS/releases/latest";
+        public const string AuraBeatsReleaseApiUrl = "https://api.github.com/repos/dandifeto1111-prog/AuraBeats/releases/latest";
+        public const string ArtCraftLatestApiUrl = "https://api.github.com/repos/storytold/craft-launcher/releases/latest";
+        public const string ArtCraftFallbackZipUrl = "https://github.com/storytold/craft-launcher/releases/download/v0.20.4/artcraft-launcher-0.20.4-windows-x64-portable.zip";
         private static string _downloadedSourceDir = "";
         private const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\AuraShell";
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
         [DllImport("shell32.dll")]
         private static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindowW(string lpClassName, string lpWindowName);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, ref RECT pvParam, uint fWinIni);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left, Top, Right, Bottom;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern bool AttachConsole(int dwProcessId);
 
         public static readonly string[] CoreStems = new[]
         {
@@ -432,6 +474,15 @@ namespace AuraShellInstaller
 
             if (args != null && args.Length > 0)
             {
+                if (args[0].Equals("--verify-self", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { AttachConsole(-1); } catch { }
+                    string report;
+                    bool ok = VerifyEmbeddedBundle(out report);
+                    Console.WriteLine(report);
+                    Environment.ExitCode = ok ? 0 : 1;
+                    return;
+                }
                 if (args[0].Equals("--install", StringComparison.OrdinalIgnoreCase))
                 {
                     var hw = HardwareProfile.Scan();
@@ -442,6 +493,18 @@ namespace AuraShellInstaller
                     PerformInstall(opts, null, out err);
                     return;
                 }
+                if (args[0].Equals("--install-aurabeats", StringComparison.OrdinalIgnoreCase))
+                {
+                    var appAb = new Application();
+                    appAb.Run(new InstallerWindow(StandaloneTaskMode.InstallAuraBeatsOnly));
+                    return;
+                }
+                if (args[0].Equals("--install-artcraft", StringComparison.OrdinalIgnoreCase))
+                {
+                    var appAc = new Application();
+                    appAc.Run(new InstallerWindow(StandaloneTaskMode.InstallArtCraftOnly));
+                    return;
+                }
                 if (args[0].Equals("--update", StringComparison.OrdinalIgnoreCase)
                     || args[0].Equals("--silent-update", StringComparison.OrdinalIgnoreCase))
                 {
@@ -449,9 +512,10 @@ namespace AuraShellInstaller
                     PerformQuickUpdate(true, null, out err);
                     return;
                 }
-                if (args[0].Equals("--uninstall", StringComparison.OrdinalIgnoreCase))
+                if (args[0].Equals("--uninstall", StringComparison.OrdinalIgnoreCase)
+                    || args[0].Equals("--uninstall-silent", StringComparison.OrdinalIgnoreCase))
                 {
-                    PerformUninstall();
+                    PerformUninstall(true);
                     return;
                 }
                 if (args[0].Equals("--capture", StringComparison.OrdinalIgnoreCase) && args.Length >= 2)
@@ -493,12 +557,157 @@ namespace AuraShellInstaller
                     opts.SelectedModules = new HashSet<string>(state.InstalledModules, StringComparer.OrdinalIgnoreCase);
                     foreach (string c in CoreStems) opts.SelectedModules.Add(c);
                 }
+                if (state.AuraBeatsInstalled || File.Exists(Path.Combine(AuraBeatsDir, "AuraBeats.exe")))
+                    opts.InstallAuraBeats = true;
+                if (state.ArtCraftInstalled || IsArtCraftPresent())
+                    opts.InstallArtCraft = true;
             }
             else
             {
                 ApplyTierToOptions(opts, hw.RecommendedTier);
             }
             return opts;
+        }
+
+        public static bool IsArtCraftPresent()
+        {
+            try
+            {
+                if (File.Exists(Path.Combine(ArtCraftDir, "artcraft-launcher.exe"))
+                    || File.Exists(Path.Combine(ArtCraftDir, "ArtCraft Launcher.exe"))
+                    || File.Exists(Path.Combine(ArtCraftDir, "ArtCraft.exe")))
+                    return true;
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool HasEmbeddedResource(string resourceName)
+        {
+            try
+            {
+                using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName))
+                {
+                    return s != null && s.Length > 64;
+                }
+            }
+            catch { return false; }
+        }
+
+        public static bool VerifyEmbeddedBundle(out string summary)
+        {
+            var sb = new StringBuilder();
+            bool hasAuraOs = false;
+            bool hasAuraBeats = HasEmbeddedResource("AuraBeats.Payload.zip");
+            int osEntries = 0;
+            bool hasShellExe = false;
+            try
+            {
+                using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("AuraOS.Payload.zip"))
+                {
+                    if (s != null && s.Length > 64)
+                    {
+                        hasAuraOs = true;
+                        using (var arc = new ZipArchive(s, ZipArchiveMode.Read))
+                        {
+                            osEntries = arc.Entries.Count;
+                            foreach (var e in arc.Entries)
+                            {
+                                if (e.FullName.Equals("AuraShell.exe", StringComparison.OrdinalIgnoreCase))
+                                    hasShellExe = true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                summary = "ERROR: AuraOS.Payload.zip invalido: " + ex.Message;
+                return false;
+            }
+
+            sb.Append("AuraShell-Setup v").Append(TargetVersion);
+            sb.Append(" | AuraOS.Payload.zip=").Append(hasAuraOs ? ("OK (" + osEntries + " files)") : "MISSING");
+            sb.Append(" | AuraBeats.Payload.zip=").Append(hasAuraBeats ? "OK" : "NOT_EMBEDDED");
+            summary = sb.ToString();
+            return hasAuraOs && hasShellExe;
+        }
+
+        private static bool ExtractEmbeddedZip(string resourceName, string destDir, bool stripSingleRootDir)
+        {
+            try
+            {
+                using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName))
+                {
+                    if (s == null || s.Length < 64) return false;
+                    return ExtractZipStreamOverwrite(s, destDir, stripSingleRootDir);
+                }
+            }
+            catch { return false; }
+        }
+
+        private static bool ExtractZipFileOverwrite(string zipPath, string destDir, bool stripSingleRootDir)
+        {
+            if (string.IsNullOrEmpty(zipPath) || !File.Exists(zipPath)) return false;
+            using (var fs = File.OpenRead(zipPath))
+            {
+                return ExtractZipStreamOverwrite(fs, destDir, stripSingleRootDir);
+            }
+        }
+
+        private static bool ExtractZipStreamOverwrite(Stream stream, string destDir, bool stripSingleRootDir)
+        {
+            Directory.CreateDirectory(destDir);
+            string fullDestRoot = Path.GetFullPath(destDir).TrimEnd('\\', '/') + "\\";
+            using (var arc = new ZipArchive(stream, ZipArchiveMode.Read))
+            {
+                string commonPrefix = null;
+                if (stripSingleRootDir)
+                {
+                    foreach (var e in arc.Entries)
+                    {
+                        string p = e.FullName.Replace('/', '\\').TrimStart('\\');
+                        int slash = p.IndexOf('\\');
+                        if (slash <= 0) { commonPrefix = ""; break; }
+                        string firstSeg = p.Substring(0, slash + 1);
+                        if (commonPrefix == null) commonPrefix = firstSeg;
+                        else if (!string.Equals(commonPrefix, firstSeg, StringComparison.OrdinalIgnoreCase)) { commonPrefix = ""; break; }
+                    }
+                    if (string.IsNullOrEmpty(commonPrefix)) commonPrefix = null;
+                }
+
+                foreach (var entry in arc.Entries)
+                {
+                    string rel = entry.FullName.Replace('/', '\\').TrimStart('\\');
+                    if (commonPrefix != null && rel.StartsWith(commonPrefix, StringComparison.OrdinalIgnoreCase))
+                        rel = rel.Substring(commonPrefix.Length);
+                    if (string.IsNullOrEmpty(rel)) continue;
+
+                    string outPath = Path.GetFullPath(Path.Combine(destDir, rel));
+                    if (!outPath.StartsWith(fullDestRoot, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    if (rel.EndsWith("\\") || string.IsNullOrEmpty(entry.Name))
+                    {
+                        Directory.CreateDirectory(outPath);
+                        continue;
+                    }
+
+                    Directory.CreateDirectory(Path.GetDirectoryName(outPath));
+                    if (File.Exists(outPath))
+                    {
+                        try { File.SetAttributes(outPath, FileAttributes.Normal); } catch { }
+                        try { File.Delete(outPath); }
+                        catch
+                        {
+                            string moved = outPath + ".old." + Guid.NewGuid().ToString("N").Substring(0, 6);
+                            try { File.Move(outPath, moved); } catch { }
+                        }
+                    }
+                    entry.ExtractToFile(outPath, true);
+                }
+            }
+            return true;
         }
 
         public static void ApplyTierToOptions(InstallOptions opts, HardwareTier tier)
@@ -563,10 +772,10 @@ namespace AuraShellInstaller
         {
             try
             {
-                foreach (string f in new[] { "AuraShell-Setup.exe.old", "AuraFiles.exe.old", "AuraWallpaper.exe.old" })
+                if (!Directory.Exists(InstallDir)) return;
+                foreach (string f in Directory.GetFiles(InstallDir, "*.old*"))
                 {
-                    string oldFile = Path.Combine(InstallDir, f);
-                    if (File.Exists(oldFile)) File.Delete(oldFile);
+                    try { File.Delete(f); } catch { }
                 }
             }
             catch { }
@@ -611,7 +820,7 @@ namespace AuraShellInstaller
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
                 using (var wc = new WebClient())
                 {
-                    wc.Headers.Add("User-Agent", "AuraOS-Installer/5.2");
+                    wc.Headers.Add("User-Agent", "AuraOS-Installer/" + TargetVersion);
                     wc.DownloadFile(ApbScriptUrl, localPath);
                 }
                 return File.Exists(localPath);
@@ -730,6 +939,38 @@ namespace AuraShellInstaller
         public static bool EnsureSourcePayloadReady(Action<int, string> onProgress, out string sourceDir, out string errorMsg)
         {
             errorMsg = "";
+            string exeDir = NormalizeDir(AppDomain.CurrentDomain.BaseDirectory);
+            string instDir = NormalizeDir(InstallDir);
+            string exeAppDir = NormalizeDir(Path.Combine(exeDir, "app"));
+            if (!AreSamePath(exeAppDir, instDir) && File.Exists(Path.Combine(exeAppDir, "AuraShell.exe")))
+            {
+                sourceDir = exeAppDir;
+                return true;
+            }
+            if (!AreSamePath(exeDir, instDir) && File.Exists(Path.Combine(exeDir, "AuraShell.exe")))
+            {
+                sourceDir = exeDir;
+                return true;
+            }
+
+            if (HasEmbeddedResource("AuraOS.Payload.zip"))
+            {
+                try
+                {
+                    if (onProgress != null) onProgress(8, "Extrayendo paquete integrado AuraOS v" + TargetVersion + "...");
+                    string embDir = Path.Combine(Path.GetTempPath(), "AuraOS-Embedded-Payload");
+                    if (Directory.Exists(embDir)) { try { Directory.Delete(embDir, true); } catch { } }
+                    if (ExtractEmbeddedZip("AuraOS.Payload.zip", embDir, false)
+                        && File.Exists(Path.Combine(embDir, "AuraShell.exe")))
+                    {
+                        _downloadedSourceDir = embDir;
+                        sourceDir = embDir;
+                        return true;
+                    }
+                }
+                catch { }
+            }
+
             sourceDir = ResolveSourceDir();
             if (File.Exists(Path.Combine(sourceDir, "AuraShell.exe")))
                 return true;
@@ -742,7 +983,7 @@ namespace AuraShellInstaller
                 string json;
                 using (var wc = new WebClient())
                 {
-                    wc.Headers.Add("User-Agent", "AuraOS-Installer/5.6.0");
+                    wc.Headers.Add("User-Agent", "AuraOS-Installer/" + TargetVersion);
                     json = wc.DownloadString(LatestReleaseApiUrl);
                 }
 
@@ -782,7 +1023,7 @@ namespace AuraShellInstaller
                 if (onProgress != null) onProgress(10, "Descargando " + zipName + "...");
                 using (var wc = new WebClient())
                 {
-                    wc.Headers.Add("User-Agent", "AuraOS-Installer/5.6.0");
+                    wc.Headers.Add("User-Agent", "AuraOS-Installer/" + TargetVersion);
                     wc.DownloadFile(zipUrl, zipPath);
                 }
 
@@ -981,8 +1222,8 @@ namespace AuraShellInstaller
                     }
                 }
 
-                // Copy AuraBeats Studio icon asset so Aura Studio Hub always displays the crisp HD icon
-                foreach (string studioAsset in new[] { "AuraBeats_256.png", "AuraBeats.ico" })
+                // Copy AuraBeats & ArtCraft Studio icon assets so Aura Studio Hub always displays crisp HD icons
+                foreach (string studioAsset in new[] { "AuraBeats_256.png", "AuraBeats.ico", "ArtCraft_256.png", "ArtCraft.ico" })
                 {
                     string sAsset = Path.Combine(sourceDir, studioAsset);
                     if (!File.Exists(sAsset)) sAsset = Path.Combine(Path.Combine(sourceDir, @"assets\icons"), studioAsset);
@@ -1142,7 +1383,7 @@ namespace AuraShellInstaller
                 }
 
                 var verMeta = ReadManifest(InstallDir) ?? ReadManifest(sourceDir);
-                string verLabel = verMeta != null && !string.IsNullOrEmpty(verMeta.Version) ? verMeta.Version : "5.6.0";
+                string verLabel = verMeta != null && !string.IsNullOrEmpty(verMeta.Version) ? verMeta.Version : TargetVersion;
 
                 using (RegistryKey key = Registry.CurrentUser.CreateSubKey(UninstallRegKey))
                 {
@@ -1159,11 +1400,32 @@ namespace AuraShellInstaller
                     }
                 }
 
-                // Persist install_state.json so future updates remember chosen modules & APB completion!
+                // Optional Creative Suite Modules: AuraBeats DAW & ArtCraft Suite
+                bool auraBeatsOk = File.Exists(Path.Combine(AuraBeatsDir, "AuraBeats.exe"));
+                if (opts.InstallAuraBeats)
+                {
+                    string abMsg;
+                    report(90, "Instalando AuraBeats DAW...");
+                    auraBeatsOk = InstallAuraBeatsSuite(opts, sourceDir, onProgress, out abMsg);
+                    report(92, abMsg);
+                }
+
+                bool artCraftOk = IsArtCraftPresent();
+                if (opts.InstallArtCraft)
+                {
+                    string acMsg;
+                    report(93, "Instalando ArtCraft Suite...");
+                    artCraftOk = InstallArtCraftSuite(opts, sourceDir, onProgress, out acMsg);
+                    report(94, acMsg);
+                }
+
+                // Persist install_state.json so future updates remember chosen modules, Creative Suite & APB completion!
                 var stRec = LoadInstallState();
                 stRec.HardwareTier = opts.SelectedTier.ToString();
                 stRec.LastInstalledVersion = verLabel;
                 stRec.InstalledModules = new List<string>(chosen);
+                stRec.AuraBeatsInstalled = auraBeatsOk;
+                stRec.ArtCraftInstalled = artCraftOk;
                 SaveInstallState(stRec);
 
                 if (opts.LaunchAfter)
@@ -1198,27 +1460,34 @@ namespace AuraShellInstaller
             Exception lastEx = null;
             for (int attempt = 0; attempt < 8; attempt++)
             {
-                try { File.Copy(src, dst, true); return; }
+                try
+                {
+                    if (File.Exists(dst))
+                    {
+                        try { File.SetAttributes(dst, FileAttributes.Normal); } catch { }
+                    }
+                    File.Copy(src, dst, true);
+                    return;
+                }
                 catch (IOException ex)
                 {
                     lastEx = ex;
                     try
                     {
-                        string oldPath = dst + ".old";
-                        if (File.Exists(oldPath)) File.Delete(oldPath);
+                        string oldPath = dst + ".old." + Guid.NewGuid().ToString("N").Substring(0, 6);
                         File.Move(dst, oldPath);
                         File.Copy(src, dst, true);
                         return;
                     }
                     catch { }
                     StopRunningApps();
-                    Thread.Sleep(180);
+                    Thread.Sleep(220);
                 }
                 catch (UnauthorizedAccessException ex)
                 {
                     lastEx = ex;
                     StopRunningApps();
-                    Thread.Sleep(180);
+                    Thread.Sleep(220);
                 }
             }
             if (lastEx != null) throw lastEx;
@@ -1280,11 +1549,409 @@ namespace AuraShellInstaller
             catch { }
         }
 
+        public static bool InstallAuraBeatsSuite(InstallOptions opts, string sourceDir, Action<int, string> onProgress, out string message)
+        {
+            message = "AuraBeats DAW instalado.";
+            try
+            {
+                Directory.CreateDirectory(AuraBeatsDir);
+                string targetExe = Path.Combine(AuraBeatsDir, "AuraBeats.exe");
+                bool extracted = false;
+
+                if (HasEmbeddedResource("AuraBeats.Payload.zip"))
+                {
+                    if (onProgress != null) onProgress(90, "Extrayendo AuraBeats DAW integrado...");
+                    extracted = ExtractEmbeddedZip("AuraBeats.Payload.zip", AuraBeatsDir, false);
+                }
+
+                if (!extracted)
+                {
+                    string setupDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? "";
+                    foreach (string zipCand in new[]
+                    {
+                        Path.Combine(setupDir, "AuraBeats-Payload.zip"),
+                        Path.Combine(setupDir, @"build\AuraBeats-Payload.zip"),
+                        Path.Combine(sourceDir ?? "", "AuraBeats-Payload.zip"),
+                        Path.Combine(sourceDir ?? "", @"..\build\AuraBeats-Payload.zip")
+                    })
+                    {
+                        if (File.Exists(zipCand))
+                        {
+                            if (onProgress != null) onProgress(90, "Extrayendo paquete local de AuraBeats DAW...");
+                            extracted = ExtractZipFileOverwrite(zipCand, AuraBeatsDir, false);
+                            if (extracted) break;
+                        }
+                    }
+                }
+
+                if (!extracted)
+                {
+                    string devDir = @"D:\AuraBeats\target\release";
+                    foreach (string exeCand in new[]
+                    {
+                        Path.Combine(sourceDir ?? "", "AuraBeats.exe"),
+                        Path.Combine(devDir, "AuraBeats.exe"),
+                        Path.Combine(devDir, "lemonstudio.exe")
+                    })
+                    {
+                        if (File.Exists(exeCand))
+                        {
+                            SafeCopyFileWithRetry(exeCand, targetExe);
+                            extracted = File.Exists(targetExe);
+                            if (extracted) break;
+                        }
+                    }
+                }
+
+                if (!extracted && !File.Exists(targetExe))
+                {
+                    try
+                    {
+                        if (onProgress != null) onProgress(91, "Descargando AuraBeats DAW desde GitHub...");
+                        ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
+                        string json;
+                        using (var wc = new WebClient())
+                        {
+                            wc.Headers.Add("User-Agent", "AuraOS-Installer/" + TargetVersion);
+                            json = wc.DownloadString(AuraBeatsReleaseApiUrl);
+                        }
+                        var js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                        var rel = js.Deserialize<Dictionary<string, object>>(json);
+                        string dlUrl = "";
+                        string dlName = "";
+                        if (rel != null && rel.ContainsKey("assets") && rel["assets"] is System.Collections.ArrayList)
+                        {
+                            foreach (object item in (System.Collections.ArrayList)rel["assets"])
+                            {
+                                var asset = item as Dictionary<string, object>;
+                                if (asset == null) continue;
+                                string name = asset.ContainsKey("name") && asset["name"] != null ? asset["name"].ToString() : "";
+                                string url = asset.ContainsKey("browser_download_url") && asset["browser_download_url"] != null ? asset["browser_download_url"].ToString() : "";
+                                if ((name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) || name.Equals("AuraBeats.exe", StringComparison.OrdinalIgnoreCase)) && !string.IsNullOrEmpty(url))
+                                {
+                                    dlUrl = url;
+                                    dlName = name;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!string.IsNullOrEmpty(dlUrl))
+                        {
+                            string cacheZip = Path.Combine(Path.GetTempPath(), "AuraOS-Setup-Cache", dlName);
+                            Directory.CreateDirectory(Path.GetDirectoryName(cacheZip));
+                            using (var wc = new WebClient())
+                            {
+                                wc.Headers.Add("User-Agent", "AuraOS-Installer/" + TargetVersion);
+                                wc.DownloadFile(dlUrl, cacheZip);
+                            }
+                            if (dlName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                                extracted = ExtractZipFileOverwrite(cacheZip, AuraBeatsDir, true);
+                            else
+                            {
+                                SafeCopyFileWithRetry(cacheZip, targetExe);
+                                extracted = File.Exists(targetExe);
+                            }
+                        }
+                    }
+                    catch (Exception dlEx)
+                    {
+                        if (!File.Exists(targetExe))
+                        {
+                            message = "AuraBeats DAW omitido (sin paquete local ni conexión: " + dlEx.Message + ")";
+                            return false;
+                        }
+                    }
+                }
+
+                if (!File.Exists(targetExe))
+                {
+                    message = "No se encontró AuraBeats.exe tras extraer el paquete.";
+                    return false;
+                }
+
+                foreach (string assetName in new[] { "AuraBeats_256.png", "AuraBeats.ico" })
+                {
+                    string dstA = Path.Combine(AuraBeatsDir, assetName);
+                    if (!File.Exists(dstA))
+                    {
+                        string srcA = Path.Combine(InstallDir, assetName);
+                        if (!File.Exists(srcA) && !string.IsNullOrEmpty(sourceDir)) srcA = Path.Combine(sourceDir, assetName);
+                        if (File.Exists(srcA)) SafeCopyFileWithRetry(srcA, dstA);
+                    }
+                }
+
+                string abIco = File.Exists(Path.Combine(AuraBeatsDir, "AuraBeats.ico"))
+                    ? Path.Combine(AuraBeatsDir, "AuraBeats.ico")
+                    : (targetExe + ",0");
+
+                if (opts == null || opts.RegisterFileAssociations)
+                {
+                    RegisterProgId("AuraOS.DAW", "Proyecto Musical (AuraBeats DAW)", targetExe, abIco);
+                    foreach (string ext in new[] { ".flp", ".lsp" })
+                        RegisterExtAssociation(ext, "AuraOS.DAW", "Abrir en AuraBeats DAW", targetExe, abIco);
+                }
+
+                if (opts == null || opts.CreateStartMenu)
+                {
+                    string startFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "AuraShell");
+                    Directory.CreateDirectory(startFolder);
+                    CreateShortcut(Path.Combine(startFolder, "AuraBeats DAW.lnk"), targetExe, "", AuraBeatsDir, abIco, "AuraBeats DAW — Estudio de Producción Musical en Rust");
+                }
+                if (opts != null && opts.CreateDesktopShortcuts)
+                {
+                    string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                    CreateShortcut(Path.Combine(desktop, "AuraBeats DAW.lnk"), targetExe, "", AuraBeatsDir, abIco, "AuraBeats DAW");
+                }
+
+                message = "AuraBeats DAW instalado en " + AuraBeatsDir;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                message = "AuraBeats DAW no pudo instalarse: " + ex.Message;
+                return false;
+            }
+        }
+
+        public static bool InstallArtCraftSuite(InstallOptions opts, string sourceDir, Action<int, string> onProgress, out string message)
+        {
+            message = "ArtCraft Suite instalada.";
+            try
+            {
+                Directory.CreateDirectory(ArtCraftDir);
+                string setupDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? "";
+                bool ready = IsArtCraftPresent();
+
+                if (!ready)
+                {
+                    string localZip = null;
+                    foreach (string cand in new[]
+                    {
+                        Path.Combine(setupDir, "ArtCraft-Payload.zip"),
+                        Path.Combine(setupDir, @"build\ArtCraft-Payload.zip"),
+                        Path.Combine(sourceDir ?? "", "ArtCraft-Payload.zip")
+                    })
+                    {
+                        if (File.Exists(cand)) { localZip = cand; break; }
+                    }
+
+                    if (!string.IsNullOrEmpty(localZip))
+                    {
+                        if (onProgress != null) onProgress(94, "Extrayendo ArtCraft Suite local...");
+                        ExtractZipFileOverwrite(localZip, ArtCraftDir, true);
+                        ready = IsArtCraftPresent();
+                    }
+                    else
+                    {
+                        try
+                        {
+                            if (onProgress != null) onProgress(94, "Descargando ArtCraft Suite oficial (getartcraft.com)...");
+                            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
+                            string zipUrl = ArtCraftFallbackZipUrl;
+                            try
+                            {
+                                string json;
+                                using (var wc = new WebClient())
+                                {
+                                    wc.Headers.Add("User-Agent", "AuraOS-Installer/" + TargetVersion);
+                                    json = wc.DownloadString(ArtCraftLatestApiUrl);
+                                }
+                                var js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                                var rel = js.Deserialize<Dictionary<string, object>>(json);
+                                if (rel != null && rel.ContainsKey("assets") && rel["assets"] is System.Collections.ArrayList)
+                                {
+                                    foreach (object item in (System.Collections.ArrayList)rel["assets"])
+                                    {
+                                        var asset = item as Dictionary<string, object>;
+                                        if (asset == null) continue;
+                                        string name = asset.ContainsKey("name") && asset["name"] != null ? asset["name"].ToString() : "";
+                                        string url = asset.ContainsKey("browser_download_url") && asset["browser_download_url"] != null ? asset["browser_download_url"].ToString() : "";
+                                        if (name.IndexOf("windows-x64", StringComparison.OrdinalIgnoreCase) >= 0
+                                            && name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                                            && !string.IsNullOrEmpty(url))
+                                        {
+                                            zipUrl = url;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            catch { }
+
+                            string cacheZip = Path.Combine(Path.GetTempPath(), "AuraOS-Setup-Cache", "artcraft-windows-x64-portable.zip");
+                            Directory.CreateDirectory(Path.GetDirectoryName(cacheZip));
+                            using (var wc = new WebClient())
+                            {
+                                wc.Headers.Add("User-Agent", "AuraOS-Installer/" + TargetVersion);
+                                wc.DownloadFile(zipUrl, cacheZip);
+                            }
+                            ExtractZipFileOverwrite(cacheZip, ArtCraftDir, true);
+                            ready = IsArtCraftPresent();
+                        }
+                        catch (Exception ex)
+                        {
+                            message = "ArtCraft omitido sin internet (se puede instalar luego desde Aura Studio): " + ex.Message;
+                            return false;
+                        }
+                    }
+                }
+
+                string launcherExe = Path.Combine(ArtCraftDir, "artcraft-launcher.exe");
+                if (!File.Exists(launcherExe))
+                {
+                    foreach (string c in new[] { "ArtCraft Launcher.exe", "ArtCraft.exe" })
+                    {
+                        string p = Path.Combine(ArtCraftDir, c);
+                        if (File.Exists(p)) { launcherExe = p; break; }
+                    }
+                }
+
+                foreach (string assetName in new[] { "ArtCraft_256.png", "ArtCraft.ico" })
+                {
+                    string dstA = Path.Combine(ArtCraftDir, assetName);
+                    if (!File.Exists(dstA))
+                    {
+                        string srcA = Path.Combine(InstallDir, assetName);
+                        if (!File.Exists(srcA) && !string.IsNullOrEmpty(sourceDir)) srcA = Path.Combine(sourceDir, assetName);
+                        if (File.Exists(srcA)) SafeCopyFileWithRetry(srcA, dstA);
+                    }
+                }
+
+                if (File.Exists(launcherExe))
+                {
+                    string acIco = File.Exists(Path.Combine(ArtCraftDir, "ArtCraft.ico"))
+                        ? Path.Combine(ArtCraftDir, "ArtCraft.ico")
+                        : (launcherExe + ",0");
+
+                    if (opts == null || opts.CreateStartMenu)
+                    {
+                        string startFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "AuraShell");
+                        Directory.CreateDirectory(startFolder);
+                        CreateShortcut(Path.Combine(startFolder, "ArtCraft Suite.lnk"), launcherExe, "", ArtCraftDir, acIco, "ArtCraft Suite — Herramientas Creativas Open Source");
+                    }
+                    if (opts != null && opts.CreateDesktopShortcuts)
+                    {
+                        string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                        CreateShortcut(Path.Combine(desktop, "ArtCraft Suite.lnk"), launcherExe, "", ArtCraftDir, acIco, "ArtCraft Suite");
+                    }
+                    message = "ArtCraft Suite instalada en " + ArtCraftDir;
+                    return true;
+                }
+
+                message = "No se encontró el ejecutable de ArtCraft.";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                message = "ArtCraft no pudo instalarse: " + ex.Message;
+                return false;
+            }
+        }
+
         public static void PerformUninstall()
+        {
+            PerformUninstall(false);
+        }
+
+        private static void DeleteAuraValuesInSubKey(RegistryKey root, string subKeyPath)
+        {
+            try
+            {
+                using (var k = root.OpenSubKey(subKeyPath, true))
+                {
+                    if (k == null) return;
+                    var delNames = new List<string>();
+                    foreach (string name in k.GetValueNames())
+                    {
+                        string v = "";
+                        try { object raw = k.GetValue(name); if (raw != null) v = raw.ToString(); } catch { }
+                        if (name.StartsWith("AuraOS.", StringComparison.OrdinalIgnoreCase)
+                            || name.IndexOf("AuraShell", StringComparison.OrdinalIgnoreCase) >= 0
+                            || name.IndexOf("AuraFiles", StringComparison.OrdinalIgnoreCase) >= 0
+                            || v.IndexOf("AuraShell", StringComparison.OrdinalIgnoreCase) >= 0
+                            || v.IndexOf("AuraFiles", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            delNames.Add(name);
+                        }
+                    }
+                    foreach (string n in delNames)
+                    {
+                        try { k.DeleteValue(n, false); } catch { }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void CleanDirectoryShellKeys(string shellPath)
+        {
+            try
+            {
+                try { Registry.CurrentUser.DeleteSubKeyTree(shellPath + @"\open_aurafiles", false); } catch { }
+                using (var sk = Registry.CurrentUser.OpenSubKey(shellPath, true))
+                {
+                    if (sk == null) return;
+                    try
+                    {
+                        object defVal = sk.GetValue("");
+                        if (defVal != null && defVal.ToString().IndexOf("aura", StringComparison.OrdinalIgnoreCase) >= 0)
+                            sk.DeleteValue("", false);
+                    }
+                    catch { }
+
+                    foreach (string sub in sk.GetSubKeyNames())
+                    {
+                        bool drop = sub.IndexOf("aurafiles", StringComparison.OrdinalIgnoreCase) >= 0
+                            || sub.IndexOf("auraos", StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (!drop)
+                        {
+                            try
+                            {
+                                using (var cmd = sk.OpenSubKey(sub + @"\command", false))
+                                {
+                                    object cv = cmd != null ? cmd.GetValue("") : null;
+                                    if (cv != null && cv.ToString().IndexOf("Aura", StringComparison.OrdinalIgnoreCase) >= 0)
+                                        drop = true;
+                                }
+                            }
+                            catch { }
+                        }
+                        if (drop)
+                        {
+                            try { sk.DeleteSubKeyTree(sub, false); } catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static void PerformUninstall(bool scheduleSelfCleanup)
         {
             try
             {
                 StopRunningApps();
+
+                // Restore Windows Taskbar + Desktop + WorkArea natively first (NEVER alters power plan!)
+                try
+                {
+                    IntPtr tray = FindWindowW("Shell_TrayWnd", null);
+                    if (tray != IntPtr.Zero) ShowWindow(tray, 5);
+                    IntPtr secTray = FindWindowW("Shell_SecondaryTrayWnd", null);
+                    if (secTray != IntPtr.Zero) ShowWindow(secTray, 5);
+                    IntPtr progman = FindWindowW("Progman", null);
+                    if (progman != IntPtr.Zero) ShowWindow(progman, 5);
+                    RECT fullWa = new RECT
+                    {
+                        Left = 0,
+                        Top = 0,
+                        Right = (int)SystemParameters.PrimaryScreenWidth,
+                        Bottom = Math.Max(400, (int)SystemParameters.PrimaryScreenHeight - 48)
+                    };
+                    SystemParametersInfoW(0x002F, 0, ref fullWa, 0x0002 | 0x0001);
+                }
+                catch { }
+
                 string restoreScript = Path.Combine(InstallDir, "restore-windows.ps1");
                 if (File.Exists(restoreScript))
                 {
@@ -1293,34 +1960,40 @@ namespace AuraShellInstaller
                         var p = Process.Start(new ProcessStartInfo
                         {
                             FileName = "powershell.exe",
-                            Arguments = "-ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + restoreScript + "\"",
+                            Arguments = "-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File \"" + restoreScript + "\"",
                             UseShellExecute = false,
                             CreateNoWindow = true
                         });
-                        if (p != null) p.WaitForExit(3500);
+                        if (p != null) p.WaitForExit(4500);
                     }
                     catch { }
                 }
 
                 string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                foreach (string name in new[] { "AuraShell.lnk", "AuraFiles.lnk" })
+                foreach (string name in new[] { "AuraShell.lnk", "AuraFiles.lnk", "AuraBeats DAW.lnk", "ArtCraft Suite.lnk" })
                 {
                     string p = Path.Combine(desktop, name);
-                    if (File.Exists(p)) File.Delete(p);
+                    try { if (File.Exists(p)) File.Delete(p); } catch { }
                 }
 
                 string startupLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "AuraShell.lnk");
-                if (File.Exists(startupLnk)) File.Delete(startupLnk);
+                try { if (File.Exists(startupLnk)) File.Delete(startupLnk); } catch { }
                 try { using (var rk = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true)) { if (rk != null) rk.DeleteValue("AuraShell", false); } } catch { }
+                try { using (var sa = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", true)) { if (sa != null) sa.DeleteValue("AuraShell", false); } } catch { }
                 try { using (var sk = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", true)) { if (sk != null) sk.DeleteValue("StartupDelayInMSec", false); } } catch { }
 
                 string startFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "AuraShell");
-                if (Directory.Exists(startFolder)) Directory.Delete(startFolder, true);
+                try { if (Directory.Exists(startFolder)) Directory.Delete(startFolder, true); } catch { }
 
-                try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\Directory\shell\open_aurafiles", false); } catch { }
-                try { using (var r = Registry.CurrentUser.OpenSubKey(@"Software\Classes\Directory\shell", true)) { if (r != null) r.DeleteValue("", false); } } catch { }
-                try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\Directory\Background\shell\open_aurafiles", false); } catch { }
+                CleanDirectoryShellKeys(@"Software\Classes\Directory\shell");
+                CleanDirectoryShellKeys(@"Software\Classes\Directory\Background\shell");
+                CleanDirectoryShellKeys(@"Software\Classes\Folder\shell");
                 try { Registry.CurrentUser.DeleteSubKeyTree(UninstallRegKey, false); } catch { }
+                UnregisterSuiteFileAssociations();
+
+                DeleteAuraValuesInSubKey(Registry.CurrentUser, @"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache");
+                DeleteAuraValuesInSubKey(Registry.CurrentUser, @"Software\Microsoft\Windows\ShellNoRoam\MUICache");
+                try { SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero); } catch { }
 
                 foreach (string stem in AllSuiteStems)
                 {
@@ -1330,12 +2003,54 @@ namespace AuraShellInstaller
                         try { if (File.Exists(p)) File.Delete(p); } catch { }
                     }
                 }
-                foreach (string f in new[] { "settings.json", "settings_v3.json", "install_state.json", "version.json", "AuraShell.log", "restore-windows.ps1", "APBOptimizer.ps1" })
+                foreach (string extra in new[] { "AuraBeats.ico", "AuraBeats_256.png", "ArtCraft.ico", "ArtCraft_256.png", "settings.json", "settings_v3.json", "install_state.json", "version.json", "AuraShell.log", "AuraShell_v3.log", "restore-windows.ps1", "APBOptimizer.ps1" })
                 {
-                    string p = Path.Combine(InstallDir, f);
+                    string p = Path.Combine(InstallDir, extra);
                     try { if (File.Exists(p)) File.Delete(p); } catch { }
                 }
-                UnregisterSuiteFileAssociations();
+
+                try
+                {
+                    if (Directory.Exists(InstallDir))
+                    {
+                        foreach (string oldf in Directory.GetFiles(InstallDir, "*.old*"))
+                        {
+                            try { File.Delete(oldf); } catch { }
+                        }
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    if (Process.GetProcessesByName("explorer").Length == 0)
+                        Process.Start(new ProcessStartInfo { FileName = "explorer.exe", UseShellExecute = true });
+                }
+                catch { }
+
+                if (scheduleSelfCleanup && Directory.Exists(InstallDir))
+                {
+                    string selfDir = NormalizeDir(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? "");
+                    if (AreSamePath(selfDir, InstallDir))
+                    {
+                        try
+                        {
+                            Process.Start(new ProcessStartInfo
+                            {
+                                FileName = "cmd.exe",
+                                Arguments = "/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"" + InstallDir + "\"",
+                                UseShellExecute = false,
+                                CreateNoWindow = true,
+                                WindowStyle = ProcessWindowStyle.Hidden
+                            });
+                        }
+                        catch { }
+                    }
+                    else
+                    {
+                        try { Directory.Delete(InstallDir, true); } catch { }
+                    }
+                }
             }
             catch { }
         }
@@ -1399,15 +2114,58 @@ namespace AuraShellInstaller
 
         private static void UnregisterSuiteFileAssociations()
         {
-            foreach (string pid in new[] { "AuraOS.PDF", "AuraOS.Photos", "AuraOS.Player", "AuraOS.Notes" })
+            foreach (string pid in new[] { "AuraOS.PDF", "AuraOS.Photos", "AuraOS.Player", "AuraOS.Notes", "AuraOS.DAW" })
                 try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\" + pid, false); } catch { }
-            foreach (string ext in new[] { ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ico", ".mp4", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".mp3", ".wav", ".flac", ".ogg", ".txt", ".md", ".json", ".log", ".ini", ".cfg", ".toml", ".yaml", ".ps1" })
+            try
+            {
+                using (var cls = Registry.CurrentUser.OpenSubKey(@"Software\Classes", true))
+                {
+                    if (cls != null)
+                    {
+                        foreach (string sk in cls.GetSubKeyNames())
+                        {
+                            if (sk.StartsWith("AuraOS.", StringComparison.OrdinalIgnoreCase)
+                                || sk.StartsWith("AuraFiles", StringComparison.OrdinalIgnoreCase))
+                            {
+                                try { cls.DeleteSubKeyTree(sk, false); } catch { }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            string[] exts = new[] { ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ico", ".mp4", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".mp3", ".wav", ".flac", ".ogg", ".txt", ".md", ".json", ".log", ".ini", ".cfg", ".toml", ".yaml", ".ps1", ".flp", ".lsp" };
+            foreach (string ext in exts)
+            {
                 try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\SystemFileAssociations\" + ext + @"\shell\open_auraos", false); } catch { }
+                try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\SystemFileAssociations\" + ext + @"\shell\open_aurabeats", false); } catch { }
+                DeleteAuraValuesInSubKey(Registry.CurrentUser, @"Software\Classes\" + ext + @"\OpenWithProgids");
+                DeleteAuraValuesInSubKey(Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\" + ext + @"\OpenWithProgids");
+                try
+                {
+                    using (var uc = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\" + ext + @"\UserChoice", false))
+                    {
+                        object pVal = uc != null ? uc.GetValue("ProgId") : null;
+                        if (pVal != null && pVal.ToString().StartsWith("AuraOS.", StringComparison.OrdinalIgnoreCase))
+                        {
+                            try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\" + ext + @"\UserChoice", false); } catch { }
+                        }
+                    }
+                }
+                catch { }
+            }
         }
 
         public static void StopRunningApps()
         {
-            foreach (string procName in new[] { "AuraWallpaper", "AuraShell" })
+            string[] names = new[]
+            {
+                "AuraWallpaper", "AuraShell", "AuraSettings", "AuraFiles",
+                "AuraTasks", "AuraPDF", "AuraPhotos", "AuraPlayer",
+                "AuraNotes", "AuraShot", "AuraLock", "AuraBeats"
+            };
+            foreach (string procName in names)
             {
                 try
                 {
@@ -1418,10 +2176,10 @@ namespace AuraShellInstaller
                             if (!p.HasExited)
                             {
                                 p.CloseMainWindow();
-                                if (!p.WaitForExit(1000))
+                                if (!p.WaitForExit(500))
                                 {
                                     p.Kill();
-                                    p.WaitForExit(3000);
+                                    p.WaitForExit(2000);
                                 }
                             }
                         }
@@ -1430,8 +2188,24 @@ namespace AuraShellInstaller
                     }
                 }
                 catch { }
+                try
+                {
+                    if (Process.GetProcessesByName(procName).Length > 0)
+                    {
+                        var tk = Process.Start(new ProcessStartInfo
+                        {
+                            FileName = "taskkill.exe",
+                            Arguments = "/F /T /IM " + procName + ".exe",
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            WindowStyle = ProcessWindowStyle.Hidden
+                        });
+                        if (tk != null) tk.WaitForExit(2000);
+                    }
+                }
+                catch { }
             }
-            Thread.Sleep(300);
+            Thread.Sleep(350);
         }
 
         private static void CreateShortcut(string lnkPath, string target, string args, string workDir, string iconLoc, string desc)
@@ -1490,6 +2264,9 @@ namespace AuraShellInstaller
         private readonly InstallOptions _opts;
         private readonly InstallStateRecord _installState;
         private readonly bool _isInstalled;
+        private readonly StandaloneTaskMode _standaloneMode;
+        private bool _standaloneStarted = false;
+        private bool _uninstalledClean = false;
         private int _step = 0; // 0 = Sistema & Hardware, 1 = Módulos, 2 = Integración & APB, 3 = Instalación
         private bool _busy = false;
         private bool _finishedOk = false;
@@ -1510,9 +2287,30 @@ namespace AuraShellInstaller
 
         public InstallerWindow() : this(0) { }
 
+        public InstallerWindow(StandaloneTaskMode mode) : this(mode == StandaloneTaskMode.FullWizard ? 0 : 3)
+        {
+            _standaloneMode = mode;
+            if (mode == StandaloneTaskMode.InstallAuraBeatsOnly)
+                Title = "AuraBeats DAW — Instalador Aura Studio";
+            else if (mode == StandaloneTaskMode.InstallArtCraftOnly)
+                Title = "ArtCraft Suite — Instalador Aura Studio";
+
+            if (mode != StandaloneTaskMode.FullWizard)
+            {
+                ContentRendered += (s, e) =>
+                {
+                    if (!_standaloneStarted)
+                    {
+                        _standaloneStarted = true;
+                        StartStandaloneCreativeFlow(_standaloneMode);
+                    }
+                };
+            }
+        }
+
         public InstallerWindow(int initialStep)
         {
-            Title = "AuraOS v5.2 — Instalador Inteligente";
+            Title = "AuraOS v" + InstallerProgram.TargetVersion + " — Instalador Inteligente";
             Width = 748;
             SizeToContent = SizeToContent.Height;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -1561,7 +2359,7 @@ namespace AuraShellInstaller
                 Margin = new Thickness(10, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
-            _versionBadgeTxt = new TextBlock { Text = "v5.6.0", Foreground = Brushes.White, FontSize = 10.6, FontWeight = FontWeights.SemiBold };
+            _versionBadgeTxt = new TextBlock { Text = "v" + InstallerProgram.TargetVersion, Foreground = Brushes.White, FontSize = 10.6, FontWeight = FontWeights.SemiBold };
             _versionBadge.Child = _versionBadgeTxt;
             titleRow.Children.Add(_versionBadge);
             titleStack.Children.Add(titleRow);
@@ -1629,7 +2427,7 @@ namespace AuraShellInstaller
         {
             VersionManifest inst, avail;
             bool hasNewer = InstallerProgram.HasNewerVersionAvailable(out inst, out avail);
-            string verStr = avail != null && !string.IsNullOrEmpty(avail.Version) ? avail.Version : "5.6.0";
+            string verStr = avail != null && !string.IsNullOrEmpty(avail.Version) ? avail.Version : InstallerProgram.TargetVersion;
             if (!_isInstalled)
             {
                 _versionBadge.Background = new SolidColorBrush(Violet);
@@ -1718,7 +2516,7 @@ namespace AuraShellInstaller
             vcGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.2, GridUnitType.Star) });
 
             vcGrid.Children.Add(MakeStatCell("INSTALADA ACTUALMENTE", inst != null ? ("v" + inst.Version) : (_isInstalled ? "Instalada" : "Sin instalar"), Brushes.White));
-            var c2 = MakeStatCell("PAQUETE DISPONIBLE", avail != null ? ("v" + avail.Version) : "v5.6.0", new SolidColorBrush(VioletHover));
+            var c2 = MakeStatCell("PAQUETE DISPONIBLE", avail != null ? ("v" + avail.Version) : ("v" + InstallerProgram.TargetVersion), new SolidColorBrush(VioletHover));
             Grid.SetColumn(c2, 1); vcGrid.Children.Add(c2);
             var c3 = MakeStatCell("SISTEMA DETECTADO", _hw.WindowsLabel, TextPrimary);
             Grid.SetColumn(c3, 2); vcGrid.Children.Add(c3);
@@ -1876,15 +2674,19 @@ namespace AuraShellInstaller
             topBar.Children.Add(new TextBlock { Text = "SELECCIÓN MODULAR DE COMPONENTES (SUITE 100% RUST)", Foreground = new SolidColorBrush(VioletHover), FontSize = 10.4, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center });
 
             var quickRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-            quickRow.Children.Add(MakeChipButton("Todo (11)", false, () =>
+            quickRow.Children.Add(MakeChipButton("Todo + Studio", false, () =>
             {
                 foreach (string m in InstallerProgram.AllSuiteStems) _opts.SelectedModules.Add(m);
+                _opts.InstallAuraBeats = true;
+                _opts.InstallArtCraft = true;
                 RenderStep();
             }));
             var minBtn = MakeChipButton("Solo Núcleo Ligero", false, () =>
             {
                 _opts.SelectedModules.Clear();
                 foreach (string c in InstallerProgram.CoreStems) _opts.SelectedModules.Add(c);
+                _opts.InstallAuraBeats = false;
+                _opts.InstallArtCraft = false;
                 RenderStep();
             });
             minBtn.Margin = new Thickness(6, 0, 0, 0);
@@ -1982,9 +2784,89 @@ namespace AuraShellInstaller
             }
 
             sp.Children.Add(grid);
+
+            sp.Children.Add(new TextBlock
+            {
+                Text = "SUITE CREATIVA · AURA STUDIO (OPCIONAL)",
+                Foreground = new SolidColorBrush(VioletHover),
+                FontSize = 10.2,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 12, 0, 6)
+            });
+            var creativeGrid = new Grid();
+            creativeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            creativeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var abCard = MakeCreativeCard(
+                "AuraBeats DAW",
+                InstallerProgram.HasEmbeddedResource("AuraBeats.Payload.zip") ? "Integrado" : "Opcional",
+                "Estudio DAW en Rust · Mixer, Piano Roll y 28 plugins nativos",
+                _opts.InstallAuraBeats,
+                () => { _opts.InstallAuraBeats = !_opts.InstallAuraBeats; RenderStep(); });
+            abCard.Margin = new Thickness(0, 0, 4, 0);
+            creativeGrid.Children.Add(abCard);
+
+            var acCard = MakeCreativeCard(
+                "ArtCraft Suite",
+                "getartcraft.com",
+                "Suite creativa open-source todo en uno (Diseño, Vector y Video)",
+                _opts.InstallArtCraft,
+                () => { _opts.InstallArtCraft = !_opts.InstallArtCraft; RenderStep(); });
+            acCard.Margin = new Thickness(4, 0, 0, 0);
+            Grid.SetColumn(acCard, 1);
+            creativeGrid.Children.Add(acCard);
+
+            sp.Children.Add(creativeGrid);
             card.Child = sp;
             stack.Children.Add(card);
             return stack;
+        }
+
+        private Border MakeCreativeCard(string title, string badge, string desc, bool on, Action onToggle)
+        {
+            var card = new Border
+            {
+                CornerRadius = new CornerRadius(11),
+                Background = on ? new SolidColorBrush(Color.FromRgb(30, 30, 44)) : new SolidColorBrush(CardSubtle),
+                BorderBrush = on ? new SolidColorBrush(Color.FromArgb(145, Violet.R, Violet.G, Violet.B)) : new SolidColorBrush(Color.FromRgb(40, 40, 56)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 7, 10, 7),
+                Cursor = Cursors.Hand
+            };
+            var rg = new Grid();
+            rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var txtSp = new StackPanel();
+            var nameRow = new StackPanel { Orientation = Orientation.Horizontal };
+            nameRow.Children.Add(new TextBlock { Text = title, Foreground = Brushes.White, FontSize = 11.6, FontWeight = FontWeights.SemiBold });
+            nameRow.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Background = new SolidColorBrush(Color.FromArgb(40, Violet.R, Violet.G, Violet.B)),
+                Padding = new Thickness(5, 1, 5, 1),
+                Margin = new Thickness(6, 0, 0, 0),
+                Child = new TextBlock { Text = badge, Foreground = new SolidColorBrush(VioletHover), FontSize = 8.8, FontWeight = FontWeights.SemiBold }
+            });
+            txtSp.Children.Add(nameRow);
+            txtSp.Children.Add(new TextBlock { Text = desc, Foreground = TextMuted, FontSize = 9.8, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 2, 6, 0) });
+            rg.Children.Add(txtSp);
+
+            var check = new Border
+            {
+                Width = 20, Height = 20, CornerRadius = new CornerRadius(6),
+                Background = on ? new SolidColorBrush(Violet) : new SolidColorBrush(Color.FromRgb(38, 38, 52)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(74, 74, 96)),
+                BorderThickness = new Thickness(on ? 0 : 1),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock { Text = on ? "✓" : "", Foreground = Brushes.White, FontSize = 11, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }
+            };
+            Grid.SetColumn(check, 1);
+            rg.Children.Add(check);
+
+            card.Child = rg;
+            card.MouseLeftButtonDown += (s, e) => onToggle();
+            return card;
         }
 
         // ==================== STEP 3: WINDOWS INTEGRATION + SMART APBOPTIMIZER ====================
@@ -2117,9 +2999,12 @@ namespace AuraShellInstaller
             var sp = new StackPanel();
 
             var hdr = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+            string step4Title = "Instalando AuraOS v" + InstallerProgram.TargetVersion + "...";
+            if (_standaloneMode == StandaloneTaskMode.InstallAuraBeatsOnly) step4Title = "Instalando AuraBeats DAW...";
+            else if (_standaloneMode == StandaloneTaskMode.InstallArtCraftOnly) step4Title = "Instalando ArtCraft Suite...";
             _progressHeadlineTxt = new TextBlock
             {
-                Text = _finishedOk ? "Instalación completada con éxito" : "Instalando AuraOS v5.3...",
+                Text = _finishedOk ? "Instalación completada con éxito" : step4Title,
                 Foreground = Brushes.White,
                 FontSize = 14,
                 FontWeight = FontWeights.SemiBold
@@ -2169,7 +3054,7 @@ namespace AuraShellInstaller
                 FontFamily = new FontFamily("Consolas"),
                 FontSize = 10.6,
                 Padding = new Thickness(10, 8, 10, 8),
-                Text = _finishedOk ? "[100%] AuraOS v5.2 listo.\r\n" : "[0%] Iniciando asistente de instalación profunda...\r\n"
+                Text = _finishedOk ? ("[100%] AuraOS v" + InstallerProgram.TargetVersion + " listo.\r\n") : "[0%] Iniciando asistente de instalación profunda...\r\n"
             };
             sp.Children.Add(_installLogBox);
             card.Child = sp;
@@ -2212,17 +3097,34 @@ namespace AuraShellInstaller
             }
             else if (_step == 2)
             {
-                string label = _isInstalled ? "Aplicar y Actualizar AuraOS" : "Instalar AuraOS v5.2";
+                string label = _isInstalled ? "Aplicar y Actualizar AuraOS" : ("Instalar AuraOS v" + InstallerProgram.TargetVersion);
                 _footerRight.Children.Add(MakeActionBtn(label, Violet, VioletHover, Colors.White, () => StartInstallFlow(false, false)));
             }
             else
             {
-                _finishOpenBtn = MakeActionBtn("Abrir AuraOS", Color.FromRgb(24, 62, 42), Emerald, Colors.White, () =>
+                string openLbl = "Abrir AuraOS";
+                if (_standaloneMode == StandaloneTaskMode.InstallAuraBeatsOnly) openLbl = "Abrir AuraBeats DAW";
+                else if (_standaloneMode == StandaloneTaskMode.InstallArtCraftOnly) openLbl = "Abrir ArtCraft Suite";
+
+                _finishOpenBtn = MakeActionBtn(openLbl, Color.FromRgb(24, 62, 42), Emerald, Colors.White, () =>
                 {
                     try
                     {
-                        string exe = Path.Combine(InstallerProgram.InstallDir, "AuraShell.exe");
-                        if (File.Exists(exe)) Process.Start(new ProcessStartInfo { FileName = exe, WorkingDirectory = InstallerProgram.InstallDir, UseShellExecute = true });
+                        if (_standaloneMode == StandaloneTaskMode.InstallAuraBeatsOnly)
+                        {
+                            string ab = Path.Combine(InstallerProgram.AuraBeatsDir, "AuraBeats.exe");
+                            if (File.Exists(ab)) Process.Start(new ProcessStartInfo { FileName = ab, WorkingDirectory = InstallerProgram.AuraBeatsDir, UseShellExecute = true });
+                        }
+                        else if (_standaloneMode == StandaloneTaskMode.InstallArtCraftOnly)
+                        {
+                            string ac = Path.Combine(InstallerProgram.ArtCraftDir, "artcraft-launcher.exe");
+                            if (File.Exists(ac)) Process.Start(new ProcessStartInfo { FileName = ac, WorkingDirectory = InstallerProgram.ArtCraftDir, UseShellExecute = true });
+                        }
+                        else
+                        {
+                            string exe = Path.Combine(InstallerProgram.InstallDir, "AuraShell.exe");
+                            if (File.Exists(exe)) Process.Start(new ProcessStartInfo { FileName = exe, WorkingDirectory = InstallerProgram.InstallDir, UseShellExecute = true });
+                        }
                     }
                     catch { }
                 });
@@ -2230,7 +3132,12 @@ namespace AuraShellInstaller
                 _finishOpenBtn.Margin = new Thickness(0, 0, 8, 0);
                 _footerRight.Children.Add(_finishOpenBtn);
 
-                var closeBtn = MakeActionBtn(_busy ? "Instalando..." : "Cerrar", CardBg, CardBorder, Colors.White, () => { if (!_busy) Close(); });
+                var closeBtn = MakeActionBtn(_busy ? "Instalando..." : "Cerrar", CardBg, CardBorder, Colors.White, () =>
+                {
+                    if (_busy) return;
+                    if (_uninstalledClean) InstallerProgram.PerformUninstall(true);
+                    Close();
+                });
                 _footerRight.Children.Add(closeBtn);
             }
         }
@@ -2308,20 +3215,89 @@ namespace AuraShellInstaller
             }
         }
 
+        private async void StartStandaloneCreativeFlow(StandaloneTaskMode mode)
+        {
+            if (_busy) return;
+            _busy = true;
+            _finishedOk = false;
+
+            Action<int, string> pushProgress = (pct, msg) =>
+            {
+                Dispatcher.Invoke(() =>
+                {
+                    if (_progressPctTxt != null) _progressPctTxt.Text = pct + "%";
+                    if (_progressHeadlineTxt != null) _progressHeadlineTxt.Text = msg;
+                    if (_progressFill != null) _progressFill.Width = Math.Max(14, (pct / 100.0) * 644.0);
+                    if (_installLogBox != null)
+                    {
+                        _installLogBox.AppendText("[" + pct + "%] " + msg + "\r\n");
+                        _installLogBox.ScrollToEnd();
+                    }
+                });
+            };
+
+            string resultMsg = "";
+            bool ok = await Task.Run(() =>
+            {
+                string srcDir = InstallerProgram.ResolveSourceDir();
+                bool success;
+                if (mode == StandaloneTaskMode.InstallAuraBeatsOnly)
+                {
+                    pushProgress(15, "Preparando AuraBeats DAW...");
+                    success = InstallerProgram.InstallAuraBeatsSuite(_opts, srcDir, pushProgress, out resultMsg);
+                    if (success)
+                    {
+                        var st = InstallerProgram.LoadInstallState();
+                        st.AuraBeatsInstalled = true;
+                        InstallerProgram.SaveInstallState(st);
+                    }
+                }
+                else
+                {
+                    pushProgress(15, "Preparando ArtCraft Suite...");
+                    success = InstallerProgram.InstallArtCraftSuite(_opts, srcDir, pushProgress, out resultMsg);
+                    if (success)
+                    {
+                        var st = InstallerProgram.LoadInstallState();
+                        st.ArtCraftInstalled = true;
+                        InstallerProgram.SaveInstallState(st);
+                    }
+                }
+                pushProgress(success ? 100 : 100, resultMsg);
+                return success;
+            });
+
+            _busy = false;
+            _finishedOk = ok;
+            RenderStepper();
+            _footerLeft.Children.Clear();
+            _footerRight.Children.Clear();
+            BuildFooter();
+
+            if (_progressFill != null) _progressFill.Background = new SolidColorBrush(ok ? Emerald : Coral);
+            if (_progressHeadlineTxt != null) _progressHeadlineTxt.Text = resultMsg;
+            if (_installLogBox != null)
+            {
+                _installLogBox.AppendText((ok ? "[OK] " : "[ERROR] ") + resultMsg + "\r\n");
+                _installLogBox.ScrollToEnd();
+            }
+        }
+
         private async void RunUninstallAsync()
         {
             if (_busy) return;
             _busy = true;
             _step = 3;
             RenderStep();
-            if (_progressHeadlineTxt != null) _progressHeadlineTxt.Text = "Desinstalando AuraOS y restaurando barra clásica de Windows...";
-            await Task.Run(() => InstallerProgram.PerformUninstall());
+            if (_progressHeadlineTxt != null) _progressHeadlineTxt.Text = "Desinstalando AuraOS por completo y restaurando Windows...";
+            await Task.Run(() => InstallerProgram.PerformUninstall(false));
             _busy = false;
             _finishedOk = false;
+            _uninstalledClean = true;
             if (_progressPctTxt != null) _progressPctTxt.Text = "100%";
             if (_progressFill != null) { _progressFill.Width = 644; _progressFill.Background = new SolidColorBrush(Emerald); }
-            if (_progressHeadlineTxt != null) _progressHeadlineTxt.Text = "AuraOS desinstalado y Windows restaurado correctamente.";
-            if (_installLogBox != null) _installLogBox.AppendText("[OK] Desinstalación limpia completada.\r\n");
+            if (_progressHeadlineTxt != null) _progressHeadlineTxt.Text = "AuraOS desinstalado por completo y Windows restaurado correctamente.";
+            if (_installLogBox != null) _installLogBox.AppendText("[OK] Desinstalación limpia sin rastros completada.\r\n");
             RefreshBadge();
             _footerLeft.Children.Clear();
             _footerRight.Children.Clear();

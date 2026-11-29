@@ -134,6 +134,20 @@ struct StartupCatalog {
     drives: Vec<DriveInfo>,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+struct TopBarSig {
+    cur_min: u32,
+    active_window: String,
+    cpu_pct_i: i32,
+    ram_tenths: i32,
+    master_vol: i32,
+    master_muted: bool,
+    keyboard_lang: String,
+    temp_c: i32,
+    city: String,
+    playing: bool,
+}
+
 struct ShellRuntime {
     gpu: GpuEngine,
     state: AppState,
@@ -209,10 +223,11 @@ struct ShellRuntime {
     slow_tick_count: u32,
     fast_tick_count: u32,
     anim_interval_ms: u32,
+    fast_interval_ms: u32,
     music_anim_accum: f32,
     last_clock_min: u32,
     last_fg_hwnd_seen: isize,
-    last_topbar_sig: String,
+    last_topbar_sig: TopBarSig,
     telemetry: TelemetryWorker,
     update_rx: Receiver<UpdateInfo>,
     auto_update_triggered: bool,
@@ -542,10 +557,11 @@ fn run_shell() -> windows::core::Result<()> {
         slow_tick_count: 0,
         fast_tick_count: 0,
         anim_interval_ms: 16,
+        fast_interval_ms: 120,
         music_anim_accum: 0.0,
         last_clock_min: u32::MAX,
         last_fg_hwnd_seen: 0,
-        last_topbar_sig: String::new(),
+        last_topbar_sig: TopBarSig::default(),
         telemetry: TelemetryWorker::spawn(),
         update_rx: updater::spawn_update_watcher(upd_settings),
         auto_update_triggered: false,
@@ -1663,6 +1679,12 @@ impl ShellRuntime {
                     self.state.aurabeats_plugin_count = win32_shell::count_aurabeats_plugins();
                 }
             }
+            Action::LaunchArtCraft => {
+                self.hide_all_overlays_immediately();
+                if !win32_shell::launch_artcraft() {
+                    self.state.artcraft_installed = win32_shell::resolve_artcraft_path().is_some();
+                }
+            }
             Action::LaunchAuraApp(exe) => {
                 self.hide_all_overlays_immediately();
                 let _ = win32_shell::launch_aura_app(exe, None);
@@ -2359,7 +2381,7 @@ impl ShellRuntime {
                 self.dock_preview.shutdown();
                 self.genie.shutdown();
                 self.wallpaper.shutdown();
-                win32_shell::restore_windows_safely();
+                win32_shell::perform_complete_uninstall_and_restore();
                 unsafe { PostQuitMessage(0); }
             }
             Action::PowerSleep => {
@@ -2567,8 +2589,11 @@ impl ShellRuntime {
             self.redraw_topbar();
             self.redraw_dock();
             self.redraw_all_widgets();
-            // Only prewarm tiny icons for open windows (ZERO 100MB eager wallpaper/cover decoding at idle!)
-            self.gpu.prewarm_icons(self.state.open_windows.iter().map(|w| w.exe_path.clone()));
+            // Only prewarm tiny icons for open windows & creative hubs (ZERO 100MB eager wallpaper/cover decoding at idle!)
+            let mut warm_icons: Vec<String> = self.state.open_windows.iter().map(|w| w.exe_path.clone()).collect();
+            if let Some(p) = &self.state.aurabeats_icon_path { warm_icons.push(p.clone()); }
+            if let Some(p) = &self.state.artcraft_icon_path { warm_icons.push(p.clone()); }
+            self.gpu.prewarm_icons(warm_icons);
             if self.state.settings.style_windows_apps {
                 window_styler::apply_aura_style_to_windows(&self.state.open_windows);
             }
@@ -2982,12 +3007,14 @@ impl ShellRuntime {
 
         let desired_ms = if genie_running {
             8 // Silky 120 FPS pacing during macOS Genie suction/un-suction!
-        } else if ui_animating || music_animating || cc_music_animating {
-            16 // Butter-smooth 60 FPS for UI transitions AND live Music Widget / Wavy Timeline!
+        } else if ui_animating {
+            16 // Butter-smooth 60 FPS for active UI transitions!
+        } else if music_animating || cc_music_animating {
+            33 // Smooth 30 FPS equalizer waves with half the idle GPU wakeup cost
         } else if !self.state.launchpad_open && self.wallpaper.needs_fast_tick() {
-            48
+            64
         } else {
-            220
+            500
         };
         if cc_music_animating {
             if !music_animating {
@@ -3031,37 +3058,38 @@ impl ShellRuntime {
             || self.state.launchpad_open
             || self.state.dock_menu.is_some();
 
-        // ZERO-FREEZE OVERLAY VISIBILITY WATCHDOG:
-        // Guarantees that NO closed topmost overlay window can EVER stay visible & swallow clicks!
-        unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-            if !self.state.launchpad_open && !self.state.launchpad_anim.is_moving() && IsWindowVisible(self.hwnd_launchpad).as_bool() {
-                let _ = ShowWindow(self.hwnd_launchpad, SW_HIDE);
-                self.surf_launchpad.trim_hidden(&self.gpu);
-            }
-            if !self.state.overview_open && !self.state.overview_anim.is_moving() && IsWindowVisible(self.hwnd_overview).as_bool() {
-                let _ = ShowWindow(self.hwnd_overview, SW_HIDE);
-                self.surf_overview.trim_hidden(&self.gpu);
-            }
-            if !self.state.cc_open && !self.state.cc_anim.is_moving() && IsWindowVisible(self.hwnd_cc).as_bool() {
-                let _ = ShowWindow(self.hwnd_cc, SW_HIDE);
-                self.surf_cc.trim_hidden(&self.gpu);
-            }
-            if !self.state.power_open && !self.state.power_anim.is_moving() && IsWindowVisible(self.hwnd_power).as_bool() {
-                let _ = ShowWindow(self.hwnd_power, SW_HIDE);
-                self.surf_power.trim_hidden(&self.gpu);
-            }
-            if !self.state.calendar_open && !self.state.calendar_anim.is_moving() && IsWindowVisible(self.hwnd_calendar).as_bool() {
-                let _ = ShowWindow(self.hwnd_calendar, SW_HIDE);
-                self.surf_calendar.trim_hidden(&self.gpu);
-            }
-            if !self.state.clipboard_open && !self.state.clipboard_anim.is_moving() && IsWindowVisible(self.hwnd_clipboard).as_bool() {
-                let _ = ShowWindow(self.hwnd_clipboard, SW_HIDE);
-                self.surf_clipboard.trim_hidden(&self.gpu);
-            }
-            if self.state.dock_menu.is_none() && IsWindowVisible(self.hwnd_dock_menu).as_bool() {
-                let _ = ShowWindow(self.hwnd_dock_menu, SW_HIDE);
-                self.surf_dock_menu.trim_hidden(&self.gpu);
+        // ZERO-FREEZE OVERLAY VISIBILITY WATCHDOG (throttled to ~1s so idle loops don't poll 7 HWNDs 8x/sec!)
+        if self.fast_tick_count % 8 == 0 {
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+                if !self.state.launchpad_open && !self.state.launchpad_anim.is_moving() && IsWindowVisible(self.hwnd_launchpad).as_bool() {
+                    let _ = ShowWindow(self.hwnd_launchpad, SW_HIDE);
+                    self.surf_launchpad.trim_hidden(&self.gpu);
+                }
+                if !self.state.overview_open && !self.state.overview_anim.is_moving() && IsWindowVisible(self.hwnd_overview).as_bool() {
+                    let _ = ShowWindow(self.hwnd_overview, SW_HIDE);
+                    self.surf_overview.trim_hidden(&self.gpu);
+                }
+                if !self.state.cc_open && !self.state.cc_anim.is_moving() && IsWindowVisible(self.hwnd_cc).as_bool() {
+                    let _ = ShowWindow(self.hwnd_cc, SW_HIDE);
+                    self.surf_cc.trim_hidden(&self.gpu);
+                }
+                if !self.state.power_open && !self.state.power_anim.is_moving() && IsWindowVisible(self.hwnd_power).as_bool() {
+                    let _ = ShowWindow(self.hwnd_power, SW_HIDE);
+                    self.surf_power.trim_hidden(&self.gpu);
+                }
+                if !self.state.calendar_open && !self.state.calendar_anim.is_moving() && IsWindowVisible(self.hwnd_calendar).as_bool() {
+                    let _ = ShowWindow(self.hwnd_calendar, SW_HIDE);
+                    self.surf_calendar.trim_hidden(&self.gpu);
+                }
+                if !self.state.clipboard_open && !self.state.clipboard_anim.is_moving() && IsWindowVisible(self.hwnd_clipboard).as_bool() {
+                    let _ = ShowWindow(self.hwnd_clipboard, SW_HIDE);
+                    self.surf_clipboard.trim_hidden(&self.gpu);
+                }
+                if self.state.dock_menu.is_none() && IsWindowVisible(self.hwnd_dock_menu).as_bool() {
+                    let _ = ShowWindow(self.hwnd_dock_menu, SW_HIDE);
+                    self.surf_dock_menu.trim_hidden(&self.gpu);
+                }
             }
         }
 
@@ -3090,9 +3118,11 @@ impl ShellRuntime {
                 }
                 self.dock_hwnd_visible = false;
                 self.notch_visible = false;
+                self.set_fast_timer_ms(260);
                 return;
             } else if !is_fs && self.hidden_for_fullscreen {
                 self.hidden_for_fullscreen = false;
+                self.set_fast_timer_ms(120);
                 unsafe {
                     let _ = ShowWindow(self.hwnd_topbar, SW_SHOWNOACTIVATE);
                 }
@@ -3105,6 +3135,7 @@ impl ShellRuntime {
             }
         }
         if self.hidden_for_fullscreen {
+            self.set_fast_timer_ms(260);
             return;
         }
 
@@ -3169,6 +3200,28 @@ impl ShellRuntime {
         } else if want_hidden && self.dock_hwnd_visible && self.state.dock_reveal.value <= 0.03 {
             self.hide_dock_show_notch();
         }
+
+        let desired_fast = if self.desktop_covered
+            && !any_overlay
+            && !in_dock_tight
+            && !in_notch
+            && !in_preview
+            && !self.state.dock_reveal.is_moving()
+        {
+            260
+        } else {
+            120
+        };
+        self.set_fast_timer_ms(desired_fast);
+    }
+
+    fn set_fast_timer_ms(&mut self, desired_ms: u32) {
+        if self.fast_interval_ms != desired_ms {
+            self.fast_interval_ms = desired_ms;
+            unsafe {
+                let _ = SetTimer(self.hwnd_topbar, TIMER_FAST, desired_ms, None);
+            }
+        }
     }
 
     fn tick_slow_1s(&mut self) {
@@ -3184,7 +3237,12 @@ impl ShellRuntime {
         }
 
         self.state.cpu_pct = self.cpu.sample();
-        self.state.cpu_history = self.cpu.history.clone();
+        if self.state.overview_open
+            || self.state.cc_open
+            || (self.state.settings.show_desktop_widgets && !self.desktop_covered)
+        {
+            self.state.cpu_history = self.cpu.history.clone();
+        }
         let (ru, rt_gb, rp) = system::get_ram_stats();
         self.state.ram_used_gb = ru;
         self.state.ram_total_gb = rt_gb;
@@ -3193,7 +3251,8 @@ impl ShellRuntime {
         self.state.active_user_hwnd = win32_shell::get_active_user_hwnd();
         self.state.keyboard_lang = win32_shell::get_keyboard_layout_short();
         self.slow_tick_count = self.slow_tick_count.wrapping_add(1);
-        if self.slow_tick_count == 4 || self.slow_tick_count % 120 == 0 {
+        if self.slow_tick_count == 4 || self.slow_tick_count % 90 == 0 {
+            self.gpu.trim_gpu();
             win32_shell::trim_own_working_set();
         }
         if self.slow_tick_count % 15 == 1 {
@@ -3228,10 +3287,19 @@ impl ShellRuntime {
             self.spawn_weather_refresh();
         }
 
-        let new_wins = win32_shell::get_open_user_windows();
-        let dock_changed = new_wins.len() != self.state.open_windows.len()
-            || new_wins.iter().zip(self.state.open_windows.iter()).any(|(a, b)| a.hwnd != b.hwnd || a.is_active != b.is_active);
-        self.state.open_windows = new_wins;
+        let dock_changed = if self.desktop_covered
+            && !self.state.overview_open
+            && !self.dock_hwnd_visible
+            && self.slow_tick_count % 3 != 0
+        {
+            false
+        } else {
+            let new_wins = win32_shell::get_open_user_windows();
+            let ch = new_wins.len() != self.state.open_windows.len()
+                || new_wins.iter().zip(self.state.open_windows.iter()).any(|(a, b)| a.hwnd != b.hwnd || a.is_active != b.is_active);
+            self.state.open_windows = new_wins;
+            ch
+        };
 
         // Cached DWM styling (only touches newly created or active-changed standard Win32 windows!)
         if self.state.settings.style_windows_apps {
@@ -3252,19 +3320,18 @@ impl ShellRuntime {
         }
 
         if !self.hidden_for_fullscreen {
-            let sig = format!(
-                "{}|{}|{}|{:.1}|{}|{}|{}|{}|{}|{}",
+            let sig = TopBarSig {
                 cur_min,
-                self.state.active_window_label,
-                self.state.cpu_pct.round() as i32,
-                self.state.ram_used_gb,
-                self.state.master_vol,
-                self.state.master_muted,
-                self.state.keyboard_lang,
-                self.state.weather.temp_c,
-                self.state.weather.city,
-                self.state.now_playing.is_playing
-            );
+                active_window: self.state.active_window_label.clone(),
+                cpu_pct_i: self.state.cpu_pct.round() as i32,
+                ram_tenths: (self.state.ram_used_gb * 10.0).round() as i32,
+                master_vol: self.state.master_vol,
+                master_muted: self.state.master_muted,
+                keyboard_lang: self.state.keyboard_lang.clone(),
+                temp_c: self.state.weather.temp_c,
+                city: self.state.weather.city.clone(),
+                playing: self.state.now_playing.is_playing,
+            };
             if sig != self.last_topbar_sig || weather_changed {
                 self.last_topbar_sig = sig;
                 self.redraw_topbar();
@@ -4202,6 +4269,7 @@ fn run_visual_capture(out_dir: &PathBuf) {
     state.overview_tab_pill_x.snap(3.0);
     state.aurabeats_installed = true;
     state.aurabeats_plugin_count = state.aurabeats_plugin_count.max(28);
+    state.artcraft_installed = true;
     let _ = gpu.render_to_png(1600, 900, &out_dir.join("v53_aura_studio.png"), |ctx| {
         let mut h1 = Vec::new();
         let mut h2 = Vec::new();

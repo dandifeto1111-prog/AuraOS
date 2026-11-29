@@ -18,6 +18,7 @@ pub enum Action {
     LaunchAuraShot,
     LaunchAuraPdf,
     LaunchAuraBeats,
+    LaunchArtCraft,
     LaunchAuraApp(&'static str),
     ToggleCalendar,
     CalPrevMonth,
@@ -301,6 +302,8 @@ pub struct AppState {
     pub aurabeats_installed: bool,
     pub aurabeats_plugin_count: usize,
     pub aurabeats_icon_path: Option<String>,
+    pub artcraft_installed: bool,
+    pub artcraft_icon_path: Option<String>,
 
     // Tactile press feedback (Emil Kowalski scale(0.97) on press)
     pub hovered_id: Option<String>,
@@ -325,6 +328,9 @@ impl AppState {
         let aurabeats_installed = crate::win32_shell::resolve_aurabeats_path().is_some();
         let aurabeats_plugin_count = crate::win32_shell::count_aurabeats_plugins();
         let aurabeats_icon_path = crate::win32_shell::resolve_aurabeats_icon_path()
+            .map(|p| p.to_string_lossy().to_string());
+        let artcraft_installed = crate::win32_shell::resolve_artcraft_path().is_some();
+        let artcraft_icon_path = crate::win32_shell::resolve_artcraft_icon_path()
             .map(|p| p.to_string_lossy().to_string());
         Self {
             settings,
@@ -435,6 +441,8 @@ impl AppState {
             aurabeats_installed,
             aurabeats_plugin_count,
             aurabeats_icon_path,
+            artcraft_installed,
+            artcraft_icon_path,
             hovered_id: None,
             pressed_id: None,
             active_slider: None,
