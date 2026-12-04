@@ -414,7 +414,7 @@ namespace AuraShellInstaller
 
     public static class InstallerProgram
     {
-        public const string TargetVersion = "5.7.0";
+        public const string TargetVersion = "6.1.0";
         public static readonly string InstallDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "AuraShell");
@@ -464,7 +464,8 @@ namespace AuraShellInstaller
         {
             "AuraShell", "AuraWallpaper", "AuraSettings",
             "AuraFiles", "AuraTasks", "AuraPDF", "AuraPhotos",
-            "AuraPlayer", "AuraNotes", "AuraShot", "AuraLock"
+            "AuraPlayer", "AuraNotes", "AuraShot", "AuraLock", "AuraAPK",
+            "AuraSpotify", "AuraMusic", "AuraTube"
         };
 
         [STAThread]
@@ -556,6 +557,23 @@ namespace AuraShellInstaller
                 {
                     opts.SelectedModules = new HashSet<string>(state.InstalledModules, StringComparer.OrdinalIgnoreCase);
                     foreach (string c in CoreStems) opts.SelectedModules.Add(c);
+                    Version prevV;
+                    bool isPreMediaSuite = !Version.TryParse(state.LastInstalledVersion ?? "", out prevV)
+                        || prevV < new Version(5, 9, 0)
+                        || (!opts.SelectedModules.Contains("AuraSpotify")
+                            && !opts.SelectedModules.Contains("AuraMusic")
+                            && !opts.SelectedModules.Contains("AuraTube"));
+                    if (isPreMediaSuite)
+                    {
+                        foreach (string nw in new[] { "AuraSpotify", "AuraMusic", "AuraTube" })
+                            opts.SelectedModules.Add(nw);
+                    }
+                    if (!opts.SelectedModules.Contains("AuraAPK")
+                        && !File.Exists(Path.Combine(InstallDir, "AuraAPK.exe"))
+                        && (!Version.TryParse(state.LastInstalledVersion ?? "", out prevV) || prevV <= new Version(6, 0, 0)))
+                    {
+                        opts.SelectedModules.Add("AuraAPK");
+                    }
                 }
                 if (state.AuraBeatsInstalled || File.Exists(Path.Combine(AuraBeatsDir, "AuraBeats.exe")))
                     opts.InstallAuraBeats = true;
@@ -1241,6 +1259,11 @@ namespace AuraShellInstaller
                 if (File.Exists(sRestore)) SafeCopyFileWithRetry(sRestore, dstRestore);
                 if (File.Exists(sApb)) SafeCopyFileWithRetry(sApb, dstApb);
                 if (File.Exists(Path.Combine(sourceDir, "version.json"))) SafeCopyFileWithRetry(Path.Combine(sourceDir, "version.json"), dstVersion);
+                foreach (string licName in new[] { "AuraFiles-LICENSE.txt", "AuraSpotify-LICENSE.txt", "AuraMusic-LICENSE.txt" })
+                {
+                    string sLic = Path.Combine(sourceDir, licName);
+                    if (File.Exists(sLic)) SafeCopyFileWithRetry(sLic, Path.Combine(InstallDir, licName));
+                }
 
                 string srcSetup = Path.Combine(sourceDir, "AuraShell-Setup.exe");
                 if (!File.Exists(srcSetup)) srcSetup = Path.Combine(sourceDir, @"..\AuraShell-Setup.exe");
@@ -1304,6 +1327,10 @@ namespace AuraShellInstaller
                 string dstTasks = Path.Combine(InstallDir, "AuraTasks.exe");
                 string dstPdf = Path.Combine(InstallDir, "AuraPDF.exe");
                 string dstShot = Path.Combine(InstallDir, "AuraShot.exe");
+                string dstSpotify = Path.Combine(InstallDir, "AuraSpotify.exe");
+                string dstMusic = Path.Combine(InstallDir, "AuraMusic.exe");
+                string dstTube = Path.Combine(InstallDir, "AuraTube.exe");
+                string dstApk = Path.Combine(InstallDir, "AuraAPK.exe");
                 string shellIconRef = IconFor("AuraShell", dstShell);
                 string filesIconRef = IconFor("AuraFiles", dstFiles);
 
@@ -1326,10 +1353,14 @@ namespace AuraShellInstaller
                     if (File.Exists(dstPhotos)) CreateShortcut(Path.Combine(startFolder, "AuraPhotos Studio.lnk"), dstPhotos, "", InstallDir, IconFor("AuraPhotos", dstPhotos), "Visor y Editor GPU AuraPhotos");
                     if (File.Exists(dstShot)) CreateShortcut(Path.Combine(startFolder, "AuraShot Capturas.lnk"), dstShot, "", InstallDir, IconFor("AuraShot", dstShot), "Captura y OCR WinRT AuraShot");
                     if (File.Exists(dstPlayer)) CreateShortcut(Path.Combine(startFolder, "AuraPlayer.lnk"), dstPlayer, "", InstallDir, IconFor("AuraPlayer", dstPlayer), "Reproductor Multimedia AuraPlayer");
+                    if (File.Exists(dstSpotify)) CreateShortcut(Path.Combine(startFolder, "AuraSpotify.lnk"), dstSpotify, "", InstallDir, IconFor("AuraSpotify", dstSpotify), "Spotify Nativo + Spicetify Studio");
+                    if (File.Exists(dstMusic)) CreateShortcut(Path.Combine(startFolder, "AuraMusic.lnk"), dstMusic, "", InstallDir, IconFor("AuraMusic", dstMusic), "YouTube Music Nativo con Letras");
+                    if (File.Exists(dstTube)) CreateShortcut(Path.Combine(startFolder, "AuraTube.lnk"), dstTube, "", InstallDir, IconFor("AuraTube", dstTube), "Cliente YouTube Ligero en Rust");
                     if (File.Exists(dstNotes)) CreateShortcut(Path.Combine(startFolder, "AuraNotes.lnk"), dstNotes, "", InstallDir, IconFor("AuraNotes", dstNotes), "Editor instantáneo AuraNotes");
                     if (File.Exists(dstSettings)) CreateShortcut(Path.Combine(startFolder, "Configuración AuraOS.lnk"), dstSettings, "", InstallDir, IconFor("AuraSettings", dstSettings), "Configuración nativa AuraOS");
                     if (File.Exists(dstTasks)) CreateShortcut(Path.Combine(startFolder, "AuraTasks (Tareas).lnk"), dstTasks, "", InstallDir, IconFor("AuraTasks", dstTasks), "Administrador de Tareas AuraTasks");
                     if (File.Exists(dstLock)) CreateShortcut(Path.Combine(startFolder, "AuraLock (Bloquear).lnk"), dstLock, "", InstallDir, IconFor("AuraLock", dstLock), "Pantalla de bloqueo GPU AuraLock");
+                    if (File.Exists(dstApk)) CreateShortcut(Path.Combine(startFolder, "AuraAPK (Apps Android).lnk"), dstApk, "", InstallDir, IconFor("AuraAPK", dstApk), "Instalador y lanzador de apps Android (.apk) en AuraOS");
                     CreateShortcut(Path.Combine(startFolder, "Actualizar o Configurar AuraOS.lnk"), dstSetup, "", InstallDir, shellIconRef, "Actualizar, adaptar hardware o desinstalar AuraOS");
                     if (File.Exists(dstApb)) CreateShortcut(Path.Combine(startFolder, "Optimizar Windows (APBOptimizer).lnk"), "powershell.exe", "-ExecutionPolicy Bypass -NoProfile -File \"" + dstApb + "\"", InstallDir, shellIconRef, "Abrir APBOptimizer (OptiJuegos)");
                     if (File.Exists(dstRestore)) CreateShortcut(Path.Combine(startFolder, "Restaurar Barra de Windows.lnk"), "powershell.exe", "-ExecutionPolicy Bypass -File \"" + dstRestore + "\"", InstallDir, shellIconRef, "Restaurar barra clásica de Windows");
@@ -1378,7 +1409,7 @@ namespace AuraShellInstaller
                         }
                         catch { }
                     }
-                    RegisterSuiteFileAssociations(dstPdf, dstPhotos, dstPlayer, dstNotes);
+                    RegisterSuiteFileAssociations(dstPdf, dstPhotos, dstPlayer, dstNotes, dstApk);
                     try { SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero); } catch { }
                 }
 
@@ -1597,6 +1628,18 @@ namespace AuraShellInstaller
                         if (File.Exists(exeCand))
                         {
                             SafeCopyFileWithRetry(exeCand, targetExe);
+                            string candDir = Path.GetDirectoryName(exeCand) ?? devDir;
+                            string winlibsDir = @"D:\AuraBeats\.winlibs\mingw64\bin";
+                            foreach (string rtDll in new[] { "libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll" })
+                            {
+                                string srcDll = File.Exists(Path.Combine(candDir, rtDll))
+                                    ? Path.Combine(candDir, rtDll)
+                                    : Path.Combine(winlibsDir, rtDll);
+                                if (File.Exists(srcDll))
+                                {
+                                    SafeCopyFileWithRetry(srcDll, Path.Combine(AuraBeatsDir, rtDll));
+                                }
+                            }
                             extracted = File.Exists(targetExe);
                             if (extracted) break;
                         }
@@ -1981,6 +2024,7 @@ namespace AuraShellInstaller
                 try { using (var rk = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true)) { if (rk != null) rk.DeleteValue("AuraShell", false); } } catch { }
                 try { using (var sa = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", true)) { if (sa != null) sa.DeleteValue("AuraShell", false); } } catch { }
                 try { using (var sk = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", true)) { if (sk != null) sk.DeleteValue("StartupDelayInMSec", false); } } catch { }
+                try { using (var ns = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings", true)) { if (ns != null) ns.SetValue("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND", 1, RegistryValueKind.DWord); } } catch { }
 
                 string startFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "AuraShell");
                 try { if (Directory.Exists(startFolder)) Directory.Delete(startFolder, true); } catch { }
@@ -2003,7 +2047,7 @@ namespace AuraShellInstaller
                         try { if (File.Exists(p)) File.Delete(p); } catch { }
                     }
                 }
-                foreach (string extra in new[] { "AuraBeats.ico", "AuraBeats_256.png", "ArtCraft.ico", "ArtCraft_256.png", "settings.json", "settings_v3.json", "install_state.json", "version.json", "AuraShell.log", "AuraShell_v3.log", "restore-windows.ps1", "APBOptimizer.ps1" })
+                foreach (string extra in new[] { "AuraBeats.ico", "AuraBeats_256.png", "ArtCraft.ico", "ArtCraft_256.png", "AuraFiles-LICENSE.txt", "settings.json", "settings_v3.json", "install_state.json", "version.json", "AuraShell.log", "AuraShell_v3.log", "restore-windows.ps1", "APBOptimizer.ps1" })
                 {
                     string p = Path.Combine(InstallDir, extra);
                     try { if (File.Exists(p)) File.Delete(p); } catch { }
@@ -2061,7 +2105,7 @@ namespace AuraShellInstaller
             return File.Exists(ico) ? ico : (fallbackExe + ",0");
         }
 
-        private static void RegisterSuiteFileAssociations(string dstPdf, string dstPhotos, string dstPlayer, string dstNotes)
+        private static void RegisterSuiteFileAssociations(string dstPdf, string dstPhotos, string dstPlayer, string dstNotes, string dstApk)
         {
             try
             {
@@ -2092,6 +2136,21 @@ namespace AuraShellInstaller
                     foreach (string ext in new[] { ".txt", ".md", ".json", ".log", ".ini", ".cfg", ".toml", ".yaml", ".ps1" })
                         RegisterExtAssociation(ext, "AuraOS.Notes", "Editar en AuraNotes", dstNotes, ntIco);
                 }
+                if (File.Exists(dstApk))
+                {
+                    string apkIco = IconFor("AuraAPK", dstApk);
+                    RegisterProgId("AuraOS.APK", "Aplicación Android (AuraAPK)", dstApk, apkIco);
+                    RegisterExtAssociation(".apk", "AuraOS.APK", "Instalar y abrir en AuraAPK", dstApk, apkIco);
+                    using (var extKey = Registry.CurrentUser.CreateSubKey(@"Software\Classes\.apk"))
+                    {
+                        if (extKey != null)
+                        {
+                            object cur = extKey.GetValue("");
+                            if (cur == null || string.IsNullOrWhiteSpace(cur.ToString()))
+                                extKey.SetValue("", "AuraOS.APK", RegistryValueKind.String);
+                        }
+                    }
+                }
             }
             catch { }
         }
@@ -2114,7 +2173,7 @@ namespace AuraShellInstaller
 
         private static void UnregisterSuiteFileAssociations()
         {
-            foreach (string pid in new[] { "AuraOS.PDF", "AuraOS.Photos", "AuraOS.Player", "AuraOS.Notes", "AuraOS.DAW" })
+            foreach (string pid in new[] { "AuraOS.PDF", "AuraOS.Photos", "AuraOS.Player", "AuraOS.Notes", "AuraOS.DAW", "AuraOS.APK" })
                 try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\" + pid, false); } catch { }
             try
             {
@@ -2135,7 +2194,17 @@ namespace AuraShellInstaller
             }
             catch { }
 
-            string[] exts = new[] { ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ico", ".mp4", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".mp3", ".wav", ".flac", ".ogg", ".txt", ".md", ".json", ".log", ".ini", ".cfg", ".toml", ".yaml", ".ps1", ".flp", ".lsp" };
+            string[] exts = new[] { ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ico", ".mp4", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".mp3", ".wav", ".flac", ".ogg", ".txt", ".md", ".json", ".log", ".ini", ".cfg", ".toml", ".yaml", ".ps1", ".flp", ".lsp", ".apk" };
+            try
+            {
+                using (var apkKey = Registry.CurrentUser.OpenSubKey(@"Software\Classes\.apk", true))
+                {
+                    object cur = apkKey != null ? apkKey.GetValue("") : null;
+                    if (cur != null && cur.ToString().Equals("AuraOS.APK", StringComparison.OrdinalIgnoreCase))
+                        apkKey.DeleteValue("", false);
+                }
+            }
+            catch { }
             foreach (string ext in exts)
             {
                 try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\SystemFileAssociations\" + ext + @"\shell\open_auraos", false); } catch { }
@@ -2163,7 +2232,8 @@ namespace AuraShellInstaller
             {
                 "AuraWallpaper", "AuraShell", "AuraSettings", "AuraFiles",
                 "AuraTasks", "AuraPDF", "AuraPhotos", "AuraPlayer",
-                "AuraNotes", "AuraShot", "AuraLock", "AuraBeats"
+                "AuraNotes", "AuraShot", "AuraLock", "AuraAPK", "AuraBeats",
+                "AuraSpotify", "AuraMusic", "AuraTube"
             };
             foreach (string procName in names)
             {
@@ -2700,10 +2770,13 @@ namespace AuraShellInstaller
                 Tuple.Create("AuraShell", "Escritorio, TopBar, Dock Inteligente y Centro de Control", true),
                 Tuple.Create("AuraWallpaper", "Motor de Video Aislado 60 FPS HD (DXVA Hardware, 0 fugas)", true),
                 Tuple.Create("AuraSettings", "Panel de Configuración nativa (Audio, Pantalla, Temas)", true),
-                Tuple.Create("AuraFiles", "Gestor de Archivos GPU + Analizador de Disco + F2/Ctrl+C/V", false),
+                Tuple.Create("AuraFiles", "Gestor de Archivos GPUI ultrarrápido (pestañas, doble panel, archivos ZIP) + WinDirStat++ Treemap", false),
                 Tuple.Create("AuraTasks", "Administrador de Tareas nativo con Ctrl+Shift+Esc", false),
                 Tuple.Create("AuraPDF", "Visor, notas y firma de documentos PDF", false),
                 Tuple.Create("AuraPhotos", "Visor y editor rápido de imágenes GPU", false),
+                Tuple.Create("AuraSpotify", "Spotify nativo en Rust con Spicetify Studio", false),
+                Tuple.Create("AuraMusic", "YouTube Music nativo con letras sincronizadas", false),
+                Tuple.Create("AuraTube", "Cliente nativo de YouTube en Rust con modo PiP", false),
                 Tuple.Create("AuraPlayer", "Reproductor ligero de video y audio local", false),
                 Tuple.Create("AuraNotes", "Bloc de notas y editor instantáneo de código", false),
                 Tuple.Create("AuraShot", "Capturas de pantalla con anotaciones y OCR nativo WinRT", false),

@@ -197,32 +197,7 @@ fn http_get_json(host: &str, port: u16, path: &str, secure: bool, auth_header: O
 }
 
 fn is_process_running(target_stem: &str) -> bool {
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-    };
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
-        let mut pe = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut found = false;
-        if Process32FirstW(snap, &mut pe).is_ok() {
-            loop {
-                let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
-                let name = String::from_utf16_lossy(&pe.szExeFile[..end]).to_lowercase();
-                if name.starts_with(target_stem) {
-                    found = true;
-                    break;
-                }
-                if Process32NextW(snap, &mut pe).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = windows::Win32::Foundation::CloseHandle(snap);
-        found
-    }
+    crate::win32_shell::is_process_running(target_stem)
 }
 
 fn query_local_ollama() -> (bool, Vec<String>, usize) {

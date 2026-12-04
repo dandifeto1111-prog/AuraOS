@@ -13,21 +13,25 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
-    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Geometry,
-    ID2D1Layer, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_PROPERTIES1,
-    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Device, ID2D1DeviceContext,
+    ID2D1Factory1, ID2D1Geometry, ID2D1Layer, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES,
+    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -86,6 +90,14 @@ pub enum TextStyle {
     Mono11Med,
     Clock72Light,
     HeroTemp34Bold,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BloomEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1021,6 +1033,32 @@ impl<'a> DrawCtx<'a> {
         unsafe { self.rt.SetTransform(&m); }
     }
 
+    pub fn set_transform_scale_rotate_origin(
+        &self,
+        scale: f32,
+        angle_deg: f32,
+        origin_x: f32,
+        origin_y: f32,
+        dx: f32,
+        dy: f32,
+    ) {
+        let rad = angle_deg.to_radians();
+        let (sin_a, cos_a) = rad.sin_cos();
+        let m11 = scale * cos_a;
+        let m12 = scale * sin_a;
+        let m21 = -scale * sin_a;
+        let m22 = scale * cos_a;
+        let m = windows::Foundation::Numerics::Matrix3x2 {
+            M11: m11,
+            M12: m12,
+            M21: m21,
+            M22: m22,
+            M31: origin_x - (origin_x * m11 + origin_y * m21) + dx,
+            M32: origin_y - (origin_x * m12 + origin_y * m22) + dy,
+        };
+        unsafe { self.rt.SetTransform(&m); }
+    }
+
     pub fn reset_transform(&self) {
         let id = windows::Foundation::Numerics::Matrix3x2 {
             M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0,
@@ -1269,6 +1307,368 @@ impl<'a> DrawCtx<'a> {
         }
     }
 
+    /// Filled curved annular wedge (`inner_r..outer_r`) centered on `(cx, cy)` for radial mode wheels.
+    pub fn fill_annular_sector(
+        &self,
+        cx: f32,
+        cy: f32,
+        inner_r: f32,
+        outer_r: f32,
+        start_deg: f32,
+        sweep_deg: f32,
+        fill: D2D1_COLOR_F,
+        stroke: Option<(D2D1_COLOR_F, f32)>,
+    ) {
+        if outer_r <= inner_r || sweep_deg <= 0.5 || sweep_deg >= 359.9 {
+            return;
+        }
+        unsafe {
+            let Ok(geo) = self.gpu.d2d_factory.CreatePathGeometry() else { return };
+            let Ok(sink) = geo.Open() else { return };
+            let s_rad = start_deg.to_radians();
+            let e_rad = (start_deg + sweep_deg).to_radians();
+            let (s_sin, s_cos) = s_rad.sin_cos();
+            let (e_sin, e_cos) = e_rad.sin_cos();
+
+            let p_out_s = D2D_POINT_2F { x: cx + outer_r * s_cos, y: cy + outer_r * s_sin };
+            let p_out_e = D2D_POINT_2F { x: cx + outer_r * e_cos, y: cy + outer_r * e_sin };
+            let p_in_e = D2D_POINT_2F { x: cx + inner_r * e_cos, y: cy + inner_r * e_sin };
+            let p_in_s = D2D_POINT_2F { x: cx + inner_r * s_cos, y: cy + inner_r * s_sin };
+
+            let arc_sz = if sweep_deg > 180.0 {
+                D2D1_ARC_SIZE_LARGE
+            } else {
+                D2D1_ARC_SIZE_SMALL
+            };
+
+            sink.BeginFigure(p_out_s, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: p_out_e,
+                size: D2D_SIZE_F { width: outer_r, height: outer_r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: arc_sz,
+            });
+            sink.AddLine(p_in_e);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: p_in_s,
+                size: D2D_SIZE_F { width: inner_r, height: inner_r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                arcSize: arc_sz,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+
+            if let Some(b) = self.brush(fill) {
+                self.rt.FillGeometry(&geo, &b, None);
+            }
+            if let Some((sc, sw)) = stroke {
+                if let Some(sb) = self.brush(sc) {
+                    self.rt.DrawGeometry(&geo, &sb, sw, Some(&self.gpu.round_stroke));
+                }
+            }
+        }
+    }
+
+    /// Native Direct2D port of Bloom's `EdgeSurface` (`edgeSurfaceContour.ts` + `EdgeSurface.css`):
+    /// renders a pill with optional 13px concave cubic-Bezier flares bridged seamlessly to a screen edge
+    /// and an optional 3-stop specular Edge Shine rim contour (soft glow + crisp hairline).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_bloom_edge_surface(
+        &self,
+        pill_rect: Rect,
+        radius: f32,
+        edge: BloomEdge,
+        flares: bool,
+        fill: D2D1_COLOR_F,
+        edge_shine: Option<(D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F)>,
+        flare_size: f32,
+    ) {
+        if pill_rect.w <= 2.0 || pill_rect.h <= 2.0 {
+            return;
+        }
+        if !flares && matches!(edge, BloomEdge::Bottom | BloomEdge::Top) {
+            self.fill_rrect(pill_rect, radius, fill);
+            if let Some((c_line, c_side, c_hi)) = edge_shine {
+                let stops = [
+                    D2D1_GRADIENT_STOP { position: 0.0, color: c_hi },
+                    D2D1_GRADIENT_STOP { position: 0.45, color: c_side },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: c_line },
+                ];
+                unsafe {
+                    if let Ok(col) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                            startPoint: D2D_POINT_2F { x: pill_rect.x, y: pill_rect.y },
+                            endPoint: D2D_POINT_2F { x: pill_rect.x, y: pill_rect.y + pill_rect.h },
+                        };
+                        if let Ok(br) = self.rt.CreateLinearGradientBrush(&props, None, &col) {
+                            let rr_soft = D2D1_ROUNDED_RECT {
+                                rect: pill_rect.inset(0.8, 0.8).to_d2d(),
+                                radiusX: radius,
+                                radiusY: radius,
+                            };
+                            let rr_crisp = D2D1_ROUNDED_RECT {
+                                rect: pill_rect.inset(0.6, 0.6).to_d2d(),
+                                radiusX: radius,
+                                radiusY: radius,
+                            };
+                            self.rt.DrawRoundedRectangle(&rr_crisp, &br, 1.25, None);
+                            br.SetOpacity(0.22);
+                            self.rt.DrawRoundedRectangle(&rr_soft, &br, 3.0, None);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let f = if flares {
+            match edge {
+                BloomEdge::Top | BloomEdge::Bottom => flare_size.clamp(0.0, (pill_rect.h * 0.55).max(0.0)),
+                BloomEdge::Left | BloomEdge::Right => flare_size.clamp(0.0, (pill_rect.w * 0.55).max(0.0)),
+            }
+        } else {
+            0.0
+        };
+        let r = radius.clamp(1.0, (pill_rect.w * 0.5).min(pill_rect.h * 0.5).max(1.0));
+        let x0 = pill_rect.x;
+        let x1 = pill_rect.x + pill_rect.w;
+        let y0 = pill_rect.y;
+        let y1 = pill_rect.y + pill_rect.h;
+
+        let build_path = |closed: bool| -> Option<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+            unsafe {
+                let geo = self.gpu.d2d_factory.CreatePathGeometry().ok()?;
+                let sink = geo.Open().ok()?;
+                let begin = if closed { D2D1_FIGURE_BEGIN_FILLED } else { D2D1_FIGURE_BEGIN_HOLLOW };
+                match edge {
+                    BloomEdge::Top => {
+                        let start = D2D_POINT_2F { x: x0 - f, y: y0 };
+                        sink.BeginFigure(start, begin);
+                        if f > 0.5 {
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: D2D_POINT_2F { x: x0 - 0.23 * f, y: y0 },
+                                point2: D2D_POINT_2F { x: x0, y: y0 + 0.23 * f },
+                                point3: D2D_POINT_2F { x: x0, y: y0 + f },
+                            });
+                        }
+                        sink.AddLine(D2D_POINT_2F { x: x0, y: (y1 - r).max(y0 + f) });
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: D2D_POINT_2F { x: x0 + r, y: y1 },
+                            size: D2D_SIZE_F { width: r, height: r },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        sink.AddLine(D2D_POINT_2F { x: x1 - r, y: y1 });
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: D2D_POINT_2F { x: x1, y: (y1 - r).max(y0 + f) },
+                            size: D2D_SIZE_F { width: r, height: r },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        if f > 0.5 {
+                            sink.AddLine(D2D_POINT_2F { x: x1, y: y0 + f });
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: D2D_POINT_2F { x: x1, y: y0 + 0.23 * f },
+                                point2: D2D_POINT_2F { x: x1 + 0.23 * f, y: y0 },
+                                point3: D2D_POINT_2F { x: x1 + f, y: y0 },
+                            });
+                        } else {
+                            sink.AddLine(D2D_POINT_2F { x: x1, y: y0 });
+                        }
+                    }
+                    BloomEdge::Bottom => {
+                        let start = D2D_POINT_2F { x: x0 - f, y: y1 };
+                        sink.BeginFigure(start, begin);
+                        if f > 0.5 {
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: D2D_POINT_2F { x: x0 - 0.23 * f, y: y1 },
+                                point2: D2D_POINT_2F { x: x0, y: y1 - 0.23 * f },
+                                point3: D2D_POINT_2F { x: x0, y: y1 - f },
+                            });
+                        }
+                        sink.AddLine(D2D_POINT_2F { x: x0, y: (y0 + r).min(y1 - f) });
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: D2D_POINT_2F { x: x0 + r, y: y0 },
+                            size: D2D_SIZE_F { width: r, height: r },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        sink.AddLine(D2D_POINT_2F { x: x1 - r, y: y0 });
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: D2D_POINT_2F { x: x1, y: (y0 + r).min(y1 - f) },
+                            size: D2D_SIZE_F { width: r, height: r },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        if f > 0.5 {
+                            sink.AddLine(D2D_POINT_2F { x: x1, y: y1 - f });
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: D2D_POINT_2F { x: x1, y: y1 - 0.23 * f },
+                                point2: D2D_POINT_2F { x: x1 + 0.23 * f, y: y1 },
+                                point3: D2D_POINT_2F { x: x1 + f, y: y1 },
+                            });
+                        } else {
+                            sink.AddLine(D2D_POINT_2F { x: x1, y: y1 });
+                        }
+                    }
+                    BloomEdge::Left => {
+                        let start = D2D_POINT_2F { x: x0, y: y0 - f };
+                        sink.BeginFigure(start, begin);
+                        if f > 0.5 {
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: D2D_POINT_2F { x: x0, y: y0 - 0.23 * f },
+                                point2: D2D_POINT_2F { x: x0 + 0.23 * f, y: y0 },
+                                point3: D2D_POINT_2F { x: x0 + f, y: y0 },
+                            });
+                        }
+                        sink.AddLine(D2D_POINT_2F { x: (x1 - r).max(x0 + f), y: y0 });
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: D2D_POINT_2F { x: x1, y: y0 + r },
+                            size: D2D_SIZE_F { width: r, height: r },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        sink.AddLine(D2D_POINT_2F { x: x1, y: y1 - r });
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: D2D_POINT_2F { x: (x1 - r).max(x0 + f), y: y1 },
+                            size: D2D_SIZE_F { width: r, height: r },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        if f > 0.5 {
+                            sink.AddLine(D2D_POINT_2F { x: x0 + f, y: y1 });
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: D2D_POINT_2F { x: x0 + 0.23 * f, y: y1 },
+                                point2: D2D_POINT_2F { x: x0, y: y1 + 0.23 * f },
+                                point3: D2D_POINT_2F { x: x0, y: y1 + f },
+                            });
+                        } else {
+                            sink.AddLine(D2D_POINT_2F { x: x0, y: y1 });
+                        }
+                    }
+                    BloomEdge::Right => {
+                        let start = D2D_POINT_2F { x: x1, y: y0 - f };
+                        sink.BeginFigure(start, begin);
+                        if f > 0.5 {
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: D2D_POINT_2F { x: x1, y: y0 - 0.23 * f },
+                                point2: D2D_POINT_2F { x: x1 - 0.23 * f, y: y0 },
+                                point3: D2D_POINT_2F { x: x1 - f, y: y0 },
+                            });
+                        }
+                        sink.AddLine(D2D_POINT_2F { x: (x0 + r).min(x1 - f), y: y0 });
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: D2D_POINT_2F { x: x0, y: y0 + r },
+                            size: D2D_SIZE_F { width: r, height: r },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        sink.AddLine(D2D_POINT_2F { x: x0, y: y1 - r });
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: D2D_POINT_2F { x: (x0 + r).min(x1 - f), y: y1 },
+                            size: D2D_SIZE_F { width: r, height: r },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        if f > 0.5 {
+                            sink.AddLine(D2D_POINT_2F { x: x1 - f, y: y1 });
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: D2D_POINT_2F { x: x1 - 0.23 * f, y: y1 },
+                                point2: D2D_POINT_2F { x: x1, y: y1 + 0.23 * f },
+                                point3: D2D_POINT_2F { x: x1, y: y1 + f },
+                            });
+                        } else {
+                            sink.AddLine(D2D_POINT_2F { x: x1, y: y1 });
+                        }
+                    }
+                }
+                sink.EndFigure(if closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
+                let _ = sink.Close();
+                Some(geo.into())
+            }
+        };
+
+        unsafe {
+            if let Some(fill_geo) = build_path(true) {
+                if let Some(b) = self.brush(fill) {
+                    self.rt.FillGeometry(&fill_geo, &b, None);
+                }
+            }
+            if let Some((c_line, c_side, c_hi)) = edge_shine {
+                if let Some(rim_geo) = build_path(false) {
+                    let stops = [
+                        D2D1_GRADIENT_STOP { position: 0.0, color: c_line },
+                        D2D1_GRADIENT_STOP { position: 0.45, color: c_side },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: c_hi },
+                    ];
+                    if let Ok(col) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                        let (start_pt, end_pt) = match edge {
+                            BloomEdge::Top => (D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x0, y: y1 }),
+                            BloomEdge::Bottom => (D2D_POINT_2F { x: x0, y: y1 }, D2D_POINT_2F { x: x0, y: y0 }),
+                            BloomEdge::Left => (D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x1, y: y0 }),
+                            BloomEdge::Right => (D2D_POINT_2F { x: x1, y: y0 }, D2D_POINT_2F { x: x0, y: y0 }),
+                        };
+                        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                            startPoint: start_pt,
+                            endPoint: end_pt,
+                        };
+                        if let Ok(br) = self.rt.CreateLinearGradientBrush(&props, None, &col) {
+                            br.SetOpacity(0.24);
+                            self.rt.DrawGeometry(&rim_geo, &br, 3.2, Some(&self.gpu.round_stroke));
+                            br.SetOpacity(1.0);
+                            self.rt.DrawGeometry(&rim_geo, &br, 1.35, Some(&self.gpu.round_stroke));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Renders a macOS-style rounded screen corner mask on top screen corners (`bloom_corners_enabled`).
+    pub fn fill_concave_corner(&self, corner_x: f32, corner_y: f32, radius: f32, is_right: bool, color: D2D1_COLOR_F) {
+        let r = radius.max(2.0);
+        unsafe {
+            let Ok(geo) = self.gpu.d2d_factory.CreatePathGeometry() else { return };
+            let Ok(sink) = geo.Open() else { return };
+            if !is_right {
+                sink.BeginFigure(D2D_POINT_2F { x: corner_x, y: corner_y }, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(D2D_POINT_2F { x: corner_x + r, y: corner_y });
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: D2D_POINT_2F { x: corner_x, y: corner_y + r },
+                    size: D2D_SIZE_F { width: r, height: r },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            } else {
+                sink.BeginFigure(D2D_POINT_2F { x: corner_x, y: corner_y }, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(D2D_POINT_2F { x: corner_x, y: corner_y + r });
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: D2D_POINT_2F { x: corner_x - r, y: corner_y },
+                    size: D2D_SIZE_F { width: r, height: r },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            if let Some(b) = self.brush(color) {
+                self.rt.FillGeometry(&geo, &b, None);
+            }
+        }
+    }
+
     /// Real smooth CPU Area + Line Chart (domain-true, crisp on white card!)
     pub fn draw_area_graph(&self, r: Rect, values: &[f32], line_color: D2D1_COLOR_F) {
         if values.len() < 2 {
@@ -1359,17 +1759,28 @@ impl<'a> DrawCtx<'a> {
 
     /// Uploads and caches a raw premultiplied BGRA DecodedAsset under `cache_key` (e.g. Cushion Treemap / AuraPhotos!)
     pub fn draw_bgra_cached(&mut self, cache_key: &str, asset: &DecodedAsset, dst: Rect) {
+        self.draw_bgra_cached_alpha(cache_key, asset, dst, 1.0);
+    }
+
+    /// Uploads and caches a raw premultiplied BGRA DecodedAsset under `cache_key` with animated opacity.
+    pub fn draw_bgra_cached_alpha(&mut self, cache_key: &str, asset: &DecodedAsset, dst: Rect, opacity: f32) {
         if !self.bmp_cache.contains_key(cache_key) {
-            self.bmp_cache.retain(|k, _| !k.starts_with("tm_") && !k.starts_with("photo_"));
+            self.bmp_cache.retain(|k, _| {
+                !k.starts_with("tm_") && !k.starts_with("photo_") && !k.starts_with("mw_bg_")
+            });
             let bmp = self.upload_decoded_to_gpu(asset);
             self.bmp_cache.insert(cache_key.to_string(), bmp);
+        }
+        let op = opacity.clamp(0.0, 1.0);
+        if op <= 0.005 {
+            return;
         }
         if let Some(Some(bmp)) = self.bmp_cache.get(cache_key) {
             unsafe {
                 self.rt.DrawBitmap(
                     bmp,
                     Some(&dst.to_d2d()),
-                    1.0,
+                    op,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     None,
                 );
@@ -1570,9 +1981,52 @@ impl<'a> DrawCtx<'a> {
         self.draw_image_file_mode(path, r, opacity, false)
     }
 
-    fn draw_image_file_mode(&mut self, path: &str, r: Rect, opacity: f32, cover: bool) -> bool {
-        if path.trim().is_empty() || r.w <= 1.0 || r.h <= 1.0 {
+    /// Hardware Direct2D rounded-corner image (aspect-fill center-crop) using zero off-screen layers.
+    pub fn draw_image_rrect(&mut self, path: &str, r: Rect, radius: f32, opacity: f32) -> bool {
+        let Some(bmp) = self.resolve_cached_bitmap(path, r) else {
             return false;
+        };
+        unsafe {
+            let sz = bmp.GetSize();
+            let bw = sz.width.max(1.0);
+            let bh = sz.height.max(1.0);
+            let scale = (r.w / bw).max(r.h / bh);
+            let dw = bw * scale;
+            let dh = bh * scale;
+            let tx = r.x + (r.w - dw) * 0.5;
+            let ty = r.y + (r.h - dh) * 0.5;
+            let bb_props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            };
+            let b_props = D2D1_BRUSH_PROPERTIES {
+                opacity,
+                transform: windows::Foundation::Numerics::Matrix3x2 {
+                    M11: scale,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: scale,
+                    M31: tx,
+                    M32: ty,
+                },
+            };
+            let Ok(brush) = self.rt.CreateBitmapBrush(&bmp, Some(&bb_props), Some(&b_props)) else {
+                return false;
+            };
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r.to_d2d(),
+                radiusX: radius.max(0.0),
+                radiusY: radius.max(0.0),
+            };
+            self.rt.FillRoundedRectangle(&rr, &brush);
+        }
+        true
+    }
+
+    fn resolve_cached_bitmap(&mut self, path: &str, r: Rect) -> Option<ID2D1Bitmap> {
+        if path.trim().is_empty() || r.w <= 1.0 || r.h <= 1.0 {
+            return None;
         }
         let key = format!("img:{}", path.to_lowercase());
         if !self.bmp_cache.contains_key(&key) {
@@ -1586,7 +2040,7 @@ impl<'a> DrawCtx<'a> {
                 } else {
                     let req_max = if r.w > 640.0 || r.h > 640.0 { 1920 } else { 512 };
                     self.gpu.request_image_async(path, req_max);
-                    return false;
+                    return None;
                 }
             } else {
                 let bmp_opt = self
@@ -1596,50 +2050,53 @@ impl<'a> DrawCtx<'a> {
                 self.bmp_cache.insert(key.clone(), bmp_opt);
             }
         }
-        if let Some(Some(bmp)) = self.bmp_cache.get(&key) {
-            unsafe {
-                let sz = bmp.GetSize();
-                let bw = sz.width.max(1.0);
-                let bh = sz.height.max(1.0);
-                if cover {
-                    // Aspect-fill center-crop -> fills target cleanly with ZERO stretching!
-                    let bmp_ar = bw / bh;
-                    let dst_ar = r.w / r.h;
-                    let src = if bmp_ar > dst_ar {
-                        let sw = bh * dst_ar;
-                        let sx = (bw - sw) * 0.5;
-                        D2D_RECT_F { left: sx, top: 0.0, right: sx + sw, bottom: bh }
-                    } else {
-                        let sh = bw / dst_ar;
-                        let sy = (bh - sh) * 0.5;
-                        D2D_RECT_F { left: 0.0, top: sy, right: bw, bottom: sy + sh }
-                    };
-                    self.rt.DrawBitmap(
-                        bmp,
-                        Some(&r.to_d2d()),
-                        opacity,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        Some(&src),
-                    );
+        self.bmp_cache.get(&key).and_then(|opt| opt.clone())
+    }
+
+    fn draw_image_file_mode(&mut self, path: &str, r: Rect, opacity: f32, cover: bool) -> bool {
+        let Some(bmp) = self.resolve_cached_bitmap(path, r) else {
+            return false;
+        };
+        unsafe {
+            let sz = bmp.GetSize();
+            let bw = sz.width.max(1.0);
+            let bh = sz.height.max(1.0);
+            if cover {
+                // Aspect-fill center-crop -> fills target cleanly with ZERO stretching!
+                let bmp_ar = bw / bh;
+                let dst_ar = r.w / r.h;
+                let src = if bmp_ar > dst_ar {
+                    let sw = bh * dst_ar;
+                    let sx = (bw - sw) * 0.5;
+                    D2D_RECT_F { left: sx, top: 0.0, right: sx + sw, bottom: bh }
                 } else {
-                    // Aspect-fit (Contain) -> exact original proportions centered, ZERO distortion & ZERO crop!
-                    let scale = (r.w / bw).min(r.h / bh);
-                    let dw = bw * scale;
-                    let dh = bh * scale;
-                    let dst = Rect::new(r.x + (r.w - dw) * 0.5, r.y + (r.h - dh) * 0.5, dw, dh);
-                    self.rt.DrawBitmap(
-                        bmp,
-                        Some(&dst.to_d2d()),
-                        opacity,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
-                }
+                    let sh = bw / dst_ar;
+                    let sy = (bh - sh) * 0.5;
+                    D2D_RECT_F { left: 0.0, top: sy, right: bw, bottom: sy + sh }
+                };
+                self.rt.DrawBitmap(
+                    &bmp,
+                    Some(&r.to_d2d()),
+                    opacity,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    Some(&src),
+                );
+            } else {
+                // Aspect-fit (Contain) -> exact original proportions centered, ZERO distortion & ZERO crop!
+                let scale = (r.w / bw).min(r.h / bh);
+                let dw = bw * scale;
+                let dh = bh * scale;
+                let dst = Rect::new(r.x + (r.w - dw) * 0.5, r.y + (r.h - dh) * 0.5, dw, dh);
+                self.rt.DrawBitmap(
+                    &bmp,
+                    Some(&dst.to_d2d()),
+                    opacity,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
             }
-            true
-        } else {
-            false
         }
+        true
     }
 
     /// Crisp hand-crafted Direct2D Vector Icons (zero emoji characters!)
@@ -1938,6 +2395,13 @@ impl<'a> DrawCtx<'a> {
                 self.stroke_circle(cx + s * 0.46, cy - s * 0.18, s * 0.24, color, sw);
                 self.draw_line(cx - s * 0.46, cy - s * 0.28, cx - s * 0.46, cy + s * 0.28, color, sw);
                 self.draw_line(cx + s * 0.46, cy + s * 0.06, cx - s * 0.34, cy + s * 0.42, color, sw);
+            }
+            VectorIcon::Bell => {
+                self.draw_arc_segment(cx, cy - s * 0.10, s * 0.50, sw, 180.0, 180.0, color);
+                self.draw_line(cx - s * 0.50, cy - s * 0.10, cx - s * 0.62, cy + s * 0.44, color, sw);
+                self.draw_line(cx + s * 0.50, cy - s * 0.10, cx + s * 0.62, cy + s * 0.44, color, sw);
+                self.draw_line(cx - s * 0.68, cy + s * 0.44, cx + s * 0.68, cy + s * 0.44, color, sw);
+                self.fill_circle(cx, cy + s * 0.68, sw * 0.72, color);
             }
         }
     }

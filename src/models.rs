@@ -59,6 +59,51 @@ pub struct ShellSettings {
     pub holo_speed: f32,
     pub holo_saturation: f32,
     pub holo_filter: String, // "none" | "dither" | "ascii"
+    // v6.0: Mobile-style AuraNotify System + Harmonic Chime + Reversible Windows Toast Suppression
+    pub aura_notifications: bool,
+    pub aura_notify_sound: bool,
+    pub aura_notify_dnd: bool,
+    pub aura_suppress_win_toasts: bool,
+    // v6.1: Native Bloom (little-systems/bloom) Dynamic Island + Dock + Edge HUDs (live switchable with Aura Classic!)
+    pub ui_shell_style: String,              // "Bloom" | "Aura"
+    pub bloom_notch_mode: String,            // "Fixed" | "Smart" | "Peek"
+    pub bloom_notch_edge_delay_ms: u32,
+    pub bloom_dock_enabled: bool,
+    pub bloom_dock_mode: String,             // "Fixed" | "Smart" | "Peek"
+    pub bloom_dock_edge_delay_ms: u32,
+    pub bloom_dock_adaptive: bool,
+    pub bloom_dock_icon_only: bool,
+    pub bloom_dock_separator: bool,
+    pub bloom_dock_task_view: bool,
+    pub bloom_dock_start_icon: String,       // "aura" | "bloom" | "windows"
+    pub bloom_dock_extras: String,           // "Off" | "Left" | "Right"
+    pub bloom_theme_mode: String,            // "Adaptive" | "Dark" | "Light" | "Custom"
+    pub bloom_theme_color: String,           // "#RRGGBB"
+    pub bloom_theme_opacity: f32,            // 0.25..=1.0
+    pub bloom_theme_saturation: f32,         // 0.0..=1.0
+    pub bloom_theme_brightness: f32,         // 0.05..=0.92
+    pub bloom_edge_shine: bool,
+    pub bloom_corners_enabled: bool,
+    pub bloom_scale: f32,                    // 0.80..=1.30
+    pub bloom_time_24h: bool,
+    pub bloom_status_left: Vec<String>,
+    pub bloom_status_right: Vec<String>,
+    pub bloom_music_compact_notch: bool,
+    pub bloom_media_layout: String,          // "Classic" | "Compact"
+    pub bloom_media_visualizer: bool,
+    pub bloom_media_ambience: bool,
+    pub bloom_calendar_monday_first: bool,
+    pub bloom_volume_hud: bool,
+    pub bloom_volume_edge_hover: bool,
+    pub bloom_brightness_hud: bool,
+    pub bloom_brightness_edge_hover: bool,
+    pub bloom_agent_alerts: bool,
+}
+
+impl ShellSettings {
+    pub fn is_bloom_mode(&self) -> bool {
+        self.ui_shell_style.eq_ignore_ascii_case("Bloom")
+    }
 }
 
 impl Default for ShellSettings {
@@ -104,6 +149,43 @@ impl Default for ShellSettings {
             holo_speed: 0.5,
             holo_saturation: -1.0,
             holo_filter: "none".to_string(),
+            aura_notifications: true,
+            aura_notify_sound: true,
+            aura_notify_dnd: false,
+            aura_suppress_win_toasts: true,
+            ui_shell_style: "Bloom".to_string(),
+            bloom_notch_mode: "Fixed".to_string(),
+            bloom_notch_edge_delay_ms: 180,
+            bloom_dock_enabled: true,
+            bloom_dock_mode: "Smart".to_string(),
+            bloom_dock_edge_delay_ms: 180,
+            bloom_dock_adaptive: false,
+            bloom_dock_icon_only: false,
+            bloom_dock_separator: true,
+            bloom_dock_task_view: false,
+            bloom_dock_start_icon: "aura".to_string(),
+            bloom_dock_extras: "Right".to_string(),
+            bloom_theme_mode: "Adaptive".to_string(),
+            bloom_theme_color: "#7C5CFF".to_string(),
+            bloom_theme_opacity: 0.86,
+            bloom_theme_saturation: 0.50,
+            bloom_theme_brightness: 0.14,
+            bloom_edge_shine: true,
+            bloom_corners_enabled: false,
+            bloom_scale: 1.0,
+            bloom_time_24h: false,
+            bloom_status_left: vec!["weather".to_string()],
+            bloom_status_right: vec!["battery".to_string(), "cpu".to_string()],
+            bloom_music_compact_notch: true,
+            bloom_media_layout: "Classic".to_string(),
+            bloom_media_visualizer: true,
+            bloom_media_ambience: true,
+            bloom_calendar_monday_first: true,
+            bloom_volume_hud: true,
+            bloom_volume_edge_hover: true,
+            bloom_brightness_hud: true,
+            bloom_brightness_edge_hover: true,
+            bloom_agent_alerts: true,
         }
     }
 }
@@ -132,12 +214,107 @@ pub fn detect_modest_hardware() -> bool {
     false
 }
 
-/// Deterministic salted SHA-256-like 64-hex-char digest for local AuraLock PIN verification (zero extra crates!)
-pub fn hash_lock_pin(pin: &str) -> String {
-    let trimmed = pin.trim();
-    if trimmed.is_empty() {
-        return String::new();
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptOpenAlgorithmProvider(
+        phAlgorithm: *mut isize,
+        pszAlgId: *const u16,
+        pszImplementation: *const u16,
+        dwFlags: u32,
+    ) -> i32;
+    fn BCryptCloseAlgorithmProvider(hAlgorithm: isize, dwFlags: u32) -> i32;
+    fn BCryptDeriveKeyPBKDF2(
+        hPrf: isize,
+        pbPassword: *const u8,
+        cbPassword: u32,
+        pbSalt: *const u8,
+        cbSalt: u32,
+        cIterations: u64,
+        pbDerivedKey: *mut u8,
+        cbDerivedKey: u32,
+        dwFlags: u32,
+    ) -> i32;
+    fn BCryptGenRandom(
+        hAlgorithm: isize,
+        pbBuffer: *mut u8,
+        cbBuffer: u32,
+        dwFlags: u32,
+    ) -> i32;
+}
+
+const BCRYPT_ALG_HANDLE_HMAC_FLAG: u32 = 0x0000_0008;
+const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+const LOCK_PBKDF2_ITERS: u64 = 100_000;
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{:02x}", b);
     }
+    s
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u64) -> Option<[u8; 32]> {
+    let alg_w: Vec<u16> = "SHA256".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut h_alg: isize = 0;
+    let st = unsafe {
+        BCryptOpenAlgorithmProvider(
+            &mut h_alg,
+            alg_w.as_ptr(),
+            std::ptr::null(),
+            BCRYPT_ALG_HANDLE_HMAC_FLAG,
+        )
+    };
+    if st < 0 || h_alg == 0 {
+        return None;
+    }
+    let mut derived = [0u8; 32];
+    let st2 = unsafe {
+        BCryptDeriveKeyPBKDF2(
+            h_alg,
+            password.as_ptr(),
+            password.len() as u32,
+            salt.as_ptr(),
+            salt.len() as u32,
+            iterations,
+            derived.as_mut_ptr(),
+            derived.len() as u32,
+            0,
+        )
+    };
+    unsafe {
+        let _ = BCryptCloseAlgorithmProvider(h_alg, 0);
+    }
+    if st2 < 0 { None } else { Some(derived) }
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn hash_lock_pin_legacy(trimmed: &str) -> String {
     let mut h1: u64 = 0xcbf29ce484222325;
     let mut h2: u64 = 0x84222325cbf29ce4;
     let mut h3: u64 = 0x9e3779b97f4a7c15;
@@ -152,12 +329,65 @@ pub fn hash_lock_pin(pin: &str) -> String {
     format!("{:016x}{:016x}{:016x}{:016x}", h1, h2, h3, h4)
 }
 
+/// Cryptographic Windows CNG PBKDF2-HMAC-SHA256 (100,000 iterations + 16-byte CSPRNG salt).
+pub fn hash_lock_pin(pin: &str) -> String {
+    let trimmed = pin.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut salt = [0u8; 16];
+    let rng_st = unsafe {
+        BCryptGenRandom(
+            0,
+            salt.as_mut_ptr(),
+            salt.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if rng_st >= 0 {
+        if let Some(dk) = pbkdf2_sha256(trimmed.as_bytes(), &salt, LOCK_PBKDF2_ITERS) {
+            return format!("pbkdf2${}${}${}", LOCK_PBKDF2_ITERS, to_hex(&salt), to_hex(&dk));
+        }
+    }
+    hash_lock_pin_legacy(trimmed)
+}
+
+/// Constant-time verification supporting both PBKDF2-HMAC-SHA256 (`pbkdf2$...`) and legacy hashes.
+pub fn verify_lock_pin(pin: &str, stored: &str) -> bool {
+    let trimmed = pin.trim();
+    let st = stored.trim();
+    if trimmed.is_empty() || st.is_empty() {
+        return false;
+    }
+    if let Some(rest) = st.strip_prefix("pbkdf2$") {
+        let mut parts = rest.split('$');
+        let (Some(iters_s), Some(salt_s), Some(hash_s), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        let Ok(iters) = iters_s.parse::<u64>() else { return false };
+        if !(10_000..=5_000_000).contains(&iters) {
+            return false;
+        }
+        let (Some(salt), Some(expected)) = (from_hex(salt_s), from_hex(hash_s)) else {
+            return false;
+        };
+        let Some(got) = pbkdf2_sha256(trimmed.as_bytes(), &salt, iters) else {
+            return false;
+        };
+        return constant_time_eq_bytes(&got, &expected);
+    }
+    let legacy = hash_lock_pin_legacy(trimmed);
+    constant_time_eq_bytes(legacy.as_bytes(), st.as_bytes())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WidgetKind {
     Clock,
     Music,
     Weather,
     Monitor,
+    SpotifyAlbum,
+    YtmAlbum,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,6 +441,20 @@ impl WidgetsStore {
                     enabled: false,
                     x: sw - 340,
                     y: 238,
+                    size_tier: 1,
+                },
+                WidgetConfig {
+                    kind: WidgetKind::SpotifyAlbum,
+                    enabled: true,
+                    x: ((sw - 420) / 2 - 268).max(88),
+                    y: ((sh / 2) - 142).max(58),
+                    size_tier: 1,
+                },
+                WidgetConfig {
+                    kind: WidgetKind::YtmAlbum,
+                    enabled: true,
+                    x: ((sw + 420) / 2 + 22).min((sw - 264).max(88)),
+                    y: ((sh / 2) - 142).max(58),
                     size_tier: 1,
                 },
             ],
@@ -327,7 +571,9 @@ pub struct AudioAppSession {
 pub struct NowPlaying {
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub source_app: String,
+    pub cover_path: Option<String>,
     pub is_playing: bool,
     pub active: bool,
     /// Real SMTC timeline position (seconds) at `sampled_at_unix_ms`
@@ -345,7 +591,9 @@ impl Default for NowPlaying {
         Self {
             title: "Sin reproducción activa".to_string(),
             artist: String::new(),
+            album: String::new(),
             source_app: "Multimedia".to_string(),
+            cover_path: None,
             is_playing: false,
             active: false,
             position_sec: 0.0,
@@ -485,10 +733,26 @@ pub fn load_settings() -> ShellSettings {
     ShellSettings::default()
 }
 
+fn atomic_write_json(path: &PathBuf, json: &str) {
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return;
+        }
+        // On Windows, fs::rename may fail if target exists across some filesystems/locks: remove+rename fallback.
+        let _ = std::fs::remove_file(path);
+        if std::fs::rename(&tmp, path).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let _ = std::fs::write(path, json);
+}
+
 pub fn save_settings(settings: &ShellSettings) {
     let p = app_data_dir().join("settings_v3.json");
     if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(p, json);
+        atomic_write_json(&p, &json);
     }
 }
 
@@ -529,6 +793,29 @@ pub fn load_widgets(sw: i32, sh: i32) -> WidgetsStore {
 pub fn save_widgets(store: &WidgetsStore) {
     let p = app_data_dir().join("widgets_v3.json");
     if let Ok(json) = serde_json::to_string_pretty(store) {
-        let _ = std::fs::write(p, json);
+        atomic_write_json(&p, &json);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hash_lock_pin, hash_lock_pin_legacy, verify_lock_pin};
+
+    #[test]
+    fn pbkdf2_pin_hash_salted_and_verified() {
+        let h1 = hash_lock_pin("429183");
+        let h2 = hash_lock_pin("429183");
+        assert!(h1.starts_with("pbkdf2$100000$"));
+        assert_ne!(h1, h2, "each salt must be unique");
+        assert!(verify_lock_pin("429183", &h1));
+        assert!(!verify_lock_pin("000000", &h1));
+        assert!(!verify_lock_pin("", &h1));
+    }
+
+    #[test]
+    fn legacy_pin_hash_remains_compatible() {
+        let leg = hash_lock_pin_legacy("1234");
+        assert!(verify_lock_pin("1234", &leg));
+        assert!(!verify_lock_pin("9999", &leg));
     }
 }

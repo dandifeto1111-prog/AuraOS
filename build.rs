@@ -231,6 +231,7 @@ fn main() {
         "AuraTasks",
         "AuraPDF",
         "AuraShot",
+        "AuraAPK",
     ];
 
     for bin in bins {

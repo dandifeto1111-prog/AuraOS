@@ -25,7 +25,7 @@ pub fn days_in_month(year: i32, month: i32) -> i32 {
 }
 
 /// Sakamoto's algorithm: returns Monday-first index `0..=6` (`0 = Lun`, `6 = Dom`) for day 1 of `(year, month)`.
-fn first_weekday_monday0(mut y: i32, m: i32) -> usize {
+pub fn first_weekday_monday0(mut y: i32, m: i32) -> usize {
     let t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
     if m < 3 {
         y -= 1;
@@ -34,7 +34,7 @@ fn first_weekday_monday0(mut y: i32, m: i32) -> usize {
     ((dow_sun0 + 6) % 7) as usize
 }
 
-fn month_name_es(m: i32) -> &'static str {
+pub fn month_name_es(m: i32) -> &'static str {
     match m {
         1 => "Enero",
         2 => "Febrero",

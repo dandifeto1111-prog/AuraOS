@@ -26,6 +26,8 @@ pub enum TelemetryUpdate {
         master_vol: i32,
         master_muted: bool,
         now_playing: NowPlaying,
+        spotify_media: NowPlaying,
+        ytm_media: NowPlaying,
     },
     Network(RadioStates),
     ControlCenterData {
@@ -59,10 +61,13 @@ impl TelemetryWorker {
             // Warm initial cache immediately after launch so first Control Center open is 0ms!
             let (mv, mm) = audio::get_master_volume();
             let np = audio::get_now_playing();
+            let (sp, ytm) = audio::get_source_media();
             let _ = upd_tx.send(TelemetryUpdate::FastMedia {
                 master_vol: mv,
                 master_muted: mm,
                 now_playing: np,
+                spotify_media: sp,
+                ytm_media: ytm,
             });
             let _ = upd_tx.send(TelemetryUpdate::Network(radios::query_radio_states()));
             let _ = upd_tx.send(TelemetryUpdate::ControlCenterData {
@@ -76,10 +81,18 @@ impl TelemetryWorker {
             let mut last_net = Instant::now();
             let mut last_cc = Instant::now();
             let mut cc_is_open = false;
+            let mut media_active = true;
 
             loop {
                 // Coalesce on-demand requests cleanly without busy spinning
-                match cmd_rx.recv_timeout(Duration::from_millis(1500)) {
+                let wait_ms = if cc_is_open {
+                    1500
+                } else if media_active {
+                    2500
+                } else {
+                    4000
+                };
+                match cmd_rx.recv_timeout(Duration::from_millis(wait_ms)) {
                     Ok(first_cmd) => {
                         let mut want_cc = matches!(first_cmd, TelemetryCmd::RefreshControlCenter);
                         let mut want_ov = matches!(first_cmd, TelemetryCmd::RefreshOverview);
@@ -102,10 +115,13 @@ impl TelemetryWorker {
                         if want_cc {
                             let (mv, mm) = audio::get_master_volume();
                             let np = audio::get_now_playing();
+                            let (sp, ytm) = audio::get_source_media();
                             let _ = upd_tx.send(TelemetryUpdate::FastMedia {
                                 master_vol: mv,
                                 master_muted: mm,
                                 now_playing: np,
+                                spotify_media: sp,
+                                ytm_media: ytm,
                             });
                             let _ = upd_tx.send(TelemetryUpdate::ControlCenterData {
                                 output_devices: audio::get_audio_devices(false),
@@ -129,14 +145,25 @@ impl TelemetryWorker {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
 
-                // Lightweight cached-SMTC + master volume check every 2.0s (0 COM manager allocations!)
-                if last_fast.elapsed() >= Duration::from_millis(2000) {
+                // Lightweight cached-SMTC + master volume check (2.5s active/CC, 5s idle!)
+                let fast_interval_ms = if cc_is_open {
+                    1800
+                } else if media_active {
+                    2500
+                } else {
+                    5000
+                };
+                if last_fast.elapsed() >= Duration::from_millis(fast_interval_ms) {
                     let (mv, mm) = audio::get_master_volume();
                     let np = audio::get_now_playing();
+                    let (sp, ytm) = audio::get_source_media();
+                    media_active = np.is_playing || sp.is_playing || ytm.is_playing;
                     let _ = upd_tx.send(TelemetryUpdate::FastMedia {
                         master_vol: mv,
                         master_muted: mm,
                         now_playing: np,
+                        spotify_media: sp,
+                        ytm_media: ytm,
                     });
                     last_fast = Instant::now();
                 }

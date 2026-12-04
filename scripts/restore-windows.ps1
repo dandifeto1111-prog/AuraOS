@@ -54,13 +54,17 @@ if ($dirShellKey -and $dirShellKey.SubKeyCount -eq 0 -and $dirShellKey.ValueCoun
 }
 Remove-Item "HKCU:\Software\Classes\Directory\Background\shell\open_aurafiles" -Recurse -Force -ErrorAction SilentlyContinue
 
-foreach ($pidName in @("AuraOS.PDF", "AuraOS.Photos", "AuraOS.Player", "AuraOS.Notes", "AuraOS.Beats")) {
+foreach ($pidName in @("AuraOS.PDF", "AuraOS.Photos", "AuraOS.Player", "AuraOS.Notes", "AuraOS.Beats", "AuraOS.APK")) {
     Remove-Item "HKCU:\Software\Classes\$pidName" -Recurse -Force -ErrorAction SilentlyContinue
+}
+$apkCls = Get-ItemProperty "HKCU:\Software\Classes\.apk" -ErrorAction SilentlyContinue
+if ($apkCls -and $apkCls.'(default)' -eq 'AuraOS.APK') {
+    Remove-ItemProperty "HKCU:\Software\Classes\.apk" -Name "(default)" -ErrorAction SilentlyContinue
 }
 $allExts = @(
     ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ico",
     ".mp4", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".mp3", ".wav", ".flac", ".ogg",
-    ".txt", ".md", ".json", ".log", ".ini", ".cfg", ".toml", ".yaml", ".ps1", ".flp", ".lsp"
+    ".txt", ".md", ".json", ".log", ".ini", ".cfg", ".toml", ".yaml", ".ps1", ".flp", ".lsp", ".apk"
 )
 foreach ($ext in $allExts) {
     Remove-Item "HKCU:\Software\Classes\SystemFileAssociations\$ext\shell\open_auraos" -Recurse -Force -ErrorAction SilentlyContinue
@@ -89,6 +93,9 @@ Remove-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name 
 Remove-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" -Name "AuraShell" -ErrorAction SilentlyContinue
 Remove-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize" -Name "StartupDelayInMSec" -ErrorAction SilentlyContinue
 Remove-Item "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AuraShell" -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings") {
+    Set-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" -Name "NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND" -Type DWord -Value 1 -ErrorAction SilentlyContinue
+}
 
 try { [WinRestore]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero) } catch {}
 Write-Host "Barra de tareas, WorkArea, Explorador de Windows y asociaciones restaurados por completo." -ForegroundColor Green

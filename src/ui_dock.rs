@@ -17,23 +17,23 @@ pub const NOTCH_LONG_BOTTOM: i32 = 132;
 pub const NOTCH_LONG_LEFT: i32 = 112;
 pub const NOTCH_THICK: i32 = 14;
 
-struct DockEntry {
-    id: String,
-    title: String,
-    process_name: String,
-    tooltip: String,
-    icon_path: String,
-    target: String,
-    fallback: VectorIcon,
-    is_running: bool,
-    is_active: bool,
-    is_minimized: bool,
-    hwnd: isize,
-    pid: u32,
-    action: Action,
+pub(crate) struct DockEntry {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) process_name: String,
+    pub(crate) tooltip: String,
+    pub(crate) icon_path: String,
+    pub(crate) target: String,
+    pub(crate) fallback: VectorIcon,
+    pub(crate) is_running: bool,
+    pub(crate) is_active: bool,
+    pub(crate) is_minimized: bool,
+    pub(crate) hwnd: isize,
+    pub(crate) pid: u32,
+    pub(crate) action: Action,
 }
 
-fn resolve_aura_exe(bin_name: &str) -> String {
+pub(crate) fn resolve_aura_exe(bin_name: &str) -> String {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
@@ -54,6 +54,9 @@ fn aura_fallback_icon(proc_name: &str) -> VectorIcon {
         "aurapdf" => VectorIcon::FileText,
         "aurashot" => VectorIcon::Maximize,
         "auraplayer" => VectorIcon::Play,
+        "auraspotify" => VectorIcon::MusicNote,
+        "auramusic" => VectorIcon::MusicNote,
+        "auratube" => VectorIcon::Play,
         "auranotes" => VectorIcon::Code,
         "auratasks" => VectorIcon::Sparkle,
         "auralock" => VectorIcon::Lock,
@@ -61,7 +64,7 @@ fn aura_fallback_icon(proc_name: &str) -> VectorIcon {
     }
 }
 
-fn build_middle_entries(state: &AppState) -> Vec<DockEntry> {
+pub(crate) fn build_middle_entries(state: &AppState) -> Vec<DockEntry> {
     let mut middle: Vec<DockEntry> = Vec::new();
     for w in &state.open_windows {
         if w.process_name.eq_ignore_ascii_case("AuraFiles") {
@@ -89,10 +92,10 @@ fn build_middle_entries(state: &AppState) -> Vec<DockEntry> {
         });
     }
 
-    let fav_keys = ["antigravity", "edge", "chrome", "discord", "spotify", "steam"];
+    let fav_keys = ["auraspotify", "auramusic", "auratube", "antigravity", "edge", "chrome", "discord", "spotify", "steam"];
     let mut added_pinned = 0usize;
     for app in &state.all_apps {
-        if added_pinned >= 4 {
+        if added_pinned >= 6 {
             break;
         }
         let low = app.name.to_lowercase();

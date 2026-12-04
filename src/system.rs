@@ -429,6 +429,9 @@ pub fn scan_all_apps(custom: &CustomItemsStore) -> Vec<AppEntry> {
     // Always register ALL native AuraOS v5.0 Rust Suite apps with crisp 256px icons!
     for (display, exe, cat) in [
         ("AuraFiles", "AuraFiles.exe", "AuraOS"),
+        ("AuraSpotify", "AuraSpotify.exe", "Media"),
+        ("AuraMusic", "AuraMusic.exe", "Media"),
+        ("AuraTube", "AuraTube.exe", "Media"),
         ("AuraPDF Studio", "AuraPDF.exe", "AuraOS"),
         ("AuraPhotos Studio", "AuraPhotos.exe", "AuraOS"),
         ("AuraShot Capturas", "AuraShot.exe", "AuraOS"),
@@ -437,6 +440,7 @@ pub fn scan_all_apps(custom: &CustomItemsStore) -> Vec<AppEntry> {
         ("AuraNotes", "AuraNotes.exe", "AuraOS"),
         ("AuraSettings", "AuraSettings.exe", "AuraOS"),
         ("AuraLock", "AuraLock.exe", "AuraOS"),
+        ("AuraAPK (Android)", "AuraAPK.exe", "AuraOS"),
     ] {
         if let Some(p) = crate::win32_shell::resolve_aura_app_path(exe) {
             let p_str = p.to_string_lossy().to_string();
@@ -451,6 +455,29 @@ pub fn scan_all_apps(custom: &CustomItemsStore) -> Vec<AppEntry> {
                     custom_id: None,
                 });
             }
+        }
+    }
+
+    // Register Android APKs installed through AuraAPK
+    for apk_app in crate::apk_engine::load_installed_apps() {
+        let key = format!("apk:{}", apk_app.package.to_lowercase());
+        if seen.insert(key) {
+            let ico = if !apk_app.icon_png.is_empty() && Path::new(&apk_app.icon_png).is_file() {
+                apk_app.icon_png
+            } else {
+                crate::win32_shell::resolve_aura_app_path("AuraAPK.exe")
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            };
+            apps.push(AppEntry {
+                name: apk_app.name,
+                target: format!("aura-apk://{}", apk_app.package),
+                icon_path: ico,
+                category: "Android".to_string(),
+                is_web: false,
+                is_custom: false,
+                custom_id: None,
+            });
         }
     }
 

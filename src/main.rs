@@ -2,8 +2,11 @@
 #![allow(dead_code)]
 
 mod agent_bridge;
+mod apk_engine;
 mod audio;
 mod aura_window;
+mod bloom_agents;
+mod bloom_theme;
 mod dev_hub;
 mod dock_preview;
 mod genie;
@@ -13,17 +16,23 @@ mod hotkey_hook;
 mod math_eval;
 mod models;
 mod motion;
+mod notifications;
 mod radios;
 mod reactbits_shaders;
 mod renderer;
 mod system;
 mod telemetry_worker;
 mod theme;
+mod ui_bloom_dock;
+mod ui_bloom_hud;
+mod ui_bloom_notch;
 mod ui_calendar;
 mod ui_clipboard;
 mod ui_control_center;
 mod ui_dock;
 mod ui_launchpad;
+mod ui_mode_wheel;
+mod ui_notifications;
 mod ui_overview;
 mod ui_power_menu;
 mod ui_state;
@@ -48,6 +57,7 @@ use ui_calendar::{CAL_HEIGHT, CAL_WIDTH};
 use ui_clipboard::{ClipItem, CLIP_HEIGHT, CLIP_WIDTH, OSD_HEIGHT, OSD_WIDTH};
 use ui_control_center::{CC_MAX_H, CC_WIDTH};
 use ui_dock::DOCK_THICKNESS;
+use ui_notifications::{banners_window_height, NOTIFY_BANNER_W, NOTIFY_PANEL_H, NOTIFY_PANEL_W};
 use ui_power_menu::{POWER_MENU_H, POWER_MENU_W};
 use ui_state::{Action, AppState, HitRegion, SliderDragKind};
 use ui_topbar::TOPBAR_HEIGHT;
@@ -58,18 +68,18 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey, MOD_ALT,
-    MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE,
-    VK_TAB, VK_UP,
+    RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
+    MOD_ALT, MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT,
+    VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MSG, SWP_NOACTIVATE,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsWindowVisible, KillTimer,
+    LoadCursorW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, SetWindowPos,
+    ShowWindow, TranslateMessage, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MSG,
+    SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_ANIM: usize = 1;
@@ -81,20 +91,28 @@ const HK_FILES: i32 = 1002;
 const HK_RESTORE: i32 = 1003;
 const HK_LOCK: i32 = 1004;
 const HK_TASKS: i32 = 1005;
+const HK_MODE_WHEEL: i32 = 1006;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WinKind {
     TopBar,
     Dock,
     DockNotch,
+    BloomNotch,
+    BloomVolHud,
+    BloomBriHud,
+    BloomCorners,
     DockMenu,
     ControlCenter,
     PowerMenu,
     Calendar,
     Clipboard,
     VolumeOsd,
+    NotifyBanner,
+    NotifyPanel,
     Launchpad,
     Overview,
+    ModeWheel,
     Widget(WidgetKind),
 }
 
@@ -146,6 +164,11 @@ struct TopBarSig {
     temp_c: i32,
     city: String,
     playing: bool,
+    unread_notify: usize,
+    notify_dnd: bool,
+    bloom_mode: bool,
+    bloom_agent_active: bool,
+    bloom_banner_cnt: usize,
 }
 
 struct ShellRuntime {
@@ -167,26 +190,45 @@ struct ShellRuntime {
     hwnd_topbar: HWND,
     hwnd_dock: HWND,
     hwnd_notch: HWND,
+    hwnd_bloom_notch: HWND,
+    hwnd_bloom_vol_hud: HWND,
+    hwnd_bloom_bri_hud: HWND,
+    hwnd_bloom_corner_l: HWND,
+    hwnd_bloom_corner_r: HWND,
     hwnd_dock_menu: HWND,
     hwnd_cc: HWND,
     hwnd_power: HWND,
     hwnd_calendar: HWND,
     hwnd_clipboard: HWND,
     hwnd_osd: HWND,
+    hwnd_notify: HWND,
+    hwnd_notify_panel: HWND,
     hwnd_launchpad: HWND,
     hwnd_overview: HWND,
+    hwnd_mode_wheel: HWND,
 
     surf_topbar: WindowSurface,
     surf_dock: WindowSurface,
     surf_notch: WindowSurface,
+    surf_bloom_notch: WindowSurface,
+    surf_bloom_vol_hud: WindowSurface,
+    surf_bloom_bri_hud: WindowSurface,
+    surf_bloom_corner_l: WindowSurface,
+    surf_bloom_corner_r: WindowSurface,
     surf_dock_menu: WindowSurface,
     surf_cc: WindowSurface,
     surf_power: WindowSurface,
     surf_calendar: WindowSurface,
     surf_clipboard: WindowSurface,
     surf_osd: WindowSurface,
+    surf_notify: WindowSurface,
+    surf_notify_panel: WindowSurface,
     surf_launchpad: WindowSurface,
     surf_overview: WindowSurface,
+    surf_mode_wheel: WindowSurface,
+
+    mode_wheel_backdrop: Option<(u64, renderer::DecodedAsset)>,
+    mode_wheel_bg_gen: u64,
 
     widget_wins: Vec<DesktopWidgetWin>,
     dragging_widget: Option<(WidgetKind, i32, i32)>, // (kind, grab_offset_x, grab_offset_y)
@@ -194,16 +236,22 @@ struct ShellRuntime {
 
     hits_topbar: Vec<HitRegion>,
     hits_dock: Vec<HitRegion>,
+    hits_bloom_notch: Vec<HitRegion>,
+    hits_bloom_vol_hud: Vec<HitRegion>,
+    hits_bloom_bri_hud: Vec<HitRegion>,
     hits_dock_menu: Vec<HitRegion>,
     hits_cc: Vec<HitRegion>,
     hits_power: Vec<HitRegion>,
     hits_calendar: Vec<HitRegion>,
     hits_clipboard: Vec<HitRegion>,
+    hits_notify: Vec<HitRegion>,
+    hits_notify_panel: Vec<HitRegion>,
     hits_launchpad: Vec<HitRegion>,
     hits_overview: Vec<HitRegion>,
 
     cc_content_h: f32,
     lp_content_h: f32,
+    notify_panel_content_h: f32,
     screen_w: i32,
     screen_h: i32,
     hidden_for_fullscreen: bool,
@@ -229,8 +277,26 @@ struct ShellRuntime {
     last_fg_hwnd_seen: isize,
     last_topbar_sig: TopBarSig,
     telemetry: TelemetryWorker,
+    notify_bridge: notifications::NotificationBridge,
+    notify_visible: bool,
+    notify_h: i32,
     update_rx: Receiver<UpdateInfo>,
     auto_update_triggered: bool,
+    bloom_agent_rx: Receiver<bloom_agents::AgentAlert>,
+    bloom_notch_geo: (i32, i32, i32, i32),
+    bloom_notch_hwnd_visible: bool,
+    mouse_in_bloom_notch: bool,
+    bloom_vol_hud_hwnd_visible: bool,
+    mouse_in_bloom_vol: bool,
+    bloom_bri_hud_hwnd_visible: bool,
+    mouse_in_bloom_bri: bool,
+    bloom_corners_visible: bool,
+    bloom_top_edge_since: Option<Instant>,
+    bloom_bottom_edge_since: Option<Instant>,
+    fs_peek_notch: bool,
+    fs_peek_dock: bool,
+    fs_notch_leave_at: Option<Instant>,
+    fs_dock_leave_at: Option<Instant>,
 }
 
 thread_local! {
@@ -285,6 +351,9 @@ fn run_shell() -> windows::core::Result<()> {
     // BEFORE running any slow filesystem scans for apps, games, or wallpapers!
     if state.settings.hide_windows_taskbar {
         win32_shell::set_taskbar_visibility(false);
+    }
+    if state.settings.lock_on_startup {
+        win32_shell::launch_aura_lock();
     }
 
     // Enable non-blocking background STA icon & thumbnail decoder immediately
@@ -374,10 +443,23 @@ fn run_shell() -> windows::core::Result<()> {
 
     let hwnd_topbar = create_layered_window(&cls_name, "AuraTopBar", 0, 0, sw, top_h, true, true)?;
     aura_window::apply_app_icon(hwnd_topbar);
-    let (dx, dy, dw, dh) = ui_dock::dock_tight_geometry(&state, sw, sh, is_left);
+    let (dx, dy, dw, dh) = if state.settings.is_bloom_mode() {
+        ui_bloom_dock::bloom_dock_geometry(&state, sw, sh, 0.0)
+    } else {
+        ui_dock::dock_tight_geometry(&state, sw, sh, is_left)
+    };
     let hwnd_dock = create_layered_window(&cls_name, "AuraDock", dx, dy, dw, dh, true, true)?;
-    let (nx, ny, nw, nh) = ui_dock::notch_geometry(sw, sh, is_left);
+    let (nx, ny, nw, nh) = ui_dock::notch_geometry(sw, sh, if state.settings.is_bloom_mode() { false } else { is_left });
     let hwnd_notch = create_layered_window(&cls_name, "AuraDockNotch", nx, ny, nw, nh, true, true)?;
+    let (bnx, bny, bnw, bnh) = ui_bloom_notch::notch_window_rect(&state, sw);
+    let hwnd_bloom_notch = create_layered_window(&cls_name, "AuraBloomNotch", bnx, bny, bnw, bnh, true, true)?;
+    let (vhx, vhy, vhw, vhh) = ui_bloom_hud::vol_hud_window_rect(&state, sh);
+    let hwnd_bloom_vol_hud = create_layered_window(&cls_name, "AuraBloomVolHud", vhx, vhy, vhw, vhh, true, true)?;
+    let (bhx, bhy, bhw, bhh) = ui_bloom_hud::bri_hud_window_rect(&state, sw, sh);
+    let hwnd_bloom_bri_hud = create_layered_window(&cls_name, "AuraBloomBriHud", bhx, bhy, bhw, bhh, true, true)?;
+    let csz = ui_bloom_hud::CORNER_SIZE;
+    let hwnd_bloom_corner_l = create_layered_window_ex(&cls_name, "AuraBloomCornerL", 0, 0, csz, csz, true, true, true)?;
+    let hwnd_bloom_corner_r = create_layered_window_ex(&cls_name, "AuraBloomCornerR", sw - csz, 0, csz, csz, true, true, true)?;
     let hwnd_dock_menu = create_layered_window(&cls_name, "AuraDockMenu", 100, 100, ui_dock::DOCK_MENU_W as i32, 266, true, false)?;
     let cc_h = (sh - top_h - 18).min(CC_MAX_H as i32);
     let hwnd_cc = create_layered_window(&cls_name, "AuraControlCenter", sw - CC_WIDTH as i32 - 10, top_h + 6, CC_WIDTH as i32, cc_h, true, false)?;
@@ -390,15 +472,23 @@ fn run_shell() -> windows::core::Result<()> {
     let osd_x = (sw - OSD_WIDTH as i32) / 2;
     let osd_y = sh - 138;
     let hwnd_osd = create_layered_window(&cls_name, "AuraOSD", osd_x, osd_y, OSD_WIDTH as i32, OSD_HEIGHT as i32, true, true)?;
+    let ntf_x = (sw - NOTIFY_BANNER_W as i32) / 2;
+    let hwnd_notify = create_layered_window(&cls_name, "AuraNotify", ntf_x, top_h + 10, NOTIFY_BANNER_W as i32, 86, true, true)?;
+    let np_x = (sw - NOTIFY_PANEL_W as i32 - 12).max(12);
+    let np_h = (sh - top_h - 20).min(NOTIFY_PANEL_H as i32).max(320);
+    let hwnd_notify_panel = create_layered_window(&cls_name, "AuraNotifyPanel", np_x, top_h + 6, NOTIFY_PANEL_W as i32, np_h, true, false)?;
     let hwnd_launchpad = create_layered_window(&cls_name, "AuraLaunchpad", 0, top_h, sw, body_h, true, false)?;
     let hwnd_overview = create_layered_window(&cls_name, "AuraOverview", 0, top_h, sw, body_h, true, false)?;
+    let hwnd_mode_wheel = create_layered_window(&cls_name, "AuraModeWheel", 0, 0, sw, sh, true, false)?;
 
-    // Create 4 modular interactive draggable Desktop Widget windows (HWND_BOTTOM)!
+    // Create 6 modular interactive draggable Desktop Widget windows (HWND_BOTTOM)!
     let widget_specs = [
         (WidgetKind::Clock, "AuraWidgetClock"),
         (WidgetKind::Music, "AuraWidgetMusic"),
         (WidgetKind::Weather, "AuraWidgetWeather"),
         (WidgetKind::Monitor, "AuraWidgetMonitor"),
+        (WidgetKind::SpotifyAlbum, "AuraWidgetSpotify"),
+        (WidgetKind::YtmAlbum, "AuraWidgetYtm"),
     ];
     let mut widget_wins = Vec::new();
     for (wk, title) in widget_specs {
@@ -430,8 +520,12 @@ fn run_shell() -> windows::core::Result<()> {
     if state.settings.hide_windows_taskbar {
         win32_shell::set_taskbar_visibility(false);
     }
-    let _rc = win32_shell::register_top_appbar(hwnd_topbar, sw, top_h);
-    win32_shell::apply_full_work_area(top_h, state.settings.hide_windows_taskbar);
+    if state.settings.is_bloom_mode() {
+        win32_shell::apply_full_work_area(0, state.settings.hide_windows_taskbar);
+    } else {
+        let _rc = win32_shell::register_top_appbar(hwnd_topbar, sw, top_h);
+        win32_shell::apply_full_work_area(top_h, state.settings.hide_windows_taskbar);
+    }
     if state.settings.hide_windows_taskbar {
         win32_shell::refresh_maximized_windows();
     }
@@ -443,20 +537,29 @@ fn run_shell() -> windows::core::Result<()> {
         let _ = RegisterHotKey(hwnd_topbar, HK_RESTORE, MOD_CONTROL | MOD_ALT, 'W' as u32);
         let _ = RegisterHotKey(hwnd_topbar, HK_LOCK, MOD_CONTROL | MOD_ALT, 'L' as u32);
         let _ = RegisterHotKey(hwnd_topbar, HK_TASKS, MOD_CONTROL | MOD_ALT, 'T' as u32);
+        let _ = RegisterHotKey(hwnd_topbar, HK_MODE_WHEEL, MOD_ALT, 'M' as u32);
     }
 
     // v5.1 LAZY SWAPCHAIN TRIMMING: Hidden overlays start at 2x2 (~0 MB GPU RAM!) and expand on demand!
     let surf_topbar = WindowSurface::new(&gpu, hwnd_topbar, sw as u32, top_h as u32)?;
     let surf_dock = WindowSurface::new(&gpu, hwnd_dock, dw as u32, dh as u32)?;
     let surf_notch = WindowSurface::new(&gpu, hwnd_notch, nw as u32, nh as u32)?;
+    let surf_bloom_notch = WindowSurface::new(&gpu, hwnd_bloom_notch, bnw.max(2) as u32, bnh.max(2) as u32)?;
+    let surf_bloom_vol_hud = WindowSurface::new(&gpu, hwnd_bloom_vol_hud, 2, 2)?;
+    let surf_bloom_bri_hud = WindowSurface::new(&gpu, hwnd_bloom_bri_hud, 2, 2)?;
+    let surf_bloom_corner_l = WindowSurface::new(&gpu, hwnd_bloom_corner_l, 2, 2)?;
+    let surf_bloom_corner_r = WindowSurface::new(&gpu, hwnd_bloom_corner_r, 2, 2)?;
     let surf_dock_menu = WindowSurface::new(&gpu, hwnd_dock_menu, 2, 2)?;
     let surf_cc = WindowSurface::new(&gpu, hwnd_cc, 2, 2)?;
     let surf_power = WindowSurface::new(&gpu, hwnd_power, 2, 2)?;
     let surf_calendar = WindowSurface::new(&gpu, hwnd_calendar, 2, 2)?;
     let surf_clipboard = WindowSurface::new(&gpu, hwnd_clipboard, 2, 2)?;
     let surf_osd = WindowSurface::new(&gpu, hwnd_osd, 2, 2)?;
+    let surf_notify = WindowSurface::new(&gpu, hwnd_notify, 2, 2)?;
+    let surf_notify_panel = WindowSurface::new(&gpu, hwnd_notify_panel, 2, 2)?;
     let surf_launchpad = WindowSurface::new(&gpu, hwnd_launchpad, 2, 2)?;
     let surf_overview = WindowSurface::new(&gpu, hwnd_overview, 2, 2)?;
+    let surf_mode_wheel = WindowSurface::new(&gpu, hwnd_mode_wheel, 2, 2)?;
 
     let wm_act = unsafe {
         let m = win32_shell::to_wide("WM_AURASHELL_V3_ACTIVATE");
@@ -486,6 +589,10 @@ fn run_shell() -> windows::core::Result<()> {
     let genie = genie::GenieAnimator::new(&gpu, sw, sh);
 
     let upd_settings = state.settings.clone();
+    let suppress_init = state.settings.aura_notifications && state.settings.aura_suppress_win_toasts;
+    notifications::apply_windows_toast_sound_suppression(suppress_init);
+    let notify_bridge = notifications::NotificationBridge::spawn(suppress_init);
+    let bloom_agent_rx = bloom_agents::spawn_agent_bridge();
     let (net_bg_tx, net_bg_rx) = mpsc::channel();
     let mut rt = ShellRuntime {
         gpu,
@@ -505,39 +612,63 @@ fn run_shell() -> windows::core::Result<()> {
         hwnd_topbar,
         hwnd_dock,
         hwnd_notch,
+        hwnd_bloom_notch,
+        hwnd_bloom_vol_hud,
+        hwnd_bloom_bri_hud,
+        hwnd_bloom_corner_l,
+        hwnd_bloom_corner_r,
         hwnd_dock_menu,
         hwnd_cc,
         hwnd_power,
         hwnd_calendar,
         hwnd_clipboard,
         hwnd_osd,
+        hwnd_notify,
+        hwnd_notify_panel,
         hwnd_launchpad,
         hwnd_overview,
+        hwnd_mode_wheel,
         surf_topbar,
         surf_dock,
         surf_notch,
+        surf_bloom_notch,
+        surf_bloom_vol_hud,
+        surf_bloom_bri_hud,
+        surf_bloom_corner_l,
+        surf_bloom_corner_r,
         surf_dock_menu,
         surf_cc,
         surf_power,
         surf_calendar,
         surf_clipboard,
         surf_osd,
+        surf_notify,
+        surf_notify_panel,
         surf_launchpad,
         surf_overview,
+        surf_mode_wheel,
+        mode_wheel_backdrop: None,
+        mode_wheel_bg_gen: 0,
         widget_wins,
         dragging_widget: None,
         snapped_widget: None,
         hits_topbar: Vec::new(),
         hits_dock: Vec::new(),
+        hits_bloom_notch: Vec::new(),
+        hits_bloom_vol_hud: Vec::new(),
+        hits_bloom_bri_hud: Vec::new(),
         hits_dock_menu: Vec::new(),
         hits_cc: Vec::new(),
         hits_power: Vec::new(),
         hits_calendar: Vec::new(),
         hits_clipboard: Vec::new(),
+        hits_notify: Vec::new(),
+        hits_notify_panel: Vec::new(),
         hits_launchpad: Vec::new(),
         hits_overview: Vec::new(),
         cc_content_h: 600.0,
         lp_content_h: 600.0,
+        notify_panel_content_h: 0.0,
         screen_w: sw,
         screen_h: sh,
         hidden_for_fullscreen: false,
@@ -563,29 +694,39 @@ fn run_shell() -> windows::core::Result<()> {
         last_fg_hwnd_seen: 0,
         last_topbar_sig: TopBarSig::default(),
         telemetry: TelemetryWorker::spawn(),
+        notify_bridge,
+        notify_visible: false,
+        notify_h: 2,
         update_rx: updater::spawn_update_watcher(upd_settings),
         auto_update_triggered: false,
+        bloom_agent_rx,
+        bloom_notch_geo: (bnx, bny, bnw, bnh),
+        bloom_notch_hwnd_visible: false,
+        mouse_in_bloom_notch: false,
+        bloom_vol_hud_hwnd_visible: false,
+        mouse_in_bloom_vol: false,
+        bloom_bri_hud_hwnd_visible: false,
+        mouse_in_bloom_bri: false,
+        bloom_corners_visible: false,
+        bloom_top_edge_since: None,
+        bloom_bottom_edge_since: None,
+        fs_peek_notch: false,
+        fs_peek_dock: false,
+        fs_notch_leave_at: None,
+        fs_dock_leave_at: None,
     };
 
-    // Initial render & show TopBar, tight Dock, pre-rendered Notch (hidden until auto-hide), and Widgets!
-    rt.redraw_topbar();
-    rt.redraw_dock();
-    rt.redraw_notch();
+    // Initial render & show active shell mode (Bloom Dynamic Island + Dock OR Classic Aura TopBar + Dock)
+    rt.apply_ui_shell_style();
     rt.sync_widget_windows_visibility();
     rt.redraw_all_widgets();
     unsafe {
-        let _ = ShowWindow(hwnd_topbar, SW_SHOWNOACTIVATE);
-        let _ = ShowWindow(hwnd_dock, SW_SHOWNOACTIVATE);
         SetTimer(hwnd_topbar, TIMER_ANIM, 16, None);
         SetTimer(hwnd_topbar, TIMER_FAST, 120, None);
         SetTimer(hwnd_topbar, TIMER_SLOW, 1000, None);
     }
 
-    let launch_lock_now = rt.state.settings.lock_on_startup;
     RUNTIME.with(|cell| *cell.borrow_mut() = Some(rt));
-    if launch_lock_now {
-        win32_shell::launch_aura_lock();
-    }
 
     unsafe {
         let mut msg = MSG::default();
@@ -601,6 +742,7 @@ fn run_shell() -> windows::core::Result<()> {
         let _ = UnregisterHotKey(hwnd_topbar, HK_RESTORE);
         let _ = UnregisterHotKey(hwnd_topbar, HK_LOCK);
         let _ = UnregisterHotKey(hwnd_topbar, HK_TASKS);
+        let _ = UnregisterHotKey(hwnd_topbar, HK_MODE_WHEEL);
     }
 
     hotkey_hook::uninstall();
@@ -627,6 +769,20 @@ fn create_layered_window(
     topmost: bool,
     no_activate: bool,
 ) -> windows::core::Result<HWND> {
+    create_layered_window_ex(cls, title, x, y, w, h, topmost, no_activate, false)
+}
+
+fn create_layered_window_ex(
+    cls: &[u16],
+    title: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    topmost: bool,
+    no_activate: bool,
+    click_through: bool,
+) -> windows::core::Result<HWND> {
     let wtitle = win32_shell::to_wide(title);
     let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW;
     if topmost {
@@ -634,6 +790,9 @@ fn create_layered_window(
     }
     if no_activate {
         ex |= WS_EX_NOACTIVATE;
+    }
+    if click_through {
+        ex |= WS_EX_TRANSPARENT;
     }
     unsafe {
         let hinst = GetModuleHandleW(None)?;
@@ -679,14 +838,21 @@ impl ShellRuntime {
         if hwnd == self.hwnd_topbar { return Some(WinKind::TopBar); }
         if hwnd == self.hwnd_dock { return Some(WinKind::Dock); }
         if hwnd == self.hwnd_notch { return Some(WinKind::DockNotch); }
+        if hwnd == self.hwnd_bloom_notch { return Some(WinKind::BloomNotch); }
+        if hwnd == self.hwnd_bloom_vol_hud { return Some(WinKind::BloomVolHud); }
+        if hwnd == self.hwnd_bloom_bri_hud { return Some(WinKind::BloomBriHud); }
+        if hwnd == self.hwnd_bloom_corner_l || hwnd == self.hwnd_bloom_corner_r { return Some(WinKind::BloomCorners); }
         if hwnd == self.hwnd_dock_menu { return Some(WinKind::DockMenu); }
         if hwnd == self.hwnd_cc { return Some(WinKind::ControlCenter); }
         if hwnd == self.hwnd_power { return Some(WinKind::PowerMenu); }
         if hwnd == self.hwnd_calendar { return Some(WinKind::Calendar); }
         if hwnd == self.hwnd_clipboard { return Some(WinKind::Clipboard); }
         if hwnd == self.hwnd_osd { return Some(WinKind::VolumeOsd); }
+        if hwnd == self.hwnd_notify { return Some(WinKind::NotifyBanner); }
+        if hwnd == self.hwnd_notify_panel { return Some(WinKind::NotifyPanel); }
         if hwnd == self.hwnd_launchpad { return Some(WinKind::Launchpad); }
         if hwnd == self.hwnd_overview { return Some(WinKind::Overview); }
+        if hwnd == self.hwnd_mode_wheel { return Some(WinKind::ModeWheel); }
         for w in &self.widget_wins {
             if w.hwnd == hwnd {
                 return Some(WinKind::Widget(w.kind));
@@ -699,8 +865,13 @@ impl ShellRuntime {
         match kind {
             WinKind::TopBar => &self.hits_topbar,
             WinKind::Dock => &self.hits_dock,
+            WinKind::BloomNotch => &self.hits_bloom_notch,
+            WinKind::BloomVolHud => &self.hits_bloom_vol_hud,
+            WinKind::BloomBriHud => &self.hits_bloom_bri_hud,
             WinKind::DockMenu => &self.hits_dock_menu,
-            WinKind::DockNotch | WinKind::VolumeOsd => &[],
+            WinKind::DockNotch | WinKind::VolumeOsd | WinKind::ModeWheel | WinKind::BloomCorners => &[],
+            WinKind::NotifyBanner => &self.hits_notify,
+            WinKind::NotifyPanel => &self.hits_notify_panel,
             WinKind::ControlCenter => &self.hits_cc,
             WinKind::PowerMenu => &self.hits_power,
             WinKind::Calendar => &self.hits_calendar,
@@ -721,16 +892,297 @@ impl ShellRuntime {
             WinKind::TopBar => self.redraw_topbar(),
             WinKind::Dock => self.redraw_dock(),
             WinKind::DockNotch => self.redraw_notch(),
+            WinKind::BloomNotch => self.redraw_bloom_notch(),
+            WinKind::BloomVolHud => self.redraw_bloom_vol_hud(),
+            WinKind::BloomBriHud => self.redraw_bloom_bri_hud(),
+            WinKind::BloomCorners => self.redraw_bloom_corners(),
             WinKind::DockMenu => self.redraw_dock_menu(),
             WinKind::ControlCenter => self.redraw_cc(),
             WinKind::PowerMenu => self.redraw_power(),
             WinKind::Calendar => self.redraw_calendar(),
             WinKind::Clipboard => self.redraw_clipboard(),
             WinKind::VolumeOsd => self.redraw_osd(),
+            WinKind::NotifyBanner => self.redraw_notify(),
+            WinKind::NotifyPanel => self.redraw_notify_panel(),
             WinKind::Launchpad => self.redraw_launchpad(),
             WinKind::Overview => self.redraw_overview(),
+            WinKind::ModeWheel => self.redraw_mode_wheel(),
             WinKind::Widget(wk) => self.redraw_widget(wk),
         }
+    }
+
+    #[inline]
+    fn top_reserved_px(&self) -> i32 {
+        if self.state.settings.is_bloom_mode() { 0 } else { TOPBAR_HEIGHT as i32 }
+    }
+
+    #[inline]
+    fn dock_is_left_effective(&self) -> bool {
+        !self.state.settings.is_bloom_mode()
+            && !self.state.settings.dock_position.eq_ignore_ascii_case("Bottom")
+    }
+
+    fn sync_bloom_notch_target(&mut self) {
+        let (tw, th, tr) = ui_bloom_notch::target_notch_dims(&self.state);
+        self.state.bloom_notch_w.set_target(tw);
+        self.state.bloom_notch_h.set_target(th);
+        self.state.bloom_notch_r.set_target(tr);
+        self.wake_anim_timer();
+    }
+
+    fn sync_bloom_notch_bounds(&mut self, force_redraw: bool) {
+        let geo = ui_bloom_notch::notch_window_rect(&self.state, self.screen_w);
+        if geo != self.bloom_notch_geo {
+            self.bloom_notch_geo = geo;
+            let (nx, ny, nw, nh) = geo;
+            unsafe {
+                let _ = SetWindowPos(self.hwnd_bloom_notch, HWND_TOPMOST, nx, ny, nw, nh, SWP_NOACTIVATE);
+            }
+            self.surf_bloom_notch.ensure_size(&self.gpu, nw as u32, nh as u32);
+            self.redraw_bloom_notch();
+        } else if force_redraw {
+            self.redraw_bloom_notch();
+        }
+    }
+
+    fn redraw_bloom_notch(&mut self) {
+        let w = self.surf_bloom_notch.width as f32;
+        let h = self.surf_bloom_notch.height as f32;
+        let state = &self.state;
+        let hits = &mut self.hits_bloom_notch;
+        self.surf_bloom_notch.draw(&mut self.gpu, |ctx| {
+            ui_bloom_notch::render_bloom_notch(ctx, state, w, h, hits);
+        });
+    }
+
+    fn redraw_bloom_vol_hud(&mut self) {
+        let w = self.surf_bloom_vol_hud.width as f32;
+        let h = self.surf_bloom_vol_hud.height as f32;
+        let state = &self.state;
+        let hits = &mut self.hits_bloom_vol_hud;
+        self.surf_bloom_vol_hud.draw(&mut self.gpu, |ctx| {
+            ui_bloom_hud::render_bloom_vol_hud(ctx, state, w, h, hits);
+        });
+    }
+
+    fn redraw_bloom_bri_hud(&mut self) {
+        let w = self.surf_bloom_bri_hud.width as f32;
+        let h = self.surf_bloom_bri_hud.height as f32;
+        let state = &self.state;
+        let hits = &mut self.hits_bloom_bri_hud;
+        self.surf_bloom_bri_hud.draw(&mut self.gpu, |ctx| {
+            ui_bloom_hud::render_bloom_bri_hud(ctx, state, w, h, hits);
+        });
+    }
+
+    fn redraw_bloom_corners(&mut self) {
+        let lw = self.surf_bloom_corner_l.width as f32;
+        let rw = self.surf_bloom_corner_r.width as f32;
+        self.surf_bloom_corner_l.draw(&mut self.gpu, |ctx| ui_bloom_hud::render_bloom_corner(ctx, lw, false));
+        self.surf_bloom_corner_r.draw(&mut self.gpu, |ctx| ui_bloom_hud::render_bloom_corner(ctx, rw, true));
+    }
+
+    fn sync_bloom_corners(&mut self) {
+        let show = self.state.settings.is_bloom_mode()
+            && self.state.settings.bloom_corners_enabled
+            && !self.hidden_for_fullscreen;
+        let csz = ui_bloom_hud::CORNER_SIZE;
+        if show {
+            self.surf_bloom_corner_l.ensure_size(&self.gpu, csz as u32, csz as u32);
+            self.surf_bloom_corner_r.ensure_size(&self.gpu, csz as u32, csz as u32);
+            unsafe {
+                let _ = SetWindowPos(self.hwnd_bloom_corner_l, HWND_TOPMOST, 0, 0, csz, csz, SWP_NOACTIVATE);
+                let _ = SetWindowPos(self.hwnd_bloom_corner_r, HWND_TOPMOST, self.screen_w - csz, 0, csz, csz, SWP_NOACTIVATE);
+                if !self.bloom_corners_visible {
+                    let _ = ShowWindow(self.hwnd_bloom_corner_l, SW_SHOWNOACTIVATE);
+                    let _ = ShowWindow(self.hwnd_bloom_corner_r, SW_SHOWNOACTIVATE);
+                }
+            }
+            self.redraw_bloom_corners();
+            self.bloom_corners_visible = true;
+        } else if self.bloom_corners_visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd_bloom_corner_l, SW_HIDE);
+                let _ = ShowWindow(self.hwnd_bloom_corner_r, SW_HIDE);
+            }
+            self.surf_bloom_corner_l.trim_hidden(&self.gpu);
+            self.surf_bloom_corner_r.trim_hidden(&self.gpu);
+            self.bloom_corners_visible = false;
+        }
+    }
+
+    fn open_bloom_notch(&mut self, panel: Option<ui_state::BloomNotchPanel>) {
+        self.close_dock_menu();
+        self.close_overview();
+        self.close_mode_wheel();
+        self.close_cc();
+        self.close_power();
+        self.close_calendar();
+        self.close_clipboard();
+        self.close_notify_panel();
+        self.close_launchpad();
+        if let Some(p) = panel {
+            self.state.bloom_notch_panel = p;
+        }
+        self.state.bloom_notch_open = true;
+        self.state.bloom_notch_hidden = false;
+        self.state.bloom_notch_y.set_target(0.0);
+        self.sync_bloom_notch_target();
+        self.sync_bloom_notch_bounds(true);
+        if !self.bloom_notch_hwnd_visible && (!self.hidden_for_fullscreen || self.fs_peek_notch) {
+            unsafe { let _ = ShowWindow(self.hwnd_bloom_notch, SW_SHOWNOACTIVATE); }
+            self.bloom_notch_hwnd_visible = true;
+        }
+        win32_shell::bring_to_front(self.hwnd_bloom_notch);
+    }
+
+    fn close_bloom_notch(&mut self) {
+        if !self.state.bloom_notch_open {
+            return;
+        }
+        self.state.bloom_notch_open = false;
+        self.state.bloom_notch_last_closed = Some(Instant::now());
+        self.sync_bloom_notch_target();
+        self.redraw_bloom_notch();
+    }
+
+    fn show_bloom_vol_hud(&mut self, open_mixer: bool) {
+        if !self.state.settings.is_bloom_mode() || !self.state.settings.bloom_volume_hud || self.hidden_for_fullscreen {
+            return;
+        }
+        if open_mixer {
+            self.state.bloom_vol_mixer_open = true;
+        }
+        let target_w = ui_bloom_hud::vol_hud_target_logical_w(&self.state);
+        self.state.bloom_vol_hud_open = true;
+        self.state.bloom_vol_hud_until = Some(Instant::now() + std::time::Duration::from_millis(2100));
+        self.state.bloom_vol_hud_x.set_target(0.0);
+        self.state.bloom_vol_hud_w.set_target(target_w);
+        let (vx, vy, vw, vh) = ui_bloom_hud::vol_hud_window_rect(&self.state, self.screen_h);
+        let max_vw = (vw.max((target_w * self.state.settings.bloom_scale.clamp(0.8, 1.3)).ceil() as i32 + 12)).max(2);
+        unsafe {
+            let _ = SetWindowPos(self.hwnd_bloom_vol_hud, HWND_TOPMOST, vx, vy, max_vw, vh, SWP_NOACTIVATE);
+        }
+        self.surf_bloom_vol_hud.ensure_size(&self.gpu, max_vw as u32, vh as u32);
+        self.redraw_bloom_vol_hud();
+        if !self.bloom_vol_hud_hwnd_visible {
+            unsafe { let _ = ShowWindow(self.hwnd_bloom_vol_hud, SW_SHOWNOACTIVATE); }
+            win32_shell::ensure_topmost(self.hwnd_bloom_vol_hud);
+            self.bloom_vol_hud_hwnd_visible = true;
+        }
+        self.wake_anim_timer();
+    }
+
+    fn show_bloom_bri_hud(&mut self) {
+        if !self.state.settings.is_bloom_mode() || !self.state.settings.bloom_brightness_hud || self.hidden_for_fullscreen {
+            return;
+        }
+        self.state.bloom_bri_hud_open = true;
+        self.state.bloom_bri_hud_until = Some(Instant::now() + std::time::Duration::from_millis(2000));
+        self.state.bloom_bri_hud_x.set_target(0.0);
+        let (bx, by, bw, bh) = ui_bloom_hud::bri_hud_window_rect(&self.state, self.screen_w, self.screen_h);
+        unsafe {
+            let _ = SetWindowPos(self.hwnd_bloom_bri_hud, HWND_TOPMOST, bx, by, bw, bh, SWP_NOACTIVATE);
+        }
+        self.surf_bloom_bri_hud.ensure_size(&self.gpu, bw as u32, bh as u32);
+        self.redraw_bloom_bri_hud();
+        if !self.bloom_bri_hud_hwnd_visible {
+            unsafe { let _ = ShowWindow(self.hwnd_bloom_bri_hud, SW_SHOWNOACTIVATE); }
+            win32_shell::ensure_topmost(self.hwnd_bloom_bri_hud);
+            self.bloom_bri_hud_hwnd_visible = true;
+        }
+        self.wake_anim_timer();
+    }
+
+    fn apply_ui_shell_style(&mut self) {
+        let is_bloom = self.state.settings.is_bloom_mode();
+        self.dock_geo = (0, 0, 0, 0);
+        let is_left = self.dock_is_left_effective();
+        let (nx, ny, nw, nh) = ui_dock::notch_geometry(self.screen_w, self.screen_h, is_left);
+        unsafe {
+            let _ = SetWindowPos(self.hwnd_notch, HWND_TOPMOST, nx, ny, nw, nh, SWP_NOACTIVATE);
+        }
+        self.surf_notch.resize(&self.gpu, nw as u32, nh as u32);
+        self.redraw_notch();
+
+        if is_bloom {
+            win32_shell::unregister_top_appbar();
+            win32_shell::apply_full_work_area(0, self.state.settings.hide_windows_taskbar);
+            unsafe {
+                let _ = ShowWindow(self.hwnd_topbar, SW_HIDE);
+                if self.notify_visible {
+                    let _ = ShowWindow(self.hwnd_notify, SW_HIDE);
+                    self.notify_visible = false;
+                    self.surf_notify.trim_hidden(&self.gpu);
+                }
+            }
+            self.state.bloom_notch_hidden = self.state.settings.bloom_notch_mode.eq_ignore_ascii_case("Peek");
+            self.state.bloom_notch_y.snap(if self.state.bloom_notch_hidden { -46.0 } else { 0.0 });
+            let (tw, th, tr) = ui_bloom_notch::target_notch_dims(&self.state);
+            self.state.bloom_notch_w.snap(tw);
+            self.state.bloom_notch_h.snap(th);
+            self.state.bloom_notch_r.snap(tr);
+            self.bloom_notch_geo = (0, 0, 0, 0);
+            self.sync_bloom_notch_bounds(true);
+            if !self.hidden_for_fullscreen {
+                unsafe { let _ = ShowWindow(self.hwnd_bloom_notch, SW_SHOWNOACTIVATE); }
+                win32_shell::ensure_topmost(self.hwnd_bloom_notch);
+                self.bloom_notch_hwnd_visible = true;
+            }
+            self.sync_bloom_corners();
+
+            if !self.state.settings.bloom_dock_enabled {
+                self.dock_preview.hide();
+                unsafe {
+                    let _ = ShowWindow(self.hwnd_dock, SW_HIDE);
+                    let _ = ShowWindow(self.hwnd_notch, SW_HIDE);
+                }
+                self.dock_hwnd_visible = false;
+                self.notch_visible = false;
+            } else {
+                self.sync_dock_tight_bounds();
+                self.redraw_dock();
+                if !self.hidden_for_fullscreen && !self.state.dock_hidden {
+                    unsafe { let _ = ShowWindow(self.hwnd_dock, SW_SHOWNOACTIVATE); }
+                    win32_shell::ensure_topmost(self.hwnd_dock);
+                    self.dock_hwnd_visible = true;
+                }
+            }
+        } else {
+            self.state.bloom_notch_open = false;
+            self.state.bloom_vol_hud_open = false;
+            self.state.bloom_bri_hud_open = false;
+            unsafe {
+                let _ = ShowWindow(self.hwnd_bloom_notch, SW_HIDE);
+                let _ = ShowWindow(self.hwnd_bloom_vol_hud, SW_HIDE);
+                let _ = ShowWindow(self.hwnd_bloom_bri_hud, SW_HIDE);
+            }
+            self.surf_bloom_notch.trim_hidden(&self.gpu);
+            self.surf_bloom_vol_hud.trim_hidden(&self.gpu);
+            self.surf_bloom_bri_hud.trim_hidden(&self.gpu);
+            self.bloom_notch_hwnd_visible = false;
+            self.bloom_vol_hud_hwnd_visible = false;
+            self.bloom_bri_hud_hwnd_visible = false;
+            self.sync_bloom_corners();
+
+            let _ = win32_shell::register_top_appbar(self.hwnd_topbar, self.screen_w, TOPBAR_HEIGHT as i32);
+            win32_shell::apply_full_work_area(TOPBAR_HEIGHT as i32, self.state.settings.hide_windows_taskbar);
+            self.sync_dock_tight_bounds();
+            self.redraw_topbar();
+            self.redraw_dock();
+            if !self.hidden_for_fullscreen {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd_topbar, SW_SHOWNOACTIVATE);
+                }
+                win32_shell::ensure_topmost(self.hwnd_topbar);
+                if self.state.dock_hidden {
+                    self.hide_dock_show_notch();
+                } else {
+                    self.show_dock_hide_notch();
+                }
+            }
+        }
+        self.wake_anim_timer();
     }
 
     fn redraw_dock_menu(&mut self) {
@@ -740,6 +1192,25 @@ impl ShellRuntime {
         let hits = &mut self.hits_dock_menu;
         self.surf_dock_menu.draw(&mut self.gpu, |ctx| {
             ui_dock::render_dock_context_menu(ctx, state, w, h, hits);
+        });
+    }
+
+    fn redraw_mode_wheel(&mut self) {
+        let w = self.surf_mode_wheel.width as f32;
+        let h = self.surf_mode_wheel.height as f32;
+        let active_mode = self.state.mode;
+        let raw_t = self.state.mode_wheel_anim.value;
+        let wheel_hover = self.state.mode_wheel_hover;
+        let sector_vals = [
+            self.state.mode_wheel_sector_springs[0].value,
+            self.state.mode_wheel_sector_springs[1].value,
+            self.state.mode_wheel_sector_springs[2].value,
+            self.state.mode_wheel_sector_springs[3].value,
+            self.state.mode_wheel_sector_springs[4].value,
+        ];
+        let backdrop = self.mode_wheel_backdrop.as_ref();
+        self.surf_mode_wheel.draw(&mut self.gpu, |ctx| {
+            ui_mode_wheel::render_mode_wheel(ctx, active_mode, raw_t, wheel_hover, &sector_vals, w, h, backdrop);
         });
     }
 
@@ -768,10 +1239,16 @@ impl ShellRuntime {
     fn redraw_dock(&mut self) {
         let w = self.surf_dock.width as f32;
         let h = self.surf_dock.height as f32;
-        let is_left = !self.state.settings.dock_position.eq_ignore_ascii_case("Bottom");
+        let is_left = self.dock_is_left_effective();
+        let is_bloom = self.state.settings.is_bloom_mode();
+        let adapt = self.state.bloom_dock_adaptive_t.value;
         let state = &self.state;
         let hits = &mut self.hits_dock;
-        self.surf_dock.draw(&mut self.gpu, |ctx| ui_dock::render_dock(ctx, state, w, h, is_left, hits));
+        if is_bloom {
+            self.surf_dock.draw(&mut self.gpu, |ctx| ui_bloom_dock::render_bloom_dock(ctx, state, w, h, adapt, hits));
+        } else {
+            self.surf_dock.draw(&mut self.gpu, |ctx| ui_dock::render_dock(ctx, state, w, h, is_left, hits));
+        }
         let nodes: Vec<(String, String, f32, f32, f32, f32)> = self
             .hits_dock
             .iter()
@@ -792,15 +1269,24 @@ impl ShellRuntime {
     fn redraw_notch(&mut self) {
         let w = self.surf_notch.width as f32;
         let h = self.surf_notch.height as f32;
-        let is_left = !self.state.settings.dock_position.eq_ignore_ascii_case("Bottom");
+        let is_left = self.dock_is_left_effective();
         let hov = self.mouse_in_notch;
         self.surf_notch.draw(&mut self.gpu, |ctx| ui_dock::render_dock_notch(ctx, w, h, is_left, hov));
     }
 
     /// Shrinks/fits `hwnd_dock` to the EXACT tight capsule bounding box so ZERO transparent pixels block clicks!
     fn sync_dock_tight_bounds(&mut self) {
-        let is_left = !self.state.settings.dock_position.eq_ignore_ascii_case("Bottom");
-        let geo = ui_dock::dock_tight_geometry(&self.state, self.screen_w, self.screen_h, is_left);
+        let geo = if self.state.settings.is_bloom_mode() {
+            ui_bloom_dock::bloom_dock_geometry(
+                &self.state,
+                self.screen_w,
+                self.screen_h,
+                self.state.bloom_dock_adaptive_t.value,
+            )
+        } else {
+            let is_left = !self.state.settings.dock_position.eq_ignore_ascii_case("Bottom");
+            ui_dock::dock_tight_geometry(&self.state, self.screen_w, self.screen_h, is_left)
+        };
         if geo != self.dock_geo {
             self.dock_geo = geo;
             let (dx, dy, dw, dh) = geo;
@@ -812,6 +1298,9 @@ impl ShellRuntime {
     }
 
     fn show_dock_hide_notch(&mut self) {
+        if self.state.settings.is_bloom_mode() && !self.state.settings.bloom_dock_enabled {
+            return;
+        }
         if self.notch_visible {
             unsafe { let _ = ShowWindow(self.hwnd_notch, SW_HIDE); }
             self.notch_visible = false;
@@ -833,6 +1322,9 @@ impl ShellRuntime {
             unsafe { let _ = ShowWindow(self.hwnd_dock, SW_HIDE); }
             self.dock_hwnd_visible = false;
             self.mouse_in_dock = false;
+        }
+        if self.state.settings.is_bloom_mode() && !self.state.settings.bloom_dock_enabled {
+            return;
         }
         if !self.notch_visible && !self.hidden_for_fullscreen {
             self.redraw_notch();
@@ -877,6 +1369,18 @@ impl ShellRuntime {
     }
 
     fn trigger_volume_osd(&mut self) {
+        if self.hidden_for_fullscreen {
+            return;
+        }
+        if self.state.settings.is_bloom_mode() {
+            if self.state.settings.bloom_volume_hud {
+                self.show_bloom_vol_hud(false);
+            }
+            if self.state.bloom_notch_open {
+                self.redraw_bloom_notch();
+            }
+            return;
+        }
         self.surf_osd.ensure_size(&self.gpu, OSD_WIDTH as u32, OSD_HEIGHT as u32);
         self.state.osd_until = Some(Instant::now() + std::time::Duration::from_millis(1450));
         self.redraw_osd();
@@ -884,6 +1388,184 @@ impl ShellRuntime {
             let _ = ShowWindow(self.hwnd_osd, SW_SHOWNOACTIVATE);
         }
         win32_shell::ensure_topmost(self.hwnd_osd);
+    }
+
+    fn redraw_notify(&mut self) {
+        let state = &self.state;
+        let hits = &mut self.hits_notify;
+        self.surf_notify.draw(&mut self.gpu, |ctx| {
+            ui_notifications::render_notify_banners(ctx, state, hits);
+        });
+    }
+
+    fn notify_panel_height(&self) -> i32 {
+        (self.screen_h - TOPBAR_HEIGHT as i32 - 20)
+            .min(NOTIFY_PANEL_H as i32)
+            .max(320)
+    }
+
+    fn redraw_notify_panel(&mut self) {
+        let state = &self.state;
+        let panel_h = self.surf_notify_panel.height.max(2) as f32;
+        let hits = &mut self.hits_notify_panel;
+        let mut content_h = 0.0f32;
+        self.surf_notify_panel.draw(&mut self.gpu, |ctx| {
+            content_h = ui_notifications::render_notify_panel(ctx, state, panel_h, hits);
+        });
+        self.notify_panel_content_h = content_h;
+    }
+
+    fn sync_notify_banner_window(&mut self) {
+        if self.hidden_for_fullscreen
+            || self.state.active_banners.is_empty()
+            || !self.state.settings.aura_notifications
+            || self.state.settings.is_bloom_mode()
+        {
+            if self.notify_visible {
+                unsafe { let _ = ShowWindow(self.hwnd_notify, SW_HIDE); }
+                self.notify_visible = false;
+                self.surf_notify.trim_hidden(&self.gpu);
+            }
+            if self.state.settings.is_bloom_mode() && !self.hidden_for_fullscreen {
+                if !self.state.active_banners.is_empty() {
+                    self.state.bloom_notch_peek_until = Some(Instant::now() + std::time::Duration::from_millis(4500));
+                    self.state.bloom_notch_hidden = false;
+                    self.state.bloom_notch_y.set_target(0.0);
+                }
+                self.sync_bloom_notch_target();
+                self.sync_bloom_notch_bounds(true);
+            }
+            return;
+        }
+        let target_h = banners_window_height(self.state.active_banners.len());
+        let nx = (self.screen_w - NOTIFY_BANNER_W as i32) / 2;
+        let ny = TOPBAR_HEIGHT as i32 + if self.state.calendar_open { 10 } else { 10 };
+        if target_h != self.notify_h {
+            self.notify_h = target_h;
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd_notify,
+                    HWND_TOPMOST,
+                    nx,
+                    ny,
+                    NOTIFY_BANNER_W as i32,
+                    target_h,
+                    SWP_NOACTIVATE,
+                );
+            }
+            self.surf_notify.resize(&self.gpu, NOTIFY_BANNER_W as u32, target_h as u32);
+        } else {
+            self.surf_notify.ensure_size(&self.gpu, NOTIFY_BANNER_W as u32, target_h as u32);
+        }
+        self.redraw_notify();
+        if !self.notify_visible {
+            unsafe { let _ = ShowWindow(self.hwnd_notify, SW_SHOWNOACTIVATE); }
+            win32_shell::ensure_topmost(self.hwnd_notify);
+            self.notify_visible = true;
+        }
+    }
+
+    fn push_notification(
+        &mut self,
+        app_name: String,
+        title: String,
+        body: String,
+        accent_kind: notifications::NotifyKind,
+        win_id: Option<u32>,
+    ) {
+        let id = self.state.next_notify_id;
+        self.state.next_notify_id = self.state.next_notify_id.wrapping_add(1).max(1);
+        let now = Instant::now();
+        let item = notifications::AuraNotification {
+            id,
+            win_id,
+            app_name,
+            title,
+            body,
+            time_label: notifications::current_time_hm(),
+            accent_kind,
+            created_at: now,
+            expires_at: now + std::time::Duration::from_millis(5200),
+            read: false,
+        };
+        self.state.notify_history.insert(0, item.clone());
+        if self.state.notify_history.len() > 24 {
+            self.state.notify_history.truncate(24);
+        }
+
+        if self.state.settings.aura_notifications && !self.state.settings.aura_notify_dnd {
+            self.state.active_banners.insert(0, item);
+            if self.state.active_banners.len() > ui_notifications::NOTIFY_MAX_VISIBLE {
+                self.state.active_banners.truncate(ui_notifications::NOTIFY_MAX_VISIBLE);
+            }
+            if !self.hidden_for_fullscreen {
+                self.sync_notify_banner_window();
+                self.wake_anim_timer();
+            }
+            if self.state.settings.aura_notify_sound {
+                notifications::play_aura_chime();
+            }
+        }
+        if self.state.notify_panel_open {
+            self.redraw_notify_panel();
+        }
+        if !self.hidden_for_fullscreen {
+            if self.state.settings.is_bloom_mode() {
+                self.sync_bloom_notch_target();
+                self.sync_bloom_notch_bounds(true);
+            } else {
+                self.redraw_topbar();
+            }
+        }
+    }
+
+    fn open_notify_panel(&mut self) {
+        self.close_dock_menu();
+        self.close_bloom_notch();
+        self.close_overview();
+        self.close_mode_wheel();
+        self.close_cc();
+        self.close_power();
+        self.close_calendar();
+        self.close_clipboard();
+        self.close_launchpad();
+        for n in &mut self.state.notify_history {
+            n.read = true;
+        }
+        let top_y = if self.state.settings.is_bloom_mode() { 46 } else { TOPBAR_HEIGHT as i32 + 6 };
+        let panel_h = self.notify_panel_height();
+        let np_x = (self.screen_w - NOTIFY_PANEL_W as i32 - 12).max(12);
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd_notify_panel,
+                HWND_TOPMOST,
+                np_x,
+                top_y,
+                NOTIFY_PANEL_W as i32,
+                panel_h,
+                SWP_NOACTIVATE,
+            );
+        }
+        self.surf_notify_panel.ensure_size(&self.gpu, NOTIFY_PANEL_W as u32, panel_h as u32);
+        self.state.notify_panel_scroll = 0.0;
+        self.state.notify_panel_open = true;
+        self.state.notify_panel_anim.snap(0.05);
+        self.state.notify_panel_anim.animate_to(1.0, 170.0, CubicBezier::EASE_OUT);
+        self.wake_anim_timer();
+        self.redraw_notify_panel();
+        self.redraw_topbar();
+        win32_shell::bring_to_front(self.hwnd_notify_panel);
+    }
+
+    fn close_notify_panel(&mut self) {
+        if !self.state.notify_panel_open {
+            return;
+        }
+        self.state.notify_panel_open = false;
+        self.state.notify_panel_last_closed = Some(Instant::now());
+        self.state.notify_panel_anim.animate_to(0.0, 125.0, CubicBezier::EASE_OUT);
+        self.wake_anim_timer();
+        self.redraw_topbar();
     }
 
     fn sync_material_you_palette(&mut self) {
@@ -1203,7 +1885,14 @@ impl ShellRuntime {
     }
 
     fn redraw_all_widgets(&mut self) {
-        for wk in [WidgetKind::Clock, WidgetKind::Music, WidgetKind::Weather, WidgetKind::Monitor] {
+        for wk in [
+            WidgetKind::Clock,
+            WidgetKind::Music,
+            WidgetKind::Weather,
+            WidgetKind::Monitor,
+            WidgetKind::SpotifyAlbum,
+            WidgetKind::YtmAlbum,
+        ] {
             self.redraw_widget(wk);
         }
     }
@@ -1246,12 +1935,12 @@ impl ShellRuntime {
         let mw = ui_dock::DOCK_MENU_W as i32;
         let mh = ui_dock::dock_menu_height(&self.state) as i32;
         let (cx, cy) = win32_shell::cursor_pos();
-        let is_left = !self.state.settings.dock_position.eq_ignore_ascii_case("Bottom");
+        let is_left = self.dock_is_left_effective();
         let (dx, dy, _dw, _dh) = self.dock_geo;
         let mut mx = if is_left { dx + 78 } else { cx - mw / 2 };
         let mut my = if is_left { cy - mh / 2 } else { dy - mh - 8 };
         mx = mx.clamp(8, (self.screen_w - mw - 8).max(8));
-        my = my.clamp(TOPBAR_HEIGHT as i32 + 6, (self.screen_h - mh - 8).max(40));
+        my = my.clamp(self.top_reserved_px() + 6, (self.screen_h - mh - 8).max(40));
         self.surf_dock_menu.ensure_size(&self.gpu, mw as u32, mh as u32);
         unsafe {
             let _ = SetWindowPos(self.hwnd_dock_menu, HWND_TOPMOST, mx, my, mw, mh, SWP_NOACTIVATE);
@@ -1266,6 +1955,7 @@ impl ShellRuntime {
         self.close_dock_menu();
         self.dock_preview.hide();
         let any_was_open = self.state.overview_open
+            || self.state.mode_wheel_open
             || self.state.cc_open
             || self.state.power_open
             || self.state.calendar_open
@@ -1275,6 +1965,13 @@ impl ShellRuntime {
         self.state.overview_settings_view = false;
         self.state.add_modal.open = false;
         self.state.overview_anim.snap(0.0);
+        self.state.mode_wheel_open = false;
+        self.state.mode_wheel_hover = None;
+        self.state.mode_wheel_anim.snap(0.0);
+        for s in &mut self.state.mode_wheel_sector_springs {
+            s.snap(0.0);
+        }
+        self.mode_wheel_backdrop = None;
         self.state.cc_open = false;
         self.state.cc_keyboard_menu_open = false;
         self.state.cc_network_drawer_open = false;
@@ -1288,6 +1985,8 @@ impl ShellRuntime {
         self.state.calendar_anim.snap(0.0);
         self.state.clipboard_open = false;
         self.state.clipboard_anim.snap(0.0);
+        self.state.notify_panel_open = false;
+        self.state.notify_panel_anim.snap(0.0);
         self.state.launchpad_open = false;
         self.state.launchpad_anim.snap(0.0);
         unsafe {
@@ -1296,14 +1995,19 @@ impl ShellRuntime {
             let _ = ShowWindow(self.hwnd_power, SW_HIDE);
             let _ = ShowWindow(self.hwnd_calendar, SW_HIDE);
             let _ = ShowWindow(self.hwnd_clipboard, SW_HIDE);
+            let _ = ShowWindow(self.hwnd_notify_panel, SW_HIDE);
             let _ = ShowWindow(self.hwnd_launchpad, SW_HIDE);
+            let _ = ShowWindow(self.hwnd_mode_wheel, SW_HIDE);
         }
         self.surf_overview.trim_hidden(&self.gpu);
         self.surf_cc.trim_hidden(&self.gpu);
         self.surf_power.trim_hidden(&self.gpu);
         self.surf_calendar.trim_hidden(&self.gpu);
         self.surf_clipboard.trim_hidden(&self.gpu);
+        self.surf_notify_panel.trim_hidden(&self.gpu);
         self.surf_launchpad.trim_hidden(&self.gpu);
+        self.surf_mode_wheel.clear_bitmap_cache();
+        self.surf_mode_wheel.trim_hidden(&self.gpu);
         if any_was_open {
             self.redraw_topbar();
             self.redraw_dock();
@@ -1312,13 +2016,88 @@ impl ShellRuntime {
 
     fn close_all_overlays(&mut self) {
         self.close_dock_menu();
+        self.close_bloom_notch();
+        self.close_overview();
+        self.close_mode_wheel();
+        self.close_cc();
+        self.close_power();
+        self.close_calendar();
+        self.close_clipboard();
+        self.close_notify_panel();
+        self.close_launchpad();
+        self.wake_anim_timer();
+    }
+
+    fn open_mode_wheel(&mut self) {
+        self.close_dock_menu();
         self.close_overview();
         self.close_cc();
         self.close_power();
         self.close_calendar();
         self.close_clipboard();
+        self.close_notify_panel();
         self.close_launchpad();
+
+        if self.state.settings.performance_mode {
+            self.mode_wheel_backdrop = None;
+        } else {
+            self.mode_wheel_bg_gen = self.mode_wheel_bg_gen.wrapping_add(1);
+            self.surf_mode_wheel.clear_bitmap_cache();
+            self.mode_wheel_backdrop = ui_mode_wheel::capture_blurred_backdrop(self.screen_w, self.screen_h)
+                .map(|a| (self.mode_wheel_bg_gen, a));
+        }
+
+        self.surf_mode_wheel.ensure_size(&self.gpu, self.screen_w as u32, self.screen_h as u32);
+        self.state.mode_wheel_open = true;
+        let cur_idx = ui_mode_wheel::mode_index(self.state.mode);
+        self.state.mode_wheel_hover = Some(cur_idx);
+        for (i, s) in self.state.mode_wheel_sector_springs.iter_mut().enumerate() {
+            if i == cur_idx {
+                s.snap(0.45);
+                s.set_target(1.0);
+            } else {
+                s.snap(0.0);
+            }
+        }
+        if self.state.settings.performance_mode {
+            self.state.mode_wheel_anim.snap(1.0);
+        } else {
+            self.state.mode_wheel_anim.snap(0.06);
+            self.state.mode_wheel_anim.set_target(1.0);
+        }
         self.wake_anim_timer();
+        self.redraw_mode_wheel();
+        self.redraw_topbar();
+        win32_shell::bring_to_front(self.hwnd_mode_wheel);
+        unsafe {
+            let _ = SetFocus(self.hwnd_mode_wheel);
+        }
+        win32_shell::ensure_topmost(self.hwnd_topbar);
+    }
+
+    fn close_mode_wheel(&mut self) {
+        if !self.state.mode_wheel_open {
+            return;
+        }
+        self.state.mode_wheel_open = false;
+        self.state.mode_wheel_last_closed = Some(Instant::now());
+        self.state.mode_wheel_hover = None;
+        for s in &mut self.state.mode_wheel_sector_springs {
+            s.set_target(0.0);
+        }
+        if self.state.settings.performance_mode {
+            self.state.mode_wheel_anim.snap(0.0);
+            unsafe {
+                let _ = ShowWindow(self.hwnd_mode_wheel, SW_HIDE);
+            }
+            self.mode_wheel_backdrop = None;
+            self.surf_mode_wheel.clear_bitmap_cache();
+            self.surf_mode_wheel.trim_hidden(&self.gpu);
+        } else {
+            self.state.mode_wheel_anim.set_target(0.0);
+        }
+        self.wake_anim_timer();
+        self.redraw_topbar();
     }
 
     fn open_overview(&mut self, settings_view: bool) {
@@ -1326,12 +2105,19 @@ impl ShellRuntime {
     }
 
     fn open_overview_ex(&mut self, settings_view: bool, instant_kbd: bool) {
+        self.close_bloom_notch();
+        self.close_mode_wheel();
         self.close_cc();
         self.close_power();
         self.close_calendar();
         self.close_clipboard();
+        self.close_notify_panel();
         self.close_launchpad();
-        let body_h = (self.screen_h - TOPBAR_HEIGHT as i32).max(400) as u32;
+        let top_px = self.top_reserved_px();
+        let body_h = (self.screen_h - top_px).max(400) as u32;
+        unsafe {
+            let _ = SetWindowPos(self.hwnd_overview, HWND_TOPMOST, 0, top_px, self.screen_w, body_h as i32, SWP_NOACTIVATE);
+        }
         self.surf_overview.ensure_size(&self.gpu, self.screen_w as u32, body_h);
         let was_closed = !self.state.overview_open;
         self.state.overview_open = true;
@@ -1364,11 +2150,18 @@ impl ShellRuntime {
 
     fn open_calendar(&mut self) {
         self.close_dock_menu();
+        self.close_bloom_notch();
         self.close_overview();
+        self.close_mode_wheel();
         self.close_cc();
         self.close_power();
         self.close_clipboard();
         self.close_launchpad();
+        let cal_x = (self.screen_w - CAL_WIDTH as i32) / 2;
+        let top_y = if self.state.settings.is_bloom_mode() { 46 } else { TOPBAR_HEIGHT as i32 + 6 };
+        unsafe {
+            let _ = SetWindowPos(self.hwnd_calendar, HWND_TOPMOST, cal_x, top_y, CAL_WIDTH as i32, CAL_HEIGHT as i32, SWP_NOACTIVATE);
+        }
         self.surf_calendar.ensure_size(&self.gpu, CAL_WIDTH as u32, CAL_HEIGHT as u32);
         let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         if self.state.cal_year == 0 {
@@ -1400,6 +2193,7 @@ impl ShellRuntime {
         self.state.clip_target_hwnd = win32_shell::get_active_user_hwnd();
         self.poll_clipboard_history();
         self.close_overview();
+        self.close_mode_wheel();
         self.close_cc();
         self.close_power();
         self.close_calendar();
@@ -1470,12 +2264,19 @@ impl ShellRuntime {
 
     fn open_cc(&mut self) {
         self.close_dock_menu();
+        self.close_bloom_notch();
         self.close_overview();
+        self.close_mode_wheel();
         self.close_power();
         self.close_calendar();
         self.close_clipboard();
+        self.close_notify_panel();
         self.close_launchpad();
-        let cc_h = (self.screen_h - TOPBAR_HEIGHT as i32 - 18).min(CC_MAX_H as i32).max(400) as u32;
+        let top_y = if self.state.settings.is_bloom_mode() { 46 } else { TOPBAR_HEIGHT as i32 + 6 };
+        let cc_h = (self.screen_h - top_y - 12).min(CC_MAX_H as i32).max(400) as u32;
+        unsafe {
+            let _ = SetWindowPos(self.hwnd_cc, HWND_TOPMOST, self.screen_w - CC_WIDTH as i32 - 10, top_y, CC_WIDTH as i32, cc_h as i32, SWP_NOACTIVATE);
+        }
         self.surf_cc.ensure_size(&self.gpu, CC_WIDTH as u32, cc_h);
         self.state.uptime_label = win32_shell::get_uptime_short();
         self.state.keyboard_lang = win32_shell::get_keyboard_layout_short();
@@ -1515,11 +2316,18 @@ impl ShellRuntime {
 
     fn open_power(&mut self) {
         self.close_dock_menu();
+        self.close_bloom_notch();
         self.close_overview();
+        self.close_mode_wheel();
         self.close_cc();
         self.close_calendar();
         self.close_clipboard();
+        self.close_notify_panel();
         self.close_launchpad();
+        let top_y = if self.state.settings.is_bloom_mode() { 46 } else { TOPBAR_HEIGHT as i32 + 6 };
+        unsafe {
+            let _ = SetWindowPos(self.hwnd_power, HWND_TOPMOST, self.screen_w - POWER_MENU_W as i32 - 10, top_y, POWER_MENU_W as i32, POWER_MENU_H as i32, SWP_NOACTIVATE);
+        }
         self.surf_power.ensure_size(&self.gpu, POWER_MENU_W as u32, POWER_MENU_H as u32);
         self.state.power_confirm = None;
         self.state.power_open = true;
@@ -1545,12 +2353,18 @@ impl ShellRuntime {
 
     fn open_launchpad(&mut self) {
         self.close_dock_menu();
+        self.close_bloom_notch();
         self.close_overview();
+        self.close_mode_wheel();
         self.close_cc();
         self.close_power();
         self.close_calendar();
         self.close_clipboard();
-        let body_h = (self.screen_h - TOPBAR_HEIGHT as i32).max(400) as u32;
+        let top_px = self.top_reserved_px();
+        let body_h = (self.screen_h - top_px).max(400) as u32;
+        unsafe {
+            let _ = SetWindowPos(self.hwnd_launchpad, HWND_TOPMOST, 0, top_px, self.screen_w, body_h as i32, SWP_NOACTIVATE);
+        }
         self.surf_launchpad.ensure_size(&self.gpu, self.screen_w as u32, body_h);
         self.state.launchpad_query.clear();
         self.state.launchpad_scroll = 0.0;
@@ -1587,6 +2401,17 @@ impl ShellRuntime {
                     self.state.overview_origin_x = 80.0;
                     self.open_overview(false);
                 }
+            }
+            Action::ToggleModeWheel => {
+                if self.state.mode_wheel_open || AppState::was_just_closed(self.state.mode_wheel_last_closed) {
+                    self.close_mode_wheel();
+                } else {
+                    self.open_mode_wheel();
+                }
+            }
+            Action::SelectWheelMode(m) => {
+                self.close_mode_wheel();
+                self.execute(Action::ClickModeTab(m));
             }
             Action::ClickModeTab(m) => {
                 let prev_idx = match self.state.mode {
@@ -1704,6 +2529,7 @@ impl ShellRuntime {
                     self.state.cal_month -= 1;
                 }
                 self.redraw_calendar();
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
             }
             Action::CalNextMonth => {
                 if self.state.cal_month >= 12 {
@@ -1713,12 +2539,14 @@ impl ShellRuntime {
                     self.state.cal_month += 1;
                 }
                 self.redraw_calendar();
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
             }
             Action::CalToday => {
                 let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
                 self.state.cal_year = st.wYear as i32;
                 self.state.cal_month = st.wMonth as i32;
                 self.redraw_calendar();
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
             }
             Action::PomodoroToggle => {
                 self.state.pomodoro_active = !self.state.pomodoro_active;
@@ -1727,6 +2555,7 @@ impl ShellRuntime {
                 }
                 self.redraw_calendar();
                 self.redraw_topbar();
+                if self.state.settings.is_bloom_mode() { self.redraw_bloom_notch(); }
             }
             Action::PomodoroMode(is_brk) => {
                 self.state.pomodoro_is_break = is_brk;
@@ -1734,6 +2563,7 @@ impl ShellRuntime {
                 self.state.pomodoro_active = false;
                 self.redraw_calendar();
                 self.redraw_topbar();
+                if self.state.settings.is_bloom_mode() { self.redraw_bloom_notch(); }
             }
             Action::ToggleClipboard => {
                 if self.state.clipboard_open || AppState::was_just_closed(self.state.clipboard_last_closed) {
@@ -1820,8 +2650,12 @@ impl ShellRuntime {
             Action::ActiveWinMin => {
                 let target = self.state.active_user_hwnd;
                 if target != 0 && !self.state.settings.performance_mode {
-                    let is_left = !self.state.settings.dock_position.eq_ignore_ascii_case("Bottom");
-                    let (gx, gy) = ui_dock::dock_icon_screen_center(&self.state, self.dock_geo, is_left, target);
+                    let is_left = self.dock_is_left_effective();
+                    let (gx, gy) = if self.state.settings.is_bloom_mode() {
+                        ui_bloom_dock::bloom_dock_icon_screen_center(&self.state, self.dock_geo, target)
+                    } else {
+                        ui_dock::dock_icon_screen_center(&self.state, self.dock_geo, is_left, target)
+                    };
                     self.genie.start_minimize(&self.gpu, target, gx, gy, is_left);
                     self.wake_anim_timer();
                 } else {
@@ -1839,6 +2673,7 @@ impl ShellRuntime {
                 // 100% async detached MTA transport — ZERO WinRT calls on UI thread!
                 audio::media_prev();
                 if self.state.cc_open { self.redraw_cc(); }
+                if self.state.settings.is_bloom_mode() { self.redraw_bloom_notch(); }
                 self.redraw_widget(WidgetKind::Music);
             }
             Action::MediaPlayPause => {
@@ -1852,12 +2687,14 @@ impl ShellRuntime {
                 }
                 self.redraw_topbar();
                 if self.state.cc_open { self.redraw_cc(); }
+                if self.state.settings.is_bloom_mode() { self.redraw_bloom_notch(); }
                 self.redraw_widget(WidgetKind::Music);
             }
             Action::MediaNext => {
                 // 100% async detached MTA transport — ZERO WinRT calls on UI thread!
                 audio::media_next();
                 if self.state.cc_open { self.redraw_cc(); }
+                if self.state.settings.is_bloom_mode() { self.redraw_bloom_notch(); }
                 self.redraw_widget(WidgetKind::Music);
             }
             Action::MediaSeek(frac) => {
@@ -1867,7 +2704,39 @@ impl ShellRuntime {
                     self.state.now_playing.sampled_at_unix_ms = now_unix_ms();
                     audio::media_seek_fraction(f);
                     if self.state.cc_open { self.redraw_cc(); }
+                    if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
                     self.redraw_widget(WidgetKind::Music);
+                }
+            }
+            Action::MediaTargetControl(target, cmd) => {
+                audio::media_control_target(target, cmd);
+                let wk = if target == "spotify" {
+                    if cmd == "play_pause" && self.state.spotify_media.active {
+                        let cur = self.state.spotify_media.live_position_sec();
+                        self.state.spotify_media.position_sec = cur;
+                        self.state.spotify_media.sampled_at_unix_ms = now_unix_ms();
+                        self.state.spotify_media.is_playing = !self.state.spotify_media.is_playing;
+                    }
+                    WidgetKind::SpotifyAlbum
+                } else {
+                    if cmd == "play_pause" && self.state.ytm_media.active {
+                        let cur = self.state.ytm_media.live_position_sec();
+                        self.state.ytm_media.position_sec = cur;
+                        self.state.ytm_media.sampled_at_unix_ms = now_unix_ms();
+                        self.state.ytm_media.is_playing = !self.state.ytm_media.is_playing;
+                    }
+                    WidgetKind::YtmAlbum
+                };
+                self.redraw_widget(wk);
+            }
+            Action::MediaTargetSeek(target, frac) => {
+                let f = frac.clamp(0.0, 1.0);
+                let media = if target == "spotify" { &mut self.state.spotify_media } else { &mut self.state.ytm_media };
+                if media.has_timeline && media.duration_sec > 0.1 {
+                    media.position_sec = media.duration_sec * f as f64;
+                    media.sampled_at_unix_ms = now_unix_ms();
+                    audio::media_seek_target(target, f);
+                    self.redraw_widget(if target == "spotify" { WidgetKind::SpotifyAlbum } else { WidgetKind::YtmAlbum });
                 }
             }
             Action::ToggleMasterMute => {
@@ -1899,6 +2768,7 @@ impl ShellRuntime {
                     self.state.app_sessions = audio::get_app_audio_sessions();
                     self.redraw_topbar();
                     self.redraw_cc();
+                    if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
                 }
             }
             Action::ToggleAppMute(pids, muted) => {
@@ -1907,6 +2777,7 @@ impl ShellRuntime {
                     if s.pids == pids { s.is_muted = muted; }
                 }
                 self.redraw_cc();
+                if self.bloom_vol_hud_hwnd_visible { self.redraw_bloom_vol_hud(); }
             }
             Action::SetAppVolume(pids, pct) => {
                 let p = pct.clamp(0, 100);
@@ -1918,6 +2789,10 @@ impl ShellRuntime {
                     }
                 }
                 self.redraw_cc();
+                if self.bloom_vol_hud_hwnd_visible {
+                    self.state.bloom_vol_hud_until = Some(Instant::now() + std::time::Duration::from_millis(2100));
+                    self.redraw_bloom_vol_hud();
+                }
             }
             Action::ToggleWifiRadio => {
                 // Optimistic UI feedback + instant background WinRT Radio toggle (0ms UI block!)
@@ -2067,18 +2942,23 @@ impl ShellRuntime {
                 win32_shell::apply_display_gamma(p, self.state.settings.night_light);
                 save_settings(&self.state.settings);
                 if self.state.cc_open { self.redraw_cc(); }
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
+                self.show_bloom_bri_hud();
             }
             Action::ToggleNightLight => {
                 self.state.settings.night_light = !self.state.settings.night_light;
                 win32_shell::apply_display_gamma(self.state.settings.brightness_pct, self.state.settings.night_light);
                 save_settings(&self.state.settings);
                 if self.state.cc_open { self.redraw_cc(); }
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
+                if self.bloom_bri_hud_hwnd_visible { self.redraw_bloom_bri_hud(); }
             }
             Action::ToggleKeepAwake => {
                 self.state.settings.keep_awake = !self.state.settings.keep_awake;
                 win32_shell::set_keep_awake(self.state.settings.keep_awake);
                 save_settings(&self.state.settings);
                 if self.state.cc_open { self.redraw_cc(); }
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
             }
             Action::SetCcBottomTab(t) => {
                 self.state.cc_bottom_tab = t;
@@ -2240,8 +3120,12 @@ impl ShellRuntime {
                 self.close_dock_menu();
                 self.dock_preview.hide();
                 self.close_all_overlays();
-                let is_left = !self.state.settings.dock_position.eq_ignore_ascii_case("Bottom");
-                let (gx, gy) = ui_dock::dock_icon_screen_center(&self.state, self.dock_geo, is_left, hwnd);
+                let is_left = self.dock_is_left_effective();
+                let (gx, gy) = if self.state.settings.is_bloom_mode() {
+                    ui_bloom_dock::bloom_dock_icon_screen_center(&self.state, self.dock_geo, hwnd)
+                } else {
+                    ui_dock::dock_icon_screen_center(&self.state, self.dock_geo, is_left, hwnd)
+                };
                 let hw = HWND(hwnd as *mut _);
                 let is_iconic = unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(hw).as_bool() };
                 let is_fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == hw };
@@ -2282,6 +3166,7 @@ impl ShellRuntime {
                 self.sync_material_you_palette();
                 self.redraw_topbar();
                 self.redraw_dock();
+                if self.state.settings.is_bloom_mode() { self.redraw_bloom_notch(); }
                 self.redraw_all_widgets();
                 if self.state.overview_open { self.redraw_overview(); }
                 if self.state.cc_open { self.redraw_cc(); }
@@ -2308,6 +3193,7 @@ impl ShellRuntime {
                 self.sync_material_you_palette();
                 self.redraw_topbar();
                 self.redraw_dock();
+                if self.state.settings.is_bloom_mode() { self.redraw_bloom_notch(); }
                 self.redraw_all_widgets();
                 if self.state.overview_open { self.redraw_overview(); }
                 if self.state.cc_open { self.redraw_cc(); }
@@ -2541,10 +3427,207 @@ impl ShellRuntime {
                     "auto_boost" => {
                         self.state.settings.auto_game_boost = !self.state.settings.auto_game_boost;
                     }
+                    "aura_notifications" => {
+                        self.state.settings.aura_notifications = !self.state.settings.aura_notifications;
+                        let sup = self.state.settings.aura_notifications && self.state.settings.aura_suppress_win_toasts;
+                        self.notify_bridge.set_suppress_windows(sup);
+                        if !self.state.settings.aura_notifications {
+                            self.state.active_banners.clear();
+                            self.sync_notify_banner_window();
+                        }
+                    }
+                    "suppress_win_toasts" => {
+                        self.state.settings.aura_suppress_win_toasts = !self.state.settings.aura_suppress_win_toasts;
+                        let sup = self.state.settings.aura_notifications && self.state.settings.aura_suppress_win_toasts;
+                        self.notify_bridge.set_suppress_windows(sup);
+                    }
+                    "notify_sound" => {
+                        self.state.settings.aura_notify_sound = !self.state.settings.aura_notify_sound;
+                        if self.state.settings.aura_notify_sound {
+                            notifications::play_aura_chime();
+                        }
+                        if self.state.notify_panel_open {
+                            self.redraw_notify_panel();
+                        }
+                    }
                     _ => {}
                 }
                 save_settings(&self.state.settings);
                 self.redraw_overview();
+            }
+            Action::ToggleNotifyPanel => {
+                if self.state.notify_panel_open || AppState::was_just_closed(self.state.notify_panel_last_closed) {
+                    self.close_notify_panel();
+                } else {
+                    self.open_notify_panel();
+                }
+            }
+            Action::ToggleDndMode => {
+                self.state.settings.aura_notify_dnd = !self.state.settings.aura_notify_dnd;
+                if self.state.settings.aura_notify_dnd {
+                    self.state.active_banners.clear();
+                    self.sync_notify_banner_window();
+                }
+                save_settings(&self.state.settings);
+                if self.state.notify_panel_open {
+                    self.redraw_notify_panel();
+                }
+                if !self.hidden_for_fullscreen {
+                    self.redraw_topbar();
+                }
+            }
+            Action::DismissNotificationBanner(id) => {
+                self.state.active_banners.retain(|b| b.id != id);
+                self.sync_notify_banner_window();
+                if self.state.notify_panel_open {
+                    self.redraw_notify_panel();
+                }
+            }
+            Action::ActivateNotification(id) => {
+                let mut target_app = String::new();
+                for n in &mut self.state.notify_history {
+                    if n.id == id {
+                        n.read = true;
+                        target_app = n.app_name.to_ascii_lowercase();
+                    }
+                }
+                self.state.active_banners.retain(|b| b.id != id);
+                self.sync_notify_banner_window();
+                self.close_notify_panel();
+                if !target_app.is_empty() {
+                    if let Some(win_hwnd) = self
+                        .state
+                        .open_windows
+                        .iter()
+                        .find(|w| {
+                            let pn = w.process_name.to_ascii_lowercase();
+                            let tl = w.title.to_ascii_lowercase();
+                            pn.contains(&target_app) || target_app.contains(&pn) || tl.contains(&target_app)
+                        })
+                        .map(|w| w.hwnd)
+                    {
+                        self.execute(Action::FocusWindow(win_hwnd));
+                    }
+                }
+            }
+            Action::ClearAllNotifications => {
+                self.state.notify_history.clear();
+                self.state.active_banners.clear();
+                self.sync_notify_banner_window();
+                if self.state.notify_panel_open {
+                    self.redraw_notify_panel();
+                }
+                if !self.hidden_for_fullscreen {
+                    self.redraw_topbar();
+                }
+            }
+            Action::TriggerSampleNotification => {
+                self.push_notification(
+                    "AuraOS".into(),
+                    "Notificación AuraNotify activa".into(),
+                    "Diseño flotante cristalino con sonido armónico integrado.".into(),
+                    notifications::NotifyKind::System,
+                    None,
+                );
+            }
+            Action::SetUiShellStyle(style) => {
+                self.state.settings.ui_shell_style = style;
+                save_settings(&self.state.settings);
+                self.apply_ui_shell_style();
+                unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, HWND_BROADCAST};
+                    if self.wm_settings_changed != 0 {
+                        let _ = PostMessageW(HWND_BROADCAST, self.wm_settings_changed, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            Action::BloomNotchToggleOpen => {
+                if self.state.bloom_notch_open || AppState::was_just_closed(self.state.bloom_notch_last_closed) {
+                    self.close_bloom_notch();
+                } else {
+                    self.open_bloom_notch(None);
+                }
+            }
+            Action::BloomNotchOpenPanel(panel) => {
+                self.open_bloom_notch(Some(panel));
+            }
+            Action::BloomNotchClose => {
+                self.close_bloom_notch();
+            }
+            Action::BloomNotchCyclePanel(dir) => {
+                let next = if dir < 0 {
+                    self.state.bloom_notch_panel.prev()
+                } else {
+                    self.state.bloom_notch_panel.next()
+                };
+                self.open_bloom_notch(Some(next));
+            }
+            Action::BloomNotchTriggerDemoAgent => {
+                self.state.bloom_agents.push_demo_alert();
+                self.state.bloom_notch_peek_until = Some(Instant::now() + std::time::Duration::from_millis(4500));
+                self.sync_bloom_notch_target();
+                self.sync_bloom_notch_bounds(true);
+            }
+            Action::BloomAgentDismiss(agent, session) => {
+                self.state.bloom_agents.dismiss(&agent, &session);
+                self.sync_bloom_notch_target();
+                self.sync_bloom_notch_bounds(true);
+            }
+            Action::BloomAgentsClear => {
+                self.state.bloom_agents.clear();
+                self.sync_bloom_notch_target();
+                self.sync_bloom_notch_bounds(true);
+            }
+            Action::BloomToggleVolMixer => {
+                self.state.bloom_vol_mixer_open = !self.state.bloom_vol_mixer_open;
+                let _ = self.telemetry.tx.send(TelemetryCmd::RefreshControlCenter);
+                self.show_bloom_vol_hud(self.state.bloom_vol_mixer_open);
+            }
+            Action::BloomOpenRecycleBin => {
+                self.hide_all_overlays_immediately();
+                win32_shell::launch_target("explorer.exe", "shell:RecycleBinFolder");
+            }
+            Action::BloomOpenKnownFolder(fid) => {
+                self.hide_all_overlays_immediately();
+                let profile = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users".into());
+                let sub = match fid {
+                    "downloads" => "Downloads",
+                    "documents" => "Documents",
+                    "desktop" => "Desktop",
+                    "pictures" => "Pictures",
+                    "music" => "Music",
+                    "videos" => "Videos",
+                    _ => "Downloads",
+                };
+                let target = std::path::PathBuf::from(profile).join(sub);
+                win32_shell::launch_aurafiles(Some(&target.to_string_lossy()));
+            }
+            Action::BloomToggleEdgeShine => {
+                self.state.settings.bloom_edge_shine = !self.state.settings.bloom_edge_shine;
+                save_settings(&self.state.settings);
+                self.redraw_bloom_notch();
+                self.redraw_dock();
+                if self.bloom_vol_hud_hwnd_visible { self.redraw_bloom_vol_hud(); }
+                if self.bloom_bri_hud_hwnd_visible { self.redraw_bloom_bri_hud(); }
+            }
+            Action::BloomCycleNotchMode => {
+                self.state.settings.bloom_notch_mode = match self.state.settings.bloom_notch_mode.to_ascii_lowercase().as_str() {
+                    "fixed" => "Smart".into(),
+                    "smart" => "Peek".into(),
+                    _ => "Fixed".into(),
+                };
+                save_settings(&self.state.settings);
+                self.redraw_bloom_notch();
+            }
+            Action::BloomCycleDockMode => {
+                self.state.settings.bloom_dock_mode = match self.state.settings.bloom_dock_mode.to_ascii_lowercase().as_str() {
+                    "fixed" => "Smart".into(),
+                    "smart" => "Peek".into(),
+                    _ => "Fixed".into(),
+                };
+                save_settings(&self.state.settings);
+                self.sync_dock_tight_bounds();
+                self.redraw_dock();
             }
         }
     }
@@ -2631,7 +3714,7 @@ impl ShellRuntime {
         let mut ov_tel_dirty = false;
         while let Ok(msg) = self.telemetry.rx.try_recv() {
             match msg {
-                TelemetryUpdate::FastMedia { master_vol, master_muted, now_playing } => {
+                TelemetryUpdate::FastMedia { master_vol, master_muted, now_playing, spotify_media, ytm_media } => {
                     if self.state.master_vol != master_vol || self.state.master_muted != master_muted {
                         self.state.master_vol = master_vol;
                         self.state.master_muted = master_muted;
@@ -2642,6 +3725,7 @@ impl ShellRuntime {
                         || self.state.now_playing.is_playing != now_playing.is_playing
                         || self.state.now_playing.active != now_playing.active
                         || self.state.now_playing.has_timeline != now_playing.has_timeline
+                        || self.state.now_playing.cover_path != now_playing.cover_path
                         || (self.state.now_playing.live_position_sec() - now_playing.position_sec).abs() > 1.8;
                     self.state.now_playing = now_playing;
                     if np_changed {
@@ -2651,6 +3735,34 @@ impl ShellRuntime {
                             self.wake_anim_timer();
                         }
                         self.redraw_widget(WidgetKind::Music);
+                    }
+                    let sp_changed = self.state.spotify_media.title != spotify_media.title
+                        || self.state.spotify_media.artist != spotify_media.artist
+                        || self.state.spotify_media.album != spotify_media.album
+                        || self.state.spotify_media.is_playing != spotify_media.is_playing
+                        || self.state.spotify_media.cover_path != spotify_media.cover_path
+                        || self.state.spotify_media.has_timeline != spotify_media.has_timeline
+                        || (self.state.spotify_media.live_position_sec() - spotify_media.position_sec).abs() > 1.8;
+                    self.state.spotify_media = spotify_media;
+                    if sp_changed {
+                        if self.state.spotify_media.is_playing {
+                            self.wake_anim_timer();
+                        }
+                        self.redraw_widget(WidgetKind::SpotifyAlbum);
+                    }
+                    let ytm_changed = self.state.ytm_media.title != ytm_media.title
+                        || self.state.ytm_media.artist != ytm_media.artist
+                        || self.state.ytm_media.album != ytm_media.album
+                        || self.state.ytm_media.is_playing != ytm_media.is_playing
+                        || self.state.ytm_media.cover_path != ytm_media.cover_path
+                        || self.state.ytm_media.has_timeline != ytm_media.has_timeline
+                        || (self.state.ytm_media.live_position_sec() - ytm_media.position_sec).abs() > 1.8;
+                    self.state.ytm_media = ytm_media;
+                    if ytm_changed {
+                        if self.state.ytm_media.is_playing {
+                            self.wake_anim_timer();
+                        }
+                        self.redraw_widget(WidgetKind::YtmAlbum);
                     }
                 }
                 TelemetryUpdate::Network(r) => {
@@ -2902,6 +4014,52 @@ impl ShellRuntime {
                 self.redraw_clipboard();
             }
         }
+        if self.state.notify_panel_anim.is_moving() {
+            let moving = self.state.notify_panel_anim.step(dt_ms);
+            if !moving && !self.state.notify_panel_open && self.state.notify_panel_anim.value <= 0.02 {
+                unsafe { let _ = ShowWindow(self.hwnd_notify_panel, SW_HIDE); }
+                self.surf_notify_panel.trim_hidden(&self.gpu);
+            } else {
+                self.redraw_notify_panel();
+            }
+        }
+        let mut notify_animating = false;
+        if !self.state.active_banners.is_empty() {
+            let now_i = Instant::now();
+            let prev_len = self.state.active_banners.len();
+            self.state.active_banners.retain(|b| now_i < b.expires_at);
+            if self.state.active_banners.len() != prev_len {
+                self.sync_notify_banner_window();
+            } else if !self.hidden_for_fullscreen {
+                let needs_frame = self.state.active_banners.iter().any(|b| {
+                    b.created_at.elapsed().as_millis() <= 230
+                        || b.expires_at.saturating_duration_since(now_i).as_millis() <= 280
+                });
+                if needs_frame {
+                    notify_animating = true;
+                    self.redraw_notify();
+                }
+            }
+        }
+        let mut wheel_dirty = self.state.mode_wheel_anim.step(dt_sec);
+        for s in &mut self.state.mode_wheel_sector_springs {
+            if s.step(dt_sec) {
+                wheel_dirty = true;
+            }
+        }
+        if !self.state.mode_wheel_open
+            && !self.state.mode_wheel_anim.is_moving()
+            && self.state.mode_wheel_anim.value <= 0.02
+        {
+            if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd_mode_wheel).as_bool() } {
+                unsafe { let _ = ShowWindow(self.hwnd_mode_wheel, SW_HIDE); }
+                self.mode_wheel_backdrop = None;
+                self.surf_mode_wheel.clear_bitmap_cache();
+                self.surf_mode_wheel.trim_hidden(&self.gpu);
+            }
+        } else if wheel_dirty {
+            self.redraw_mode_wheel();
+        }
         if let Some(until) = self.state.osd_until {
             if Instant::now() >= until {
                 self.state.osd_until = None;
@@ -2957,26 +4115,142 @@ impl ShellRuntime {
             self.redraw_dock();
         }
 
+        // 7b. Native Bloom Dynamic Island, Adaptive Dock & Edge HUD Springs + Live Agent Bridge!
+        let mut bloom_notch_animating = false;
+        let mut bloom_viz_animating = false;
+        let mut bloom_hud_animating = false;
+
+        if self.state.settings.is_bloom_mode() {
+            while let Ok(alert) = self.bloom_agent_rx.try_recv() {
+                self.state.bloom_agents.receive(alert, now_unix_ms());
+                self.state.bloom_notch_peek_until = Some(Instant::now() + std::time::Duration::from_millis(4500));
+                self.sync_bloom_notch_target();
+                bloom_notch_animating = true;
+            }
+
+            let (tw, th, tr) = ui_bloom_notch::target_notch_dims(&self.state);
+            self.state.bloom_notch_w.set_target(tw);
+            self.state.bloom_notch_h.set_target(th);
+            self.state.bloom_notch_r.set_target(tr);
+
+            let mut notch_dirty = false;
+            if self.state.bloom_notch_w.step(dt_sec) { notch_dirty = true; }
+            if self.state.bloom_notch_h.step(dt_sec) { notch_dirty = true; }
+            if self.state.bloom_notch_r.step(dt_sec) { notch_dirty = true; }
+            if self.state.bloom_notch_y.step(dt_sec) { notch_dirty = true; }
+
+            let media_playing = ui_bloom_notch::active_media_ref(&self.state).is_playing;
+            let viz_visible = (self.state.bloom_notch_open
+                && self.state.bloom_notch_panel == ui_state::BloomNotchPanel::Music)
+                || (!self.state.bloom_notch_open && self.state.settings.bloom_music_compact_notch);
+            if media_playing
+                && self.state.settings.bloom_media_visualizer
+                && viz_visible
+                && !self.hidden_for_fullscreen
+                && !self.state.bloom_notch_hidden
+            {
+                self.state.music_wave_phase = (self.state.music_wave_phase + dt_sec * 4.8) % 1000.0;
+                for (i, sp) in self.state.bloom_viz_bars.iter_mut().enumerate() {
+                    let f1 = (self.state.music_wave_phase * (1.3 + i as f32 * 0.42) + i as f32 * 1.1).sin();
+                    let f2 = (self.state.music_wave_phase * (2.6 - i as f32 * 0.25) + i as f32 * 2.3).cos();
+                    let tgt = (0.52 + 0.30 * f1 + 0.18 * f2).clamp(0.18, 1.0);
+                    sp.set_target(tgt);
+                    if sp.step(dt_sec) {
+                        bloom_viz_animating = true;
+                    }
+                }
+            }
+
+            if (notch_dirty || bloom_viz_animating) && !self.hidden_for_fullscreen {
+                bloom_notch_animating = notch_dirty;
+                self.sync_bloom_notch_bounds(true);
+            }
+
+            if self.state.bloom_dock_adaptive_t.step(dt_sec) {
+                self.sync_dock_tight_bounds();
+                if self.dock_hwnd_visible {
+                    self.redraw_dock();
+                }
+            }
+
+            // Left Volume Edge HUD slide + mixer expand + auto-hide
+            if let Some(until) = self.state.bloom_vol_hud_until {
+                if Instant::now() >= until && !self.mouse_in_bloom_vol && self.state.active_slider.is_none() {
+                    self.state.bloom_vol_hud_open = false;
+                    self.state.bloom_vol_hud_until = None;
+                    self.state.bloom_vol_mixer_open = false;
+                    let lw = ui_bloom_hud::HUD_BASE_W;
+                    self.state.bloom_vol_hud_x.set_target(-(lw + 18.0));
+                    self.state.bloom_vol_hud_w.set_target(lw);
+                }
+            }
+            let vol_moved = self.state.bloom_vol_hud_x.step(dt_sec) | self.state.bloom_vol_hud_w.step(dt_sec);
+            if vol_moved {
+                bloom_hud_animating = true;
+                if !self.state.bloom_vol_hud_open && self.state.bloom_vol_hud_x.value <= -(ui_bloom_hud::HUD_BASE_W + 8.0) {
+                    if self.bloom_vol_hud_hwnd_visible {
+                        unsafe { let _ = ShowWindow(self.hwnd_bloom_vol_hud, SW_HIDE); }
+                        self.surf_bloom_vol_hud.trim_hidden(&self.gpu);
+                        self.bloom_vol_hud_hwnd_visible = false;
+                    }
+                } else if self.bloom_vol_hud_hwnd_visible {
+                    self.redraw_bloom_vol_hud();
+                }
+            }
+
+            // Right Brightness Edge HUD slide + auto-hide
+            if let Some(until) = self.state.bloom_bri_hud_until {
+                if Instant::now() >= until && !self.mouse_in_bloom_bri && self.state.active_slider.is_none() {
+                    self.state.bloom_bri_hud_open = false;
+                    self.state.bloom_bri_hud_until = None;
+                    self.state.bloom_bri_hud_x.set_target(ui_bloom_hud::HUD_BASE_W + 18.0);
+                }
+            }
+            if self.state.bloom_bri_hud_x.step(dt_sec) {
+                bloom_hud_animating = true;
+                if !self.state.bloom_bri_hud_open && self.state.bloom_bri_hud_x.value >= ui_bloom_hud::HUD_BASE_W + 8.0 {
+                    if self.bloom_bri_hud_hwnd_visible {
+                        unsafe { let _ = ShowWindow(self.hwnd_bloom_bri_hud, SW_HIDE); }
+                        self.surf_bloom_bri_hud.trim_hidden(&self.gpu);
+                        self.bloom_bri_hud_hwnd_visible = false;
+                    }
+                } else if self.bloom_bri_hud_hwnd_visible {
+                    self.redraw_bloom_bri_hud();
+                }
+            }
+        }
+
         // 8. Animated Desktop Music Visualizer (Silky 60 FPS GPU when visible & playing; 0% CPU when paused or covered!)
         let music_enabled = self.state.settings.show_desktop_widgets
             && !self.state.settings.performance_mode
             && self.state.widgets.get(WidgetKind::Music).map(|w| w.enabled).unwrap_or(false);
-        let fullscreen_overlay = self.state.launchpad_open || self.state.overview_open;
+        let sp_enabled = self.state.settings.show_desktop_widgets
+            && !self.state.settings.performance_mode
+            && self.state.widgets.get(WidgetKind::SpotifyAlbum).map(|w| w.enabled).unwrap_or(false);
+        let ytm_enabled = self.state.settings.show_desktop_widgets
+            && !self.state.settings.performance_mode
+            && self.state.widgets.get(WidgetKind::YtmAlbum).map(|w| w.enabled).unwrap_or(false);
+        let wave_playing = music_enabled && self.state.now_playing.is_playing;
+        let fullscreen_overlay = self.state.launchpad_open || self.state.overview_open || self.state.mode_wheel_open;
         let mut music_animating = false;
         let cc_music_animating = self.state.cc_open
             && !self.state.settings.performance_mode
             && self.state.now_playing.is_playing;
-        if music_enabled && !self.desktop_covered && !self.hidden_for_fullscreen && !fullscreen_overlay {
+        // Equalizer waves animate on WidgetKind::Music / Control Center (~20 FPS); SpotifyAlbum & YtmAlbum
+        // cards already update their 1-second progress bars cleanly in tick_slow_1s (0 wasted GPU/CPU frames!).
+        if (music_enabled || sp_enabled || ytm_enabled) && !self.desktop_covered && !self.hidden_for_fullscreen && !fullscreen_overlay {
             let target_energy = if self.state.now_playing.is_playing { 1.0 } else { 0.0 };
             let diff = target_energy - self.state.music_energy;
-            if self.state.now_playing.is_playing || diff.abs() > 0.015 {
+            if wave_playing || (music_enabled && diff.abs() > 0.015) {
                 music_animating = true;
                 self.state.music_energy += diff * (dt_sec * 7.5).min(1.0);
                 self.state.music_wave_phase += dt_sec * 2.35;
                 if self.state.music_wave_phase > 1000.0 {
                     self.state.music_wave_phase -= 1000.0;
                 }
-                self.redraw_widget(WidgetKind::Music);
+                if music_enabled && (self.state.now_playing.is_playing || diff.abs() > 0.015) {
+                    self.redraw_widget(WidgetKind::Music);
+                }
             }
         }
 
@@ -2993,15 +4267,22 @@ impl ShellRuntime {
             || self.state.overview_anim.is_moving()
             || self.state.overview_tab_pill_x.is_moving()
             || self.state.tab_content_anim.is_moving()
+            || self.state.mode_wheel_anim.is_moving()
+            || self.state.mode_wheel_sector_springs.iter().any(|s| s.is_moving())
             || self.state.cc_anim.is_moving()
             || self.state.power_anim.is_moving()
             || self.state.calendar_anim.is_moving()
             || self.state.clipboard_anim.is_moving()
+            || self.state.notify_panel_anim.is_moving()
+            || notify_animating
             || self.state.osd_until.is_some()
             || self.state.launchpad_anim.is_moving()
             || self.state.dock_reveal.is_moving()
             || self.state.dock_item_scales.iter().any(|s| s.is_moving())
             || self.state.dock_mouse_axis.is_some()
+            || bloom_notch_animating
+            || bloom_hud_animating
+            || self.state.bloom_dock_adaptive_t.is_moving()
             || (self.state.launchpad_open && (self.state.launchpad_scroll_target - self.state.launchpad_scroll).abs() > 0.35)
             || (self.state.overview_open && self.state.mode == ShellMode::Studio && (self.state.wallpaper_scroll_target - self.state.wallpaper_scroll).abs() > 0.35);
 
@@ -3009,8 +4290,10 @@ impl ShellRuntime {
             8 // Silky 120 FPS pacing during macOS Genie suction/un-suction!
         } else if ui_animating {
             16 // Butter-smooth 60 FPS for active UI transitions!
+        } else if bloom_viz_animating {
+            33 // Fluid 30 FPS Bloom 5-band spring visualizer
         } else if music_animating || cc_music_animating {
-            33 // Smooth 30 FPS equalizer waves with half the idle GPU wakeup cost
+            50 // Smooth 20 FPS equalizer waves (-35% GPU/CPU cost vs 30 FPS)
         } else if !self.state.launchpad_open && self.wallpaper.needs_fast_tick() {
             64
         } else {
@@ -3051,17 +4334,47 @@ impl ShellRuntime {
     fn tick_fast_120ms(&mut self) {
         self.fast_tick_count = self.fast_tick_count.wrapping_add(1);
         let any_overlay = self.state.overview_open
+            || self.state.mode_wheel_open
             || self.state.cc_open
             || self.state.power_open
             || self.state.calendar_open
             || self.state.clipboard_open
+            || self.state.notify_panel_open
             || self.state.launchpad_open
             || self.state.dock_menu.is_some();
+
+        // Drain incoming Windows & AuraOS IPC notifications off background bridge
+        let mut incoming_notes = Vec::new();
+        while let Ok(inc) = self.notify_bridge.rx.try_recv() {
+            incoming_notes.push(inc);
+        }
+        for inc in incoming_notes {
+            self.push_notification(inc.app_name, inc.title, inc.body, inc.accent_kind, inc.win_id);
+        }
+
+        // Check expired notification banners even when idle at 500ms anim timer
+        if !self.state.active_banners.is_empty() {
+            let now_i = Instant::now();
+            let prev_len = self.state.active_banners.len();
+            self.state.active_banners.retain(|b| now_i < b.expires_at);
+            if self.state.active_banners.len() != prev_len {
+                self.sync_notify_banner_window();
+            }
+        }
 
         // ZERO-FREEZE OVERLAY VISIBILITY WATCHDOG (throttled to ~1s so idle loops don't poll 7 HWNDs 8x/sec!)
         if self.fast_tick_count % 8 == 0 {
             unsafe {
                 use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+                if !self.state.notify_panel_open && !self.state.notify_panel_anim.is_moving() && IsWindowVisible(self.hwnd_notify_panel).as_bool() {
+                    let _ = ShowWindow(self.hwnd_notify_panel, SW_HIDE);
+                    self.surf_notify_panel.trim_hidden(&self.gpu);
+                }
+                if self.state.active_banners.is_empty() && IsWindowVisible(self.hwnd_notify).as_bool() {
+                    let _ = ShowWindow(self.hwnd_notify, SW_HIDE);
+                    self.notify_visible = false;
+                    self.surf_notify.trim_hidden(&self.gpu);
+                }
                 if !self.state.launchpad_open && !self.state.launchpad_anim.is_moving() && IsWindowVisible(self.hwnd_launchpad).as_bool() {
                     let _ = ShowWindow(self.hwnd_launchpad, SW_HIDE);
                     self.surf_launchpad.trim_hidden(&self.gpu);
@@ -3086,57 +4399,222 @@ impl ShellRuntime {
                     let _ = ShowWindow(self.hwnd_clipboard, SW_HIDE);
                     self.surf_clipboard.trim_hidden(&self.gpu);
                 }
+                if !self.state.mode_wheel_open && !self.state.mode_wheel_anim.is_moving() && IsWindowVisible(self.hwnd_mode_wheel).as_bool() {
+                    let _ = ShowWindow(self.hwnd_mode_wheel, SW_HIDE);
+                    self.mode_wheel_backdrop = None;
+                    self.surf_mode_wheel.clear_bitmap_cache();
+                    self.surf_mode_wheel.trim_hidden(&self.gpu);
+                }
                 if self.state.dock_menu.is_none() && IsWindowVisible(self.hwnd_dock_menu).as_bool() {
                     let _ = ShowWindow(self.hwnd_dock_menu, SW_HIDE);
                     self.surf_dock_menu.trim_hidden(&self.gpu);
                 }
             }
+            if !self.hidden_for_fullscreen {
+                if self.state.settings.is_bloom_mode() {
+                    if self.bloom_notch_hwnd_visible {
+                        win32_shell::ensure_topmost(self.hwnd_bloom_notch);
+                    }
+                } else {
+                    win32_shell::ensure_topmost(self.hwnd_topbar);
+                }
+                if self.dock_hwnd_visible && !self.state.dock_hidden {
+                    win32_shell::ensure_topmost(self.hwnd_dock);
+                }
+                if self.notch_visible {
+                    win32_shell::ensure_topmost(self.hwnd_notch);
+                }
+            }
         }
 
-        // Throttle heavy Win32 EnumWindows scans to every 360ms (-67% CPU overhead on modest PCs!)
+        // Check foreground fullscreen state every fast tick (~120ms, zero EnumWindows cost!) so
+        // AuraTopBar & Dock vanish immediately on video/game fullscreen.
+        let is_fs = !any_overlay && win32_shell::is_fullscreen_app_active();
+        hotkey_hook::set_fullscreen_bypass(is_fs);
+
+        if is_fs && !self.hidden_for_fullscreen {
+            self.hidden_for_fullscreen = true;
+            self.fs_peek_notch = false;
+            self.fs_peek_dock = false;
+            self.fs_notch_leave_at = None;
+            self.fs_dock_leave_at = None;
+            self.dock_preview.hide();
+            unsafe {
+                let _ = ShowWindow(self.hwnd_topbar, SW_HIDE);
+                let _ = ShowWindow(self.hwnd_dock, SW_HIDE);
+                let _ = ShowWindow(self.hwnd_notch, SW_HIDE);
+                let _ = ShowWindow(self.hwnd_bloom_notch, SW_HIDE);
+                let _ = ShowWindow(self.hwnd_bloom_vol_hud, SW_HIDE);
+                let _ = ShowWindow(self.hwnd_bloom_bri_hud, SW_HIDE);
+                let _ = ShowWindow(self.hwnd_bloom_corner_l, SW_HIDE);
+                let _ = ShowWindow(self.hwnd_bloom_corner_r, SW_HIDE);
+                let _ = ShowWindow(self.hwnd_notify, SW_HIDE);
+                let _ = ShowWindow(self.hwnd_notify_panel, SW_HIDE);
+            }
+            if self.state.settings.wallpaper_auto_pause {
+                self.wallpaper.set_paused(true);
+            }
+            self.dock_hwnd_visible = false;
+            self.notch_visible = false;
+            self.bloom_notch_hwnd_visible = false;
+            self.bloom_vol_hud_hwnd_visible = false;
+            self.bloom_bri_hud_hwnd_visible = false;
+            self.bloom_corners_visible = false;
+            self.notify_visible = false;
+            self.set_fast_timer_ms(160);
+            return;
+        } else if !is_fs && self.hidden_for_fullscreen {
+            self.hidden_for_fullscreen = false;
+            self.fs_peek_notch = false;
+            self.fs_peek_dock = false;
+            self.fs_notch_leave_at = None;
+            self.fs_dock_leave_at = None;
+            self.set_fast_timer_ms(120);
+            if self.state.settings.is_bloom_mode() {
+                self.sync_bloom_corners();
+                self.sync_bloom_notch_bounds(true);
+                unsafe { let _ = ShowWindow(self.hwnd_bloom_notch, SW_SHOWNOACTIVATE); }
+                win32_shell::ensure_topmost(self.hwnd_bloom_notch);
+                self.bloom_notch_hwnd_visible = true;
+            } else {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd_topbar, SW_SHOWNOACTIVATE);
+                }
+                win32_shell::ensure_topmost(self.hwnd_topbar);
+            }
+            if self.state.dock_hidden {
+                self.hide_dock_show_notch();
+            } else {
+                self.show_dock_hide_notch();
+            }
+        }
+        if self.hidden_for_fullscreen {
+            let is_bloom = self.state.settings.is_bloom_mode();
+            let is_left = self.dock_is_left_effective();
+            let (cx, cy) = win32_shell::cursor_pos();
+
+            // 1. Top screen edge hover -> reveal Bloom Notch (or Aura TopBar) during fullscreen
+            let top_trigger = cy <= 3 && (!is_bloom || (cx - self.screen_w / 2).abs() <= 340);
+            if is_bloom {
+                if top_trigger && !self.fs_peek_notch {
+                    self.fs_peek_notch = true;
+                    self.fs_notch_leave_at = None;
+                    self.state.bloom_notch_hidden = false;
+                    self.state.bloom_notch_y.set_target(0.0);
+                    self.sync_bloom_notch_bounds(true);
+                    unsafe { let _ = ShowWindow(self.hwnd_bloom_notch, SW_SHOWNOACTIVATE); }
+                    win32_shell::ensure_topmost(self.hwnd_bloom_notch);
+                    self.bloom_notch_hwnd_visible = true;
+                    self.wake_anim_timer();
+                } else if self.fs_peek_notch {
+                    let (_, _, bnw, bnh) = self.bloom_notch_geo;
+                    let in_top_band = self.mouse_in_bloom_notch
+                        || self.state.bloom_notch_open
+                        || (cy <= (bnh + 18) && (cx - self.screen_w / 2).abs() <= (bnw / 2 + 48));
+                    if in_top_band {
+                        self.fs_notch_leave_at = None;
+                        win32_shell::ensure_topmost(self.hwnd_bloom_notch);
+                    } else {
+                        let leave = self.fs_notch_leave_at.get_or_insert_with(Instant::now);
+                        if leave.elapsed().as_millis() >= 380 {
+                            self.state.bloom_notch_open = false;
+                            unsafe { let _ = ShowWindow(self.hwnd_bloom_notch, SW_HIDE); }
+                            self.bloom_notch_hwnd_visible = false;
+                            self.fs_peek_notch = false;
+                            self.fs_notch_leave_at = None;
+                        }
+                    }
+                } else {
+                    unsafe {
+                        if IsWindowVisible(self.hwnd_bloom_notch).as_bool() {
+                            let _ = ShowWindow(self.hwnd_bloom_notch, SW_HIDE);
+                            self.bloom_notch_hwnd_visible = false;
+                        }
+                    }
+                }
+            } else {
+                if top_trigger && !self.fs_peek_notch {
+                    self.fs_peek_notch = true;
+                    self.fs_notch_leave_at = None;
+                    self.redraw_topbar();
+                    unsafe { let _ = ShowWindow(self.hwnd_topbar, SW_SHOWNOACTIVATE); }
+                    win32_shell::ensure_topmost(self.hwnd_topbar);
+                } else if self.fs_peek_notch {
+                    if cy <= TOPBAR_HEIGHT as i32 + 14 || any_overlay {
+                        self.fs_notch_leave_at = None;
+                        win32_shell::ensure_topmost(self.hwnd_topbar);
+                    } else {
+                        let leave = self.fs_notch_leave_at.get_or_insert_with(Instant::now);
+                        if leave.elapsed().as_millis() >= 380 {
+                            unsafe { let _ = ShowWindow(self.hwnd_topbar, SW_HIDE); }
+                            self.fs_peek_notch = false;
+                            self.fs_notch_leave_at = None;
+                        }
+                    }
+                } else {
+                    unsafe {
+                        if IsWindowVisible(self.hwnd_topbar).as_bool() {
+                            let _ = ShowWindow(self.hwnd_topbar, SW_HIDE);
+                        }
+                    }
+                }
+            }
+
+            // 2. Bottom screen edge hover (or Left edge if Aura Left Dock) -> reveal Dock during fullscreen
+            let dock_allowed = !is_bloom || self.state.settings.bloom_dock_enabled;
+            let dock_trigger = dock_allowed && if is_left { cx <= 3 } else { cy >= self.screen_h - 3 };
+            if dock_trigger && !self.fs_peek_dock {
+                self.fs_peek_dock = true;
+                self.fs_dock_leave_at = None;
+                self.state.dock_hidden = false;
+                self.state.dock_reveal.set_target(1.0);
+                self.sync_dock_tight_bounds();
+                self.redraw_dock();
+                unsafe { let _ = ShowWindow(self.hwnd_dock, SW_SHOWNOACTIVATE); }
+                win32_shell::ensure_topmost(self.hwnd_dock);
+                self.dock_hwnd_visible = true;
+                self.wake_anim_timer();
+            } else if self.fs_peek_dock {
+                let (dx, dy, dw, dh) = self.dock_geo;
+                let in_dock_tight = cx >= dx && cx <= dx + dw && cy >= dy && cy <= dy + dh;
+                let in_preview = self.dock_preview.contains_point(cx, cy);
+                let near_edge = if is_left {
+                    cx <= (dw + 18)
+                } else {
+                    cy >= self.screen_h - (dh + 18)
+                };
+                if in_dock_tight || in_preview || self.mouse_in_dock || self.state.dock_menu.is_some() || near_edge || any_overlay {
+                    self.fs_dock_leave_at = None;
+                    win32_shell::ensure_topmost(self.hwnd_dock);
+                } else {
+                    let leave = self.fs_dock_leave_at.get_or_insert_with(Instant::now);
+                    if leave.elapsed().as_millis() >= 420 {
+                        self.dock_preview.hide();
+                        unsafe { let _ = ShowWindow(self.hwnd_dock, SW_HIDE); }
+                        self.dock_hwnd_visible = false;
+                        self.fs_peek_dock = false;
+                        self.fs_dock_leave_at = None;
+                    }
+                }
+            } else if self.dock_preview.visible {
+                self.dock_preview.hide();
+            }
+
+            self.set_fast_timer_ms(if self.fs_peek_notch || self.fs_peek_dock { 120 } else { 160 });
+            return;
+        }
+
+        // Throttle heavy Win32 taskbar suppression & maximized scans to every 360ms
         if self.fast_tick_count % 3 == 1 {
             if self.state.settings.hide_windows_taskbar {
                 win32_shell::enforce_taskbar_suppressed();
             }
-
-            let is_fs = !any_overlay && win32_shell::is_fullscreen_app_active();
-            hotkey_hook::set_fullscreen_bypass(is_fs);
 
             let covered = !any_overlay && win32_shell::is_any_maximized_window_visible();
             self.desktop_covered = covered;
             if self.state.settings.wallpaper_auto_pause {
                 self.wallpaper.set_paused(covered || is_fs);
             }
-
-            if is_fs && !self.hidden_for_fullscreen {
-                self.hidden_for_fullscreen = true;
-                self.dock_preview.hide();
-                unsafe {
-                    let _ = ShowWindow(self.hwnd_topbar, SW_HIDE);
-                    let _ = ShowWindow(self.hwnd_dock, SW_HIDE);
-                    let _ = ShowWindow(self.hwnd_notch, SW_HIDE);
-                }
-                self.dock_hwnd_visible = false;
-                self.notch_visible = false;
-                self.set_fast_timer_ms(260);
-                return;
-            } else if !is_fs && self.hidden_for_fullscreen {
-                self.hidden_for_fullscreen = false;
-                self.set_fast_timer_ms(120);
-                unsafe {
-                    let _ = ShowWindow(self.hwnd_topbar, SW_SHOWNOACTIVATE);
-                }
-                win32_shell::ensure_topmost(self.hwnd_topbar);
-                if self.state.dock_hidden {
-                    self.hide_dock_show_notch();
-                } else {
-                    self.show_dock_hide_notch();
-                }
-            }
-        }
-        if self.hidden_for_fullscreen {
-            self.set_fast_timer_ms(260);
-            return;
         }
 
         // Fast foreground sync so Smart Desktop Dock reacts instantaneously!
@@ -3146,16 +4624,29 @@ impl ShellRuntime {
             self.state.active_window_label = win32_shell::get_active_window_label();
             self.state.open_windows = win32_shell::get_open_user_windows();
             self.sync_dock_tight_bounds();
-            self.redraw_topbar();
+            if self.state.settings.is_bloom_mode() {
+                self.redraw_bloom_notch();
+                if self.bloom_notch_hwnd_visible {
+                    win32_shell::ensure_topmost(self.hwnd_bloom_notch);
+                }
+            } else {
+                self.redraw_topbar();
+                win32_shell::ensure_topmost(self.hwnd_topbar);
+            }
             if self.dock_hwnd_visible {
                 self.redraw_dock();
+                if !self.state.dock_hidden {
+                    win32_shell::ensure_topmost(self.hwnd_dock);
+                }
+            }
+            if self.notch_visible {
+                win32_shell::ensure_topmost(self.hwnd_notch);
             }
         }
 
-        // SMART DESKTOP-AWARE DOCK AUTO-HIDE:
-        // • On the Desktop (no visible non-minimized apps OR desktop focused & not covered) -> ALWAYS VISIBLE!
-        // • When an application/program is open & focused -> Auto-hides smoothly into the edge notch!
-        let is_left = !self.state.settings.dock_position.eq_ignore_ascii_case("Bottom");
+        // SMART DESKTOP-AWARE DOCK AUTO-HIDE (shared cleanly between Bloom Dock & Aura Dock):
+        let is_bloom = self.state.settings.is_bloom_mode();
+        let is_left = self.dock_is_left_effective();
         let (cx, cy) = win32_shell::cursor_pos();
         let (nx, ny, nw, nh) = ui_dock::notch_geometry(self.screen_w, self.screen_h, is_left);
         let in_notch = cx >= nx && cx <= nx + nw && cy >= ny && cy <= ny + nh;
@@ -3176,7 +4667,118 @@ impl ShellRuntime {
         let has_visible_app = self.state.open_windows.iter().any(|w| !w.is_minimized);
         let on_desktop = !has_visible_app || (self.state.active_user_hwnd == 0 && !self.desktop_covered);
 
-        let want_hidden = if !self.state.settings.dock_auto_hide || any_overlay || on_desktop {
+        // Bloom Notch Fixed / Smart / Peek + Left/Right Edge HUD hover triggers
+        if is_bloom {
+            // Adaptive full-width dock stretch when maximized
+            let want_adapt = if self.state.settings.bloom_dock_adaptive
+                && self.state.settings.bloom_dock_mode.eq_ignore_ascii_case("Fixed")
+                && self.desktop_covered
+                && !any_overlay
+            {
+                1.0
+            } else {
+                0.0
+            };
+            if (self.state.bloom_dock_adaptive_t.target - want_adapt).abs() > 0.01 {
+                self.state.bloom_dock_adaptive_t.set_target(want_adapt);
+                self.wake_anim_timer();
+            }
+
+            // Expire peek window
+            if let Some(pu) = self.state.bloom_notch_peek_until {
+                if Instant::now() >= pu {
+                    self.state.bloom_notch_peek_until = None;
+                }
+            }
+            let top_edge_hit = cy <= 3 && (cx - self.screen_w / 2).abs() <= 220;
+            if top_edge_hit {
+                if self.bloom_top_edge_since.is_none() {
+                    self.bloom_top_edge_since = Some(Instant::now());
+                }
+            } else {
+                self.bloom_top_edge_since = None;
+            }
+            let top_dwell_ok = self.bloom_top_edge_since
+                .map(|t| t.elapsed().as_millis() >= self.state.settings.bloom_notch_edge_delay_ms as u128)
+                .unwrap_or(false);
+            let nmode = self.state.settings.bloom_notch_mode.trim().to_ascii_lowercase();
+            let notch_want_hidden = match nmode.as_str() {
+                "smart" => {
+                    !on_desktop
+                        && self.desktop_covered
+                        && !self.state.bloom_notch_open
+                        && !self.mouse_in_bloom_notch
+                        && !top_dwell_ok
+                        && self.state.bloom_notch_peek_until.is_none()
+                        && !ui_bloom_notch::has_fresh_banner(&self.state)
+                }
+                "peek" => {
+                    !self.state.bloom_notch_open
+                        && !self.mouse_in_bloom_notch
+                        && !top_dwell_ok
+                        && self.state.bloom_notch_peek_until.is_none()
+                        && !ui_bloom_notch::has_fresh_banner(&self.state)
+                }
+                _ => false,
+            };
+            if notch_want_hidden != self.state.bloom_notch_hidden {
+                self.state.bloom_notch_hidden = notch_want_hidden;
+                self.state.bloom_notch_y.set_target(if notch_want_hidden { -46.0 } else { 0.0 });
+                self.wake_anim_timer();
+            }
+
+            // Left/Right edge hover HUDs
+            let mid_y_band = cy >= self.screen_h / 4 && cy <= (self.screen_h * 3) / 4;
+            if self.state.settings.bloom_volume_hud && self.state.settings.bloom_volume_edge_hover && !any_overlay && cx <= 2 && mid_y_band {
+                self.show_bloom_vol_hud(false);
+            }
+            if self.state.settings.bloom_brightness_hud && self.state.settings.bloom_brightness_edge_hover && !any_overlay && cx >= self.screen_w - 3 && mid_y_band {
+                self.show_bloom_bri_hud();
+            }
+        }
+
+        let want_hidden = if is_bloom {
+            if !self.state.settings.bloom_dock_enabled {
+                true
+            } else {
+                let dmode = self.state.settings.bloom_dock_mode.trim().to_ascii_lowercase();
+                if dmode == "fixed" || any_overlay {
+                    false
+                } else {
+                    let bot_edge_hit = cy >= self.screen_h - 3;
+                    if bot_edge_hit {
+                        if self.bloom_bottom_edge_since.is_none() {
+                            self.bloom_bottom_edge_since = Some(Instant::now());
+                        }
+                    } else {
+                        self.bloom_bottom_edge_since = None;
+                    }
+                    let bot_dwell_ok = self.bloom_bottom_edge_since
+                        .map(|t| t.elapsed().as_millis() >= self.state.settings.bloom_dock_edge_delay_ms as u128)
+                        .unwrap_or(false);
+                    let active_edge = in_notch || in_dock_tight || in_preview || self.mouse_in_dock || self.mouse_in_notch || bot_dwell_ok;
+                    if dmode == "peek" {
+                        if active_edge {
+                            self.last_dock_hover_exit = Instant::now();
+                            false
+                        } else if !self.state.dock_hidden && self.last_dock_hover_exit.elapsed().as_millis() < 340 {
+                            false
+                        } else {
+                            true
+                        }
+                    } else if on_desktop {
+                        false
+                    } else if active_edge {
+                        self.last_dock_hover_exit = Instant::now();
+                        false
+                    } else if !self.state.dock_hidden && self.last_dock_hover_exit.elapsed().as_millis() < 340 {
+                        false
+                    } else {
+                        true
+                    }
+                }
+            }
+        } else if !self.state.settings.dock_auto_hide || any_overlay || on_desktop {
             false
         } else if in_notch || in_dock_tight || in_preview || self.mouse_in_dock || self.mouse_in_notch {
             self.last_dock_hover_exit = Instant::now();
@@ -3197,7 +4799,7 @@ impl ShellRuntime {
                 self.dock_preview.hide();
                 self.state.dock_reveal.set_target(0.0);
             }
-        } else if want_hidden && self.dock_hwnd_visible && self.state.dock_reveal.value <= 0.03 {
+        } else if want_hidden && (self.dock_hwnd_visible || !self.notch_visible) && self.state.dock_reveal.value <= 0.03 {
             self.hide_dock_show_notch();
         }
 
@@ -3251,7 +4853,8 @@ impl ShellRuntime {
         self.state.active_user_hwnd = win32_shell::get_active_user_hwnd();
         self.state.keyboard_lang = win32_shell::get_keyboard_layout_short();
         self.slow_tick_count = self.slow_tick_count.wrapping_add(1);
-        if self.slow_tick_count == 4 || self.slow_tick_count % 90 == 0 {
+        // Gentle GPU cache & working-set trim only after warm-up and every ~10m (avoids 90s page-fault churn!)
+        if self.slow_tick_count == 6 || self.slow_tick_count % 600 == 0 {
             self.gpu.trim_gpu();
             win32_shell::trim_own_working_set();
         }
@@ -3273,13 +4876,33 @@ impl ShellRuntime {
                 self.state.pomodoro_is_break = !self.state.pomodoro_is_break;
                 self.state.pomodoro_secs_left = if self.state.pomodoro_is_break { 5 * 60 } else { 25 * 60 };
                 pomo_ticked = true;
+                let (ptitle, pbody) = if self.state.pomodoro_is_break {
+                    ("Pomodoro completado", "Hora de tomar 5 minutos de descanso.")
+                } else {
+                    ("Descanso terminado", "Vuelve al enfoque de 25 minutos.")
+                };
+                self.push_notification(
+                    "Pomodoro AuraOS".into(),
+                    ptitle.into(),
+                    pbody.into(),
+                    notifications::NotifyKind::Dev,
+                    None,
+                );
             }
         }
         if self.state.calendar_open {
             self.redraw_calendar();
         }
         if pomo_ticked && !self.hidden_for_fullscreen {
-            self.redraw_topbar();
+            if self.state.settings.is_bloom_mode() {
+                self.redraw_bloom_notch();
+            } else {
+                self.redraw_topbar();
+            }
+        }
+        if self.state.settings.is_bloom_mode() && self.state.bloom_agents.prune(now_unix_ms()) {
+            self.sync_bloom_notch_target();
+            self.sync_bloom_notch_bounds(true);
         }
 
         // Periodic automatic weather refresh every 15 minutes (900 ticks)
@@ -3331,10 +4954,27 @@ impl ShellRuntime {
                 temp_c: self.state.weather.temp_c,
                 city: self.state.weather.city.clone(),
                 playing: self.state.now_playing.is_playing,
+                unread_notify: self.state.notify_history.iter().filter(|n| !n.read).count(),
+                notify_dnd: self.state.settings.aura_notify_dnd,
+                bloom_mode: self.state.settings.is_bloom_mode(),
+                bloom_agent_active: self.state.bloom_agents.active.is_some(),
+                bloom_banner_cnt: self.state.active_banners.len(),
             };
             if sig != self.last_topbar_sig || weather_changed {
                 self.last_topbar_sig = sig;
-                self.redraw_topbar();
+                if self.state.settings.is_bloom_mode() {
+                    self.sync_bloom_notch_target();
+                    self.sync_bloom_notch_bounds(true);
+                } else {
+                    self.redraw_topbar();
+                }
+            } else if self.state.settings.is_bloom_mode()
+                && (self.state.bloom_agents.active.is_some()
+                    || (self.state.bloom_notch_open
+                        && self.state.bloom_notch_panel == ui_state::BloomNotchPanel::Music
+                        && ui_bloom_notch::active_media_ref(&self.state).is_playing))
+            {
+                self.redraw_bloom_notch();
             }
             if dock_changed {
                 self.sync_dock_tight_bounds();
@@ -3357,9 +4997,15 @@ impl ShellRuntime {
             if !self.state.settings.performance_mode || self.slow_tick_count % 2 == 0 {
                 self.redraw_widget(WidgetKind::Monitor);
             }
-            // Keep Music Widget M:SS timeline ticking smoothly once/sec even in performance_mode!
+            // Keep Music Widgets M:SS timeline ticking smoothly once/sec even in performance_mode!
             if self.state.now_playing.is_playing && self.state.now_playing.has_timeline {
                 self.redraw_widget(WidgetKind::Music);
+            }
+            if self.state.spotify_media.is_playing && self.state.spotify_media.has_timeline {
+                self.redraw_widget(WidgetKind::SpotifyAlbum);
+            }
+            if self.state.ytm_media.is_playing && self.state.ytm_media.has_timeline {
+                self.redraw_widget(WidgetKind::YtmAlbum);
             }
             if self.state.active_user_hwnd != self.last_fg_hwnd_seen {
                 self.last_fg_hwnd_seen = self.state.active_user_hwnd;
@@ -3370,7 +5016,7 @@ impl ShellRuntime {
         }
     }
 
-    fn apply_slider_drag(&mut self, px: f32) {
+    fn apply_slider_drag(&mut self, px: f32, py: f32) {
         let Some(slider) = self.state.active_slider.clone() else { return };
         match slider {
             SliderDragKind::MasterVolume { x, w } => {
@@ -3394,11 +5040,37 @@ impl ShellRuntime {
                 let frac = ((px - x) / w.max(1.0)).clamp(0.0, 1.0);
                 self.execute(Action::MediaSeek(frac));
             }
+            SliderDragKind::MediaSeekTarget { target, x, w } => {
+                let frac = ((px - x) / w.max(1.0)).clamp(0.0, 1.0);
+                self.execute(Action::MediaTargetSeek(target, frac));
+            }
+            SliderDragKind::VerticalMasterVolume { y, h } => {
+                let frac = ((y + h - py) / h.max(1.0)).clamp(0.0, 1.0);
+                let pct = (frac * 100.0).round() as i32;
+                self.execute(Action::SetMasterVolume(pct));
+            }
+            SliderDragKind::VerticalBrightness { y, h } => {
+                let frac = ((y + h - py) / h.max(1.0)).clamp(0.0, 1.0);
+                let pct = (35.0 + frac * 65.0).round() as i32;
+                self.execute(Action::SetBrightness(pct));
+            }
+            SliderDragKind::VerticalAppVolume { y, h, pids } => {
+                let frac = ((y + h - py) / h.max(1.0)).clamp(0.0, 1.0);
+                let pct = (frac * 100.0).round() as i32;
+                self.execute(Action::SetAppVolume(pids, pct));
+            }
         }
     }
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_DESTROY {
         return LRESULT(0);
     }
@@ -3408,14 +5080,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
     if msg == WM_MOUSEACTIVATE {
         let is_chrome = with_rt(|rt| {
+            let kind = rt.kind_of(hwnd);
             matches!(
-                rt.kind_of(hwnd),
+                kind,
                 Some(WinKind::TopBar)
                     | Some(WinKind::Dock)
                     | Some(WinKind::DockNotch)
+                    | Some(WinKind::BloomVolHud)
+                    | Some(WinKind::BloomBriHud)
+                    | Some(WinKind::BloomCorners)
                     | Some(WinKind::VolumeOsd)
+                    | Some(WinKind::NotifyBanner)
                     | Some(WinKind::Widget(_))
-            )
+            ) || (kind == Some(WinKind::BloomNotch) && !rt.state.bloom_notch_open)
         })
         .unwrap_or(false);
         if is_chrome {
@@ -3432,6 +5109,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let prev_wp = rt.state.settings.wallpaper_id.clone();
             let prev_hide = rt.state.settings.hide_windows_taskbar;
             let prev_city = rt.state.settings.weather_city.clone();
+            let prev_style = rt.state.settings.ui_shell_style.clone();
+            let prev_scheme = rt.state.settings.theme_scheme.clone();
+            let prev_dock_pos = rt.state.settings.dock_position.clone();
+            let prev_bloom_dock_enabled = rt.state.settings.bloom_dock_enabled;
+            let prev_bloom_corners = rt.state.settings.bloom_corners_enabled;
+            let prev_bloom_notch_mode = rt.state.settings.bloom_notch_mode.clone();
+            let prev_custom_wps = rt.state.custom_items.custom_wallpapers.len();
             let prev_holo = (
                 rt.state.settings.holo_speed,
                 rt.state.settings.holo_saturation,
@@ -3439,7 +5123,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             );
             rt.state.settings = load_settings();
             rt.state.custom_items = load_custom_items();
-            rt.state.wallpapers = wallpaper::scan_wallpapers(&rt.state.custom_items);
+            if rt.state.settings.wallpaper_id != prev_wp || rt.state.custom_items.custom_wallpapers.len() != prev_custom_wps {
+                rt.state.wallpapers = wallpaper::scan_wallpapers(&rt.state.custom_items);
+            }
             rt.state.widgets = load_widgets(rt.screen_w, rt.screen_h);
             rt.wallpaper.set_performance_mode(rt.state.settings.performance_mode);
             let prev_tuning = gradient_waves::tuning();
@@ -3455,22 +5141,55 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             hotkey_hook::set_enabled(rt.state.settings.intercept_win_hotkeys);
             if rt.state.settings.hide_windows_taskbar != prev_hide {
                 win32_shell::set_taskbar_visibility(!rt.state.settings.hide_windows_taskbar);
-                win32_shell::apply_full_work_area(TOPBAR_HEIGHT as i32, rt.state.settings.hide_windows_taskbar);
+                win32_shell::apply_full_work_area(rt.top_reserved_px(), rt.state.settings.hide_windows_taskbar);
             }
             if rt.state.settings.wallpaper_id != prev_wp {
                 let next_wp = rt.state.settings.wallpaper_id.clone();
                 rt.wallpaper.set_wallpaper(&mut rt.gpu, &next_wp);
             }
-            rt.sync_material_you_palette();
+            if rt.state.settings.wallpaper_id != prev_wp || rt.state.settings.theme_scheme != prev_scheme {
+                rt.sync_material_you_palette();
+            }
             win32_shell::apply_display_gamma(rt.state.settings.brightness_pct, rt.state.settings.night_light);
             win32_shell::set_keep_awake(rt.state.settings.keep_awake);
             if rt.state.settings.weather_city != prev_city {
                 rt.spawn_weather_refresh();
             }
-            rt.sync_dock_tight_bounds();
+            let style_changed = rt.state.settings.ui_shell_style != prev_style;
+            let dock_enable_changed = rt.state.settings.bloom_dock_enabled != prev_bloom_dock_enabled;
+            let classic_dock_moved = !rt.state.settings.is_bloom_mode() && rt.state.settings.dock_position != prev_dock_pos;
+            if style_changed || dock_enable_changed || classic_dock_moved {
+                rt.apply_ui_shell_style();
+            } else if rt.state.settings.is_bloom_mode() {
+                if rt.state.settings.bloom_notch_mode != prev_bloom_notch_mode {
+                    rt.state.bloom_notch_hidden = rt.state.settings.bloom_notch_mode.eq_ignore_ascii_case("Peek");
+                    rt.state.bloom_notch_y.set_target(if rt.state.bloom_notch_hidden { -46.0 } else { 0.0 });
+                }
+                if rt.state.settings.bloom_corners_enabled != prev_bloom_corners {
+                    rt.sync_bloom_corners();
+                }
+                rt.sync_bloom_notch_bounds(true);
+                if rt.state.settings.bloom_dock_enabled {
+                    if !rt.state.settings.bloom_dock_adaptive
+                        || !rt.state.settings.bloom_dock_mode.eq_ignore_ascii_case("Fixed")
+                    {
+                        rt.state.bloom_dock_adaptive_t.set_target(0.0);
+                    }
+                    rt.sync_dock_tight_bounds();
+                    rt.redraw_dock();
+                }
+                if rt.bloom_vol_hud_hwnd_visible {
+                    rt.redraw_bloom_vol_hud();
+                }
+                if rt.bloom_bri_hud_hwnd_visible {
+                    rt.redraw_bloom_bri_hud();
+                }
+            } else {
+                rt.sync_dock_tight_bounds();
+                rt.redraw_topbar();
+                rt.redraw_dock();
+            }
             rt.sync_widget_windows_visibility();
-            rt.redraw_topbar();
-            rt.redraw_dock();
             rt.redraw_all_widgets();
             if rt.state.overview_open { rt.redraw_overview(); }
             if rt.state.cc_open { rt.redraw_cc(); }
@@ -3478,6 +5197,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             return true;
         }
         if msg == rt.wm_aura_shortcut && rt.wm_aura_shortcut != 0 {
+            if win32_shell::is_aura_lock_active() {
+                return true;
+            }
             rt.wake_anim_timer();
             match wparam.0 {
                 hotkey_hook::SHORTCUT_LAUNCHPAD => rt.execute(Action::ToggleLaunchpad),
@@ -3511,7 +5233,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let target_hwnd = wparam.0 as isize;
             if target_hwnd != 0 {
                 if !rt.state.settings.performance_mode {
-                    let is_left = !rt.state.settings.dock_position.eq_ignore_ascii_case("Bottom");
+                    let is_left = rt.dock_is_left_effective();
                     let (gx, gy) = ui_dock::dock_icon_screen_center(&rt.state, rt.dock_geo, is_left, target_hwnd);
                     rt.genie.start_minimize(&rt.gpu, target_hwnd, gx, gy, is_left);
                     rt.wake_anim_timer();
@@ -3535,6 +5257,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 true
             }
             WM_HOTKEY => {
+                if win32_shell::is_aura_lock_active() {
+                    return true;
+                }
                 rt.wake_anim_timer();
                 match wparam.0 as i32 {
                     HK_OVERVIEW => {
@@ -3544,6 +5269,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             rt.open_overview_ex(false, true);
                         }
                     }
+                    HK_MODE_WHEEL => rt.execute(Action::ToggleModeWheel),
                     HK_FILES => rt.execute(Action::LaunchAuraFiles(None)),
                     HK_RESTORE => rt.execute(Action::RestoreWindowsAndExit),
                     HK_LOCK => rt.execute(Action::LaunchAuraLock),
@@ -3557,11 +5283,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if active_state == WA_INACTIVE {
                     match kind {
                         WinKind::DockMenu => rt.close_dock_menu(),
+                        WinKind::BloomNotch => rt.close_bloom_notch(),
                         WinKind::ControlCenter => rt.close_cc(),
                         WinKind::PowerMenu => rt.close_power(),
                         WinKind::Calendar => rt.close_calendar(),
                         WinKind::Clipboard => rt.close_clipboard(),
+                        WinKind::NotifyPanel => rt.close_notify_panel(),
                         WinKind::Launchpad => rt.close_launchpad(),
+                        WinKind::ModeWheel => rt.close_mode_wheel(),
                         WinKind::Overview => {
                             if !rt.state.add_modal.open {
                                 rt.close_overview();
@@ -3611,6 +5340,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     return true;
                 }
 
+                if kind == WinKind::ModeWheel {
+                    let next = ui_mode_wheel::hit_test_wheel(px, py, rt.surf_mode_wheel.width as f32, rt.surf_mode_wheel.height as f32);
+                    if next != rt.state.mode_wheel_hover {
+                        rt.state.mode_wheel_hover = next;
+                        for (i, s) in rt.state.mode_wheel_sector_springs.iter_mut().enumerate() {
+                            s.set_target(if next == Some(i) { 1.0 } else { 0.0 });
+                        }
+                        rt.wake_anim_timer();
+                        rt.redraw_mode_wheel();
+                    }
+                    return true;
+                }
                 if kind == WinKind::DockNotch {
                     // Instant zero-latency reveal the moment cursor touches the sleek iPhone/Android muesquita!
                     rt.mouse_in_notch = true;
@@ -3626,10 +5367,26 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if kind == WinKind::Dock {
                     rt.mouse_in_dock = true;
                     rt.last_dock_hover_exit = Instant::now();
-                    let is_left = !rt.state.settings.dock_position.eq_ignore_ascii_case("Bottom");
+                    let is_left = rt.dock_is_left_effective();
                     let axis = if is_left { py } else { px };
                     rt.state.dock_mouse_axis = Some(axis);
                     rt.wake_anim_timer();
+                }
+                if kind == WinKind::BloomNotch {
+                    if !rt.mouse_in_bloom_notch {
+                        rt.mouse_in_bloom_notch = true;
+                        rt.state.bloom_notch_hovered = true;
+                        rt.sync_bloom_notch_target();
+                        rt.sync_bloom_notch_bounds(true);
+                    }
+                }
+                if kind == WinKind::BloomVolHud {
+                    rt.mouse_in_bloom_vol = true;
+                    rt.state.bloom_vol_hud_until = Some(Instant::now() + std::time::Duration::from_millis(2100));
+                }
+                if kind == WinKind::BloomBriHud {
+                    rt.mouse_in_bloom_bri = true;
+                    rt.state.bloom_bri_hud_until = Some(Instant::now() + std::time::Duration::from_millis(2000));
                 }
                 if let WinKind::Widget(wk) = kind {
                     let mut changed = false;
@@ -3644,7 +5401,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                 }
                 if rt.state.active_slider.is_some() {
-                    rt.apply_slider_drag(px);
+                    rt.apply_slider_drag(px, py);
                     return true;
                 }
 
@@ -3660,7 +5417,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if kind == WinKind::Dock {
                     if let Some(hit) = &new_hov_hit {
                         if let Some((target_hw, title)) = ui_dock::dock_preview_target_for_hit(&rt.state, &hit.id) {
-                            let is_left = !rt.state.settings.dock_position.eq_ignore_ascii_case("Bottom");
+                            let is_left = rt.dock_is_left_effective();
                             let (dx, dy, _dw, _dh) = rt.dock_geo;
                             let (prx, pry) = if is_left {
                                 (
@@ -3668,9 +5425,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                     dy + (hit.rect.y + hit.rect.h * 0.5) as i32 - dock_preview::PREVIEW_H / 2,
                                 )
                             } else {
+                                let visible_dock_top = if rt.state.settings.is_bloom_mode() {
+                                    dy + (ui_bloom_dock::HEADROOM_TOP * rt.state.settings.bloom_scale.clamp(0.80, 1.30)).round() as i32
+                                } else {
+                                    dy
+                                };
+                                let ix = dx + (hit.rect.x + hit.rect.w * 0.5).round() as i32;
                                 (
-                                    dx + (hit.rect.x + hit.rect.w * 0.5) as i32 - dock_preview::PREVIEW_W / 2,
-                                    dy - dock_preview::PREVIEW_H - 6,
+                                    ix - dock_preview::PREVIEW_W / 2,
+                                    (visible_dock_top - dock_preview::PREVIEW_H - 12).max(8),
                                 )
                             };
                             rt.dock_preview.show_for_window(target_hw, &title, prx, pry, rt.screen_w, rt.screen_h);
@@ -3692,6 +5455,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 true
             }
             WM_MOUSELEAVE => {
+                if kind == WinKind::ModeWheel {
+                    return true;
+                }
                 if kind == WinKind::DockNotch {
                     rt.mouse_in_notch = false;
                     rt.redraw_notch();
@@ -3707,6 +5473,26 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     rt.state.hovered_id = None;
                     rt.redraw_dock();
+                    return true;
+                }
+                if kind == WinKind::BloomNotch {
+                    rt.mouse_in_bloom_notch = false;
+                    rt.state.bloom_notch_hovered = false;
+                    rt.state.hovered_id = None;
+                    rt.sync_bloom_notch_target();
+                    rt.sync_bloom_notch_bounds(true);
+                    return true;
+                }
+                if kind == WinKind::BloomVolHud {
+                    rt.mouse_in_bloom_vol = false;
+                    rt.state.hovered_id = None;
+                    rt.redraw_bloom_vol_hud();
+                    return true;
+                }
+                if kind == WinKind::BloomBriHud {
+                    rt.mouse_in_bloom_bri = false;
+                    rt.state.hovered_id = None;
+                    rt.redraw_bloom_bri_hud();
                     return true;
                 }
                 if let WinKind::Widget(wk) = kind {
@@ -3726,6 +5512,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_LBUTTONDOWN => {
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                if kind == WinKind::ModeWheel {
+                    if let Some(idx) = ui_mode_wheel::hit_test_wheel(px, py, rt.surf_mode_wheel.width as f32, rt.surf_mode_wheel.height as f32) {
+                        rt.execute(Action::SelectWheelMode(ui_mode_wheel::WHEEL_MODES[idx].0));
+                    } else {
+                        rt.close_mode_wheel();
+                    }
+                    return true;
+                }
                 let hit = rt.hits_for(kind).iter().rev().find(|h| h.rect.contains(px, py)).cloned();
                 if let Some(h) = hit {
                     rt.wake_anim_timer();
@@ -3733,7 +5527,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     if let Some(sl) = h.slider {
                         rt.state.active_slider = Some(sl);
                         SetCapture(hwnd);
-                        rt.apply_slider_drag(px);
+                        rt.apply_slider_drag(px, py);
                     } else {
                         rt.redraw(kind);
                         rt.execute(h.action);
@@ -3769,6 +5563,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 true
             }
             WM_RBUTTONDOWN => {
+                if kind == WinKind::ModeWheel {
+                    rt.close_mode_wheel();
+                    return true;
+                }
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 let hit = rt.hits_for(kind).iter().rev().find(|h| h.rect.contains(px, py)).cloned();
@@ -3787,6 +5585,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let next = (rt.state.master_vol + if delta > 0.0 { 5 } else { -5 }).clamp(0, 100);
                         rt.execute(Action::SetMasterVolume(next));
                     }
+                    WinKind::BloomNotch => {
+                        let dir = if delta > 0.0 { -1i8 } else { 1i8 };
+                        rt.execute(Action::BloomNotchCyclePanel(dir));
+                    }
                     WinKind::Dock => {
                         rt.state.dock_scroll = (rt.state.dock_scroll + step).max(0.0);
                         rt.redraw_dock();
@@ -3796,10 +5598,26 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         rt.state.cc_scroll = (rt.state.cc_scroll + step).clamp(0.0, max_s);
                         rt.redraw_cc();
                     }
+                    WinKind::NotifyPanel => {
+                        let view_h = (rt.surf_notify_panel.height as f32 - 114.0).max(80.0);
+                        let max_s = (rt.notify_panel_content_h - view_h).max(0.0);
+                        rt.state.notify_panel_scroll = (rt.state.notify_panel_scroll + step).clamp(0.0, max_s);
+                        rt.redraw_notify_panel();
+                    }
                     WinKind::Launchpad => {
                         rt.wake_anim_timer();
                         let max_s = (rt.lp_content_h - (rt.surf_launchpad.height as f32 - 180.0)).max(0.0);
                         rt.state.launchpad_scroll_target = (rt.state.launchpad_scroll_target + step * 2.2).clamp(0.0, max_s);
+                    }
+                    WinKind::ModeWheel => {
+                        let cur = rt.state.mode_wheel_hover.unwrap_or_else(|| ui_mode_wheel::mode_index(rt.state.mode));
+                        let next = if delta > 0.0 { (cur + 4) % 5 } else { (cur + 1) % 5 };
+                        rt.state.mode_wheel_hover = Some(next);
+                        for (i, s) in rt.state.mode_wheel_sector_springs.iter_mut().enumerate() {
+                            s.set_target(if i == next { 1.0 } else { 0.0 });
+                        }
+                        rt.wake_anim_timer();
+                        rt.redraw_mode_wheel();
                     }
                     WinKind::Overview => {
                         if rt.state.mode == ShellMode::Studio {
@@ -3853,6 +5671,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         rt.redraw_launchpad();
                     } else {
                         rt.close_all_overlays();
+                    }
+                    return true;
+                }
+                if kind == WinKind::ModeWheel || rt.state.mode_wheel_open {
+                    let cur = rt.state.mode_wheel_hover.unwrap_or_else(|| ui_mode_wheel::mode_index(rt.state.mode));
+                    let next_idx = if vk == VK_RIGHT.0 || vk == VK_DOWN.0 {
+                        Some((cur + 1) % 5)
+                    } else if vk == VK_LEFT.0 || vk == VK_UP.0 {
+                        Some((cur + 4) % 5)
+                    } else {
+                        None
+                    };
+                    if let Some(ni) = next_idx {
+                        rt.state.mode_wheel_hover = Some(ni);
+                        for (i, s) in rt.state.mode_wheel_sector_springs.iter_mut().enumerate() {
+                            s.set_target(if i == ni { 1.0 } else { 0.0 });
+                        }
+                        rt.wake_anim_timer();
+                        rt.redraw_mode_wheel();
+                    } else if vk == VK_RETURN.0 {
+                        rt.execute(Action::SelectWheelMode(ui_mode_wheel::WHEEL_MODES[cur].0));
                     }
                     return true;
                 }
@@ -3974,7 +5813,9 @@ fn run_visual_capture(out_dir: &PathBuf) {
         state.now_playing = NowPlaying {
             title: "UNA CERVEZA".into(),
             artist: "Fuerza Regida".into(),
+            album: "Pero No Te Enamores".into(),
             source_app: "Spotify".into(),
+            cover_path: None,
             is_playing: true,
             active: true,
             position_sec: 84.0,
@@ -4282,4 +6123,149 @@ fn run_visual_capture(out_dir: &PathBuf) {
         ctx.reset_transform();
         ui_topbar::render_topbar(ctx, &state, 1600.0, &mut h3);
     });
+
+    // 14. Capture v6.0 Notification Center Flyout (both mid-animation circle mask & full settled state!)
+    let now_i = Instant::now();
+    state.notify_history = vec![
+        notifications::AuraNotification {
+            id: 1,
+            win_id: None,
+            app_name: "AuraTube".into(),
+            title: "Multimedia lista".into(),
+            body: "AuraTube y reproductores nativos listos en segundo plano.".into(),
+            time_label: "19:15".into(),
+            accent_kind: notifications::NotifyKind::Media,
+            created_at: now_i,
+            expires_at: now_i + std::time::Duration::from_secs(5),
+            read: false,
+        },
+        notifications::AuraNotification {
+            id: 2,
+            win_id: None,
+            app_name: "Sistema".into(),
+            title: "Actualización AuraOS v6.1.0".into(),
+            body: "Centro de notificaciones y proxy multimedia verificados.".into(),
+            time_label: "19:12".into(),
+            accent_kind: notifications::NotifyKind::System,
+            created_at: now_i,
+            expires_at: now_i + std::time::Duration::from_secs(5),
+            read: true,
+        },
+        notifications::AuraNotification {
+            id: 3,
+            win_id: None,
+            app_name: "GitHub / Dev".into(),
+            title: "Build release completado".into(),
+            body: "Todos los binarios de AuraOS Suite pasaron sin errores.".into(),
+            time_label: "19:05".into(),
+            accent_kind: notifications::NotifyKind::Dev,
+            created_at: now_i,
+            expires_at: now_i + std::time::Duration::from_secs(5),
+            read: true,
+        },
+        notifications::AuraNotification {
+            id: 4,
+            win_id: None,
+            app_name: "WhatsApp".into(),
+            title: "Mensaje de prueba".into(),
+            body: "Verificación de ajuste completo de tarjetas y bordes sin recortes.".into(),
+            time_label: "18:59".into(),
+            accent_kind: notifications::NotifyKind::Message,
+            created_at: now_i,
+            expires_at: now_i + std::time::Duration::from_secs(5),
+            read: true,
+        },
+    ];
+    state.notify_panel_open = true;
+    state.notify_panel_scroll = 0.0;
+    state.notify_panel_anim.snap(0.55);
+    let _ = gpu.render_to_png(NOTIFY_PANEL_W as u32, NOTIFY_PANEL_H as u32, &out_dir.join("v60_notify_panel_mid_anim.png"), |ctx| {
+        let mut h = Vec::new();
+        let p = theme::pal();
+        ctx.fill_rrect(Rect::new(0.0, 0.0, NOTIFY_PANEL_W, NOTIFY_PANEL_H), 0.0, p.canvas);
+        ui_notifications::render_notify_panel(ctx, &state, NOTIFY_PANEL_H, &mut h);
+    });
+    state.notify_panel_anim.snap(1.0);
+    let _ = gpu.render_to_png(NOTIFY_PANEL_W as u32, NOTIFY_PANEL_H as u32, &out_dir.join("v60_notify_panel.png"), |ctx| {
+        let mut h = Vec::new();
+        let p = theme::pal();
+        ctx.fill_rrect(Rect::new(0.0, 0.0, NOTIFY_PANEL_W, NOTIFY_PANEL_H), 0.0, p.canvas);
+        ui_notifications::render_notify_panel(ctx, &state, NOTIFY_PANEL_H, &mut h);
+    });
+
+    // 15. Capture v6.1 Native Bloom Integration (Notch Collapsed + 4 Expanded Panels + Dock + Edge HUDs!)
+    state.notify_panel_open = false;
+    state.settings.ui_shell_style = "Bloom".into();
+    state.settings.bloom_theme_mode = "Adaptive".into();
+    state.settings.bloom_edge_shine = true;
+    state.settings.bloom_corners_enabled = true;
+    state.settings.bloom_dock_extras = "Right".into();
+    state.settings.bloom_dock_task_view = true;
+    state.bloom_agents.push_demo_alert();
+    theme::apply_theme_scheme("Auto", (56, 189, 248));
+    state.dock_reveal.snap(1.0);
+
+    // 15a. Full Bloom Desktop: Collapsed Music Notch + Bloom Dock (with Extras) + Volume Mixer HUD + Brightness HUD + Corners
+    state.bloom_agents.clear();
+    state.bloom_notch_open = false;
+    let (cw, ch, cr) = ui_bloom_notch::target_notch_dims(&state);
+    state.bloom_notch_w.snap(cw);
+    state.bloom_notch_h.snap(ch);
+    state.bloom_notch_r.snap(cr);
+    state.bloom_notch_y.snap(0.0);
+    state.bloom_viz_bars[0].snap(0.62);
+    state.bloom_viz_bars[1].snap(0.90);
+    state.bloom_viz_bars[2].snap(0.48);
+    state.bloom_viz_bars[3].snap(0.84);
+    state.bloom_viz_bars[4].snap(0.55);
+    state.bloom_vol_hud_open = true;
+    state.bloom_vol_mixer_open = true;
+    state.bloom_vol_hud_x.snap(0.0);
+    state.bloom_vol_hud_w.snap(ui_bloom_hud::vol_hud_target_logical_w(&state));
+    state.bloom_bri_hud_open = true;
+    state.bloom_bri_hud_x.snap(0.0);
+    let (bnx, _, bnw, bnh) = ui_bloom_notch::notch_window_rect(&state, 1600);
+    let (bdx, bdy, bdw, bdh) = ui_bloom_dock::bloom_dock_geometry(&state, 1600, 900, 0.0);
+    let (_, bvy, bvw, bvh) = ui_bloom_hud::vol_hud_window_rect(&state, 900);
+    let (bbx, bby, bbw, bbh) = ui_bloom_hud::bri_hud_window_rect(&state, 1600, 900);
+    let _ = gpu.render_to_png(1600, 900, &out_dir.join("bloom_desktop_dock_huds.png"), |ctx| {
+        let mut h = Vec::new();
+        wallpaper::draw_wallpaper_frame(ctx, WallpaperKind::Preset, "waves_ocean", 1600.0, 900.0, 3.2);
+        ctx.set_transform_scale_origin(1.0, 0.0, 0.0, 590.0, 175.0);
+        ui_widgets::render_desktop_widget(ctx, &state, WidgetKind::Clock, 1, false, false, &mut h);
+        ctx.set_transform_scale_origin(1.0, 0.0, 0.0, 602.0, 385.0);
+        ui_widgets::render_desktop_widget(ctx, &state, WidgetKind::Music, 1, false, false, &mut h);
+        ui_bloom_dock::render_bloom_dock_at(ctx, &state, bdw as f32, bdh as f32, 0.0, bdx as f32, bdy as f32, &mut h);
+        ui_bloom_notch::render_bloom_notch_at(ctx, &state, bnw as f32, bnh as f32, bnx as f32, 0.0, &mut h);
+        ui_bloom_hud::render_bloom_vol_hud_at(ctx, &state, bvw as f32, bvh as f32, 0.0, bvy as f32, &mut h);
+        ui_bloom_hud::render_bloom_bri_hud_at(ctx, &state, bbw as f32, bbh as f32, bbx as f32, bby as f32, &mut h);
+        ctx.set_transform_scale_origin(1.0, 0.0, 0.0, 0.0, 0.0);
+        ui_bloom_hud::render_bloom_corner(ctx, ui_bloom_hud::CORNER_SIZE as f32, false);
+        ctx.set_transform_scale_origin(1.0, 0.0, 0.0, (1600 - ui_bloom_hud::CORNER_SIZE) as f32, 0.0);
+        ui_bloom_hud::render_bloom_corner(ctx, ui_bloom_hud::CORNER_SIZE as f32, true);
+        ctx.reset_transform();
+    });
+
+    // 15b. Capture Expanded Bloom Dynamic Island Panels (Music, CommandCenter, Calendar, Devices, AuraHub)
+    state.bloom_agents.push_demo_alert();
+    for (fname, panel) in [
+        ("bloom_notch_music.png", ui_state::BloomNotchPanel::Music),
+        ("bloom_notch_cc.png", ui_state::BloomNotchPanel::CommandCenter),
+        ("bloom_notch_calendar.png", ui_state::BloomNotchPanel::Calendar),
+        ("bloom_notch_devices.png", ui_state::BloomNotchPanel::Devices),
+        ("bloom_notch_aura.png", ui_state::BloomNotchPanel::AuraHub),
+    ] {
+        state.bloom_notch_open = true;
+        state.bloom_notch_panel = panel;
+        let (pw, ph, pr) = ui_bloom_notch::target_notch_dims(&state);
+        state.bloom_notch_w.snap(pw);
+        state.bloom_notch_h.snap(ph);
+        state.bloom_notch_r.snap(pr);
+        let (_, _, nw, nh) = ui_bloom_notch::notch_window_rect(&state, 1600);
+        let _ = gpu.render_to_png(nw as u32, nh as u32, &out_dir.join(fname), |ctx| {
+            let mut h = Vec::new();
+            ctx.fill_rrect(Rect::new(0.0, 0.0, nw as f32, nh as f32), 0.0, theme::rgba(14, 24, 42, 1.0));
+            ui_bloom_notch::render_bloom_notch(ctx, &state, nw as f32, nh as f32, &mut h);
+        });
+    }
 }

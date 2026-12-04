@@ -43,6 +43,9 @@ fn is_aura_own_process(proc_name: &str) -> bool {
         || low == "auratasks"
         || low == "aurapdf"
         || low == "aurashot"
+        || low == "auraspotify"
+        || low == "auramusic"
+        || low == "auratube"
         || low.starts_with("aurashell")
 }
 

@@ -349,7 +349,7 @@ pub fn extract_seed_rgb_from_image(path: &str) -> Option<(u8, u8, u8)> {
     }
 }
 
-fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+pub fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
     let rf = r as f32 / 255.0;
     let gf = g as f32 / 255.0;
     let bf = b as f32 / 255.0;
@@ -395,7 +395,7 @@ fn hue_to_rgb(p: f32, q: f32, mut t: f32) -> f32 {
     p
 }
 
-fn hsl_to_color(h_deg: f32, s: f32, l: f32, a: f32) -> D2D1_COLOR_F {
+pub fn hsl_to_color(h_deg: f32, s: f32, l: f32, a: f32) -> D2D1_COLOR_F {
     let h = ((h_deg % 360.0) + 360.0) % 360.0 / 360.0;
     let (r, g, b) = if s <= 0.0001 {
         (l, l, l)
@@ -414,6 +414,25 @@ fn hsl_to_color(h_deg: f32, s: f32, l: f32, a: f32) -> D2D1_COLOR_F {
         b: b.clamp(0.0, 1.0),
         a,
     }
+}
+
+/// Parses `#RGB` or `#RRGGBB` into `(r, g, b)`.
+pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() == 3 {
+        let b = clean.as_bytes();
+        let r = u8::from_str_radix(&format!("{0}{0}", b[0] as char), 16).ok()?;
+        let g = u8::from_str_radix(&format!("{0}{0}", b[1] as char), 16).ok()?;
+        let bl = u8::from_str_radix(&format!("{0}{0}", b[2] as char), 16).ok()?;
+        return Some((r, g, bl));
+    }
+    if clean.len() >= 6 {
+        let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
+        return Some((r, g, b));
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -466,4 +485,5 @@ pub enum VectorIcon {
     Battery,
     Check,
     GitBranch,
+    Bell,
 }

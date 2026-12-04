@@ -1,16 +1,20 @@
 //! Real Windows Core Audio COM + IPolicyConfig (1-Click Output/Mic Switching) + WinRT SMTC Media Player
 
 use crate::models::{now_unix_ms, AudioAppSession, AudioDevice, NowPlaying};
-use crate::win32_shell::{get_process_info, to_wide};
+use crate::win32_shell::{get_process_info, is_process_running, launch_aura_app, to_wide};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR};
 use windows::Win32::Foundation::S_OK;
 use windows::Foundation::{AsyncStatus, IAsyncOperation};
 use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSession,
     GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionMediaProperties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+use windows::Storage::Streams::DataReader;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
@@ -145,6 +149,92 @@ pub fn media_seek_fraction(frac: f32) {
 
 thread_local! {
     static CACHED_SMTC_MGR: RefCell<Option<GlobalSystemMediaTransportControlsSessionManager>> = const { RefCell::new(None) };
+    static LAST_SMTC_COVERS: RefCell<HashMap<String, (String, Option<String>)>> = RefCell::new(HashMap::new());
+}
+
+fn aura_ipc_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("AuraShell").join("ipc");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn aura_cover_cache_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("AuraShell").join("cache");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn fnv1a_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn cache_cover_bytes(prefix: &str, bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let dir = aura_cover_cache_dir();
+    let hash = fnv1a_hash(bytes);
+    let ext = if bytes.starts_with(b"\x89PNG") { "png" } else { "jpg" };
+    let stem = format!("cover_{prefix}_");
+    let dst = dir.join(format!("{stem}{hash:016x}.{ext}"));
+    if dst.exists() && std::fs::metadata(&dst).map(|m| m.len() == bytes.len() as u64).unwrap_or(false) {
+        return Some(dst.to_string_lossy().into_owned());
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&stem) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let tmp = dst.with_extension("tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &dst);
+        if dst.exists() {
+            return Some(dst.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn cache_cover_from_ipc_file(prefix: &str, src: &Path) -> Option<String> {
+    let meta = std::fs::metadata(src).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(src).ok()?;
+    cache_cover_bytes(prefix, &bytes)
+}
+
+fn extract_smtc_thumbnail(
+    props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
+    prefix: &str,
+) -> Option<String> {
+    let thumb_ref = props.Thumbnail().ok()?;
+    let stream = await_winrt_bounded(thumb_ref.OpenReadAsync(), 180)?;
+    let size = stream.Size().ok()?;
+    if size == 0 || size > 8 * 1024 * 1024 {
+        return None;
+    }
+    let sz = size as u32;
+    let input = stream.GetInputStreamAt(0).ok()?;
+    let reader = DataReader::CreateDataReader(&input).ok()?;
+    let load_op = reader.LoadAsync(sz).ok().and_then(|op| op.cast::<IAsyncOperation<u32>>().ok());
+    await_winrt_bounded(load_op.ok_or_else(windows::core::Error::empty), 180)?;
+    let mut bytes = vec![0u8; sz as usize];
+    reader.ReadBytes(&mut bytes).ok()?;
+    cache_cover_bytes(prefix, &bytes)
 }
 
 fn get_cached_smtc_manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
@@ -185,27 +275,10 @@ fn await_winrt_bounded<T: windows::core::RuntimeType>(
     None
 }
 
-/// Real Windows SMTC live track title + artist + playback state + EXACT synced timeline (YouTube, Spotify, VLC...)
-/// Uses a cached SMTC session manager (ZERO per-second WinRT broker RequestAsync leaks!)
-pub fn get_now_playing() -> NowPlaying {
-    let Some(mgr) = get_cached_smtc_manager() else {
-        return NowPlaying::default();
-    };
-    let sess = match mgr.GetCurrentSession() {
-        Ok(s) => s,
-        Err(_) => {
-            // Manager may have gone stale after explorer/audio restart; refresh once cleanly
-            CACHED_SMTC_MGR.with(|c| *c.borrow_mut() = None);
-            let Some(mgr2) = get_cached_smtc_manager() else {
-                return NowPlaying::default();
-            };
-            match mgr2.GetCurrentSession() {
-                Ok(s) => s,
-                Err(_) => return NowPlaying::default(),
-            }
-        }
-    };
-
+fn parse_smtc_session(
+    sess: &GlobalSystemMediaTransportControlsSession,
+    cover_prefix: Option<&str>,
+) -> Option<(String, NowPlaying)> {
     let is_playing = sess
         .GetPlaybackInfo()
         .and_then(|pi| pi.PlaybackStatus())
@@ -215,7 +288,6 @@ pub fn get_now_playing() -> NowPlaying {
     let src_raw = sess.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
     let source_app = friendly_smtc_source(&src_raw);
 
-    // Query REAL SMTC Timeline (StartTime, EndTime, Position + LastUpdatedTime drift correction!)
     let mut position_sec = 0.0f64;
     let mut duration_sec = 0.0f64;
     let mut has_timeline = false;
@@ -228,7 +300,7 @@ pub fn get_now_playing() -> NowPlaying {
         let last_upd = tl.LastUpdatedTime().map(|dt| dt.UniversalTime).unwrap_or(0);
         if end > start {
             let dur_s = (end - start) as f64 / 10_000_000.0;
-            if dur_s >= 1.0 && dur_s <= 86_400.0 {
+            if (1.0..=86_400.0).contains(&dur_s) {
                 let mut pos_s = (pos - start).max(0) as f64 / 10_000_000.0;
                 if is_playing && last_upd > 0 {
                     let now_ft = current_utc_filetime_100ns();
@@ -246,29 +318,293 @@ pub fn get_now_playing() -> NowPlaying {
         }
     }
 
-    if let Some(props) = await_winrt_bounded(sess.TryGetMediaPropertiesAsync(), 250) {
-        let title = props.Title().map(|s| s.to_string()).unwrap_or_default().trim().to_string();
-        let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default().trim().to_string();
-        if !title.is_empty() {
-            return NowPlaying {
-                title,
-                artist,
-                source_app,
-                is_playing,
-                active: true,
-                position_sec,
-                duration_sec,
-                has_timeline,
-                sampled_at_unix_ms,
-            };
+    let props = await_winrt_bounded(sess.TryGetMediaPropertiesAsync(), 250)?;
+    let title = props.Title().map(|s| s.to_string()).unwrap_or_default().trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default().trim().to_string();
+    let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default().trim().to_string();
+
+    let cover_path = cover_prefix.and_then(|prefix| {
+        let track_sig = format!("{title}|{artist}|{album}");
+        let cached = LAST_SMTC_COVERS.with(|map| {
+            map.borrow()
+                .get(prefix)
+                .filter(|(sig, p)| sig == &track_sig && p.as_deref().is_some_and(|f| Path::new(f).exists()))
+                .and_then(|(_, p)| p.clone())
+        });
+        if cached.is_some() {
+            return cached;
+        }
+        let fresh = extract_smtc_thumbnail(&props, prefix);
+        LAST_SMTC_COVERS.with(|map| {
+            map.borrow_mut().insert(prefix.to_string(), (track_sig, fresh.clone()));
+        });
+        fresh
+    });
+
+    Some((
+        src_raw,
+        NowPlaying {
+            title,
+            artist,
+            album,
+            source_app,
+            cover_path,
+            is_playing,
+            active: true,
+            position_sec,
+            duration_sec,
+            has_timeline,
+            sampled_at_unix_ms,
+        },
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct IpcNowPlaying {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    album: String,
+    #[serde(default)]
+    is_playing: bool,
+    #[serde(default)]
+    position_sec: f64,
+    #[serde(default)]
+    duration_sec: f64,
+    #[serde(default)]
+    updated_unix_ms: u64,
+}
+
+fn read_ipc_media(
+    ipc_file: &str,
+    cover_file: &str,
+    cover_prefix: &str,
+    default_app: &str,
+    exe_stem: &str,
+) -> Option<NowPlaying> {
+    let dir = aura_ipc_dir();
+    let text = std::fs::read_to_string(dir.join(ipc_file)).ok()?;
+    let ipc: IpcNowPlaying = serde_json::from_str(&text).ok()?;
+    let title = ipc.title.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let age = now_unix_ms().saturating_sub(ipc.updated_unix_ms);
+    if age > 3_600_000 || (age > 15_000 && !is_process_running(exe_stem)) {
+        return None;
+    }
+    let has_tl = ipc.duration_sec >= 1.0 && ipc.duration_sec <= 86_400.0;
+    let cover_path = cache_cover_from_ipc_file(cover_prefix, &dir.join(cover_file));
+    Some(NowPlaying {
+        title,
+        artist: ipc.artist.trim().to_string(),
+        album: ipc.album.trim().to_string(),
+        source_app: default_app.to_string(),
+        cover_path,
+        is_playing: ipc.is_playing,
+        active: true,
+        position_sec: ipc.position_sec.clamp(0.0, ipc.duration_sec.max(0.0)),
+        duration_sec: ipc.duration_sec.max(0.0),
+        has_timeline: has_tl,
+        sampled_at_unix_ms: if ipc.updated_unix_ms > 0 { ipc.updated_unix_ms } else { now_unix_ms() },
+    })
+}
+
+fn session_matches_source(raw_id: &str, target: &str) -> bool {
+    let low = raw_id.to_lowercase();
+    if target == "spotify" {
+        low.contains("spotify") || low.contains("auraspotify")
+    } else {
+        low.contains("ytm") || low.contains("auramusic") || low.contains("youtube")
+    }
+}
+
+/// Real Windows SMTC live track title + artist + playback state + EXACT synced timeline (YouTube, Spotify, VLC...)
+/// Uses a cached SMTC session manager (ZERO per-second WinRT broker RequestAsync leaks!)
+pub fn get_now_playing() -> NowPlaying {
+    if let Some(mgr) = get_cached_smtc_manager() {
+        let sess = match mgr.GetCurrentSession() {
+            Ok(s) => Ok(s),
+            Err(_) => {
+                CACHED_SMTC_MGR.with(|c| *c.borrow_mut() = None);
+                get_cached_smtc_manager()
+                    .map(|m2| m2.GetCurrentSession())
+                    .unwrap_or(Err(windows::core::Error::empty()))
+            }
+        };
+        if let Ok(s) = sess {
+            if let Some((raw_id, mut np)) = parse_smtc_session(&s, Some("main")) {
+                if np.cover_path.is_none() {
+                    if session_matches_source(&raw_id, "spotify") {
+                        np.cover_path = cache_cover_from_ipc_file("main", &aura_ipc_dir().join("spotify_cover.jpg"));
+                    } else if session_matches_source(&raw_id, "ytm") {
+                        np.cover_path = cache_cover_from_ipc_file("main", &aura_ipc_dir().join("ytm_cover.jpg"));
+                    }
+                }
+                return np;
+            }
+        }
+    }
+    if let Some(sp) = read_ipc_media("spotify_now_playing.json", "spotify_cover.jpg", "sp", "AuraSpotify", "auraspotify") {
+        if sp.is_playing {
+            return sp;
+        }
+    }
+    if let Some(ytm) = read_ipc_media("ytm_now_playing.json", "ytm_cover.jpg", "ytm", "AuraMusic", "auramusic") {
+        if ytm.is_playing {
+            return ytm;
         }
     }
     NowPlaying::default()
 }
 
+/// Returns live per-source metadata `(spotify_media, ytm_media)` for floating Desktop Album Widgets.
+pub fn get_source_media() -> (NowPlaying, NowPlaying) {
+    let mut sp = read_ipc_media("spotify_now_playing.json", "spotify_cover.jpg", "sp", "AuraSpotify", "auraspotify");
+    let mut ytm = read_ipc_media("ytm_now_playing.json", "ytm_cover.jpg", "ytm", "AuraMusic", "auramusic");
+
+    if sp.is_none() || ytm.is_none() {
+        if let Some(mgr) = get_cached_smtc_manager() {
+            if let Ok(sessions) = mgr.GetSessions() {
+                let count = sessions.Size().unwrap_or(0);
+                for i in 0..count {
+                    let Ok(sess) = sessions.GetAt(i) else { continue };
+                    let raw_id = sess.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
+                    if sp.is_none() && session_matches_source(&raw_id, "spotify") {
+                        if let Some((_, np)) = parse_smtc_session(&sess, Some("sp")) {
+                            sp = Some(np);
+                        }
+                    } else if ytm.is_none() && session_matches_source(&raw_id, "ytm") {
+                        if let Some((_, np)) = parse_smtc_session(&sess, Some("ytm")) {
+                            ytm = Some(np);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (
+        sp.unwrap_or_else(|| NowPlaying {
+            source_app: "AuraSpotify".to_string(),
+            title: "AuraSpotify".to_string(),
+            artist: "Abre AuraSpotify para escuchar".to_string(),
+            ..NowPlaying::default()
+        }),
+        ytm.unwrap_or_else(|| NowPlaying {
+            source_app: "AuraMusic".to_string(),
+            title: "AuraMusic".to_string(),
+            artist: "Abre AuraMusic para escuchar".to_string(),
+            ..NowPlaying::default()
+        }),
+    )
+}
+
+pub fn media_control_target(source: &str, cmd: &str) {
+    let (ipc_file, exe_name, exe_stem) = if source == "spotify" {
+        ("spotify_cmd.txt", "AuraSpotify.exe", "auraspotify")
+    } else {
+        ("ytm_cmd.txt", "AuraMusic.exe", "auramusic")
+    };
+    if cmd == "focus" {
+        if is_process_running(exe_stem) {
+            let _ = std::fs::write(aura_ipc_dir().join(ipc_file), "focus\n");
+        } else {
+            let _ = launch_aura_app(exe_name, None);
+        }
+        return;
+    }
+    if is_process_running(exe_stem) {
+        let _ = std::fs::write(aura_ipc_dir().join(ipc_file), format!("{cmd}\n"));
+        return;
+    }
+    let src_owned = source.to_string();
+    let cmd_owned = cmd.to_string();
+    std::thread::spawn(move || {
+        let _ = std::panic::catch_unwind(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let Some(mgr) = await_winrt_bounded(GlobalSystemMediaTransportControlsSessionManager::RequestAsync(), 220) else {
+                return;
+            };
+            let Ok(sessions) = mgr.GetSessions() else { return };
+            let count = sessions.Size().unwrap_or(0);
+            for i in 0..count {
+                let Ok(sess) = sessions.GetAt(i) else { continue };
+                let raw_id = sess.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
+                if !session_matches_source(&raw_id, &src_owned) {
+                    continue;
+                }
+                match cmd_owned.as_str() {
+                    "play_pause" => {
+                        let _ = await_winrt_bounded(sess.TryTogglePlayPauseAsync(), 220);
+                    }
+                    "next" => {
+                        let _ = await_winrt_bounded(sess.TrySkipNextAsync(), 220);
+                    }
+                    "prev" => {
+                        let _ = await_winrt_bounded(sess.TrySkipPreviousAsync(), 220);
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        });
+    });
+}
+
+pub fn media_seek_target(source: &str, frac: f32) {
+    let frac = frac.clamp(0.0, 1.0) as f64;
+    let (ipc_file, exe_stem) = if source == "spotify" {
+        ("spotify_cmd.txt", "auraspotify")
+    } else {
+        ("ytm_cmd.txt", "auramusic")
+    };
+    if is_process_running(exe_stem) {
+        let _ = std::fs::write(aura_ipc_dir().join(ipc_file), format!("seek:{frac:.4}\n"));
+        return;
+    }
+    let src_owned = source.to_string();
+    std::thread::spawn(move || {
+        let _ = std::panic::catch_unwind(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let Some(mgr) = await_winrt_bounded(GlobalSystemMediaTransportControlsSessionManager::RequestAsync(), 220) else {
+                return;
+            };
+            let Ok(sessions) = mgr.GetSessions() else { return };
+            let count = sessions.Size().unwrap_or(0);
+            for i in 0..count {
+                let Ok(sess) = sessions.GetAt(i) else { continue };
+                let raw_id = sess.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
+                if session_matches_source(&raw_id, &src_owned) {
+                    if let Ok(tl) = sess.GetTimelineProperties() {
+                        let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
+                        let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
+                        if end > start {
+                            let target = start + (((end - start) as f64) * frac).round() as i64;
+                            let _ = await_winrt_bounded(sess.TryChangePlaybackPositionAsync(target), 220);
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+    });
+}
+
 fn friendly_smtc_source(raw: &str) -> String {
     let low = raw.to_lowercase();
+    if low.contains("auraspotify") { return "AuraSpotify".to_string(); }
     if low.contains("spotify") { return "Spotify".to_string(); }
+    if low.contains("auramusic") || low.contains("ytm") { return "AuraMusic".to_string(); }
     if low.contains("msedge") || low.contains("edge") { return "Microsoft Edge".to_string(); }
     if low.contains("chrome") { return "Google Chrome".to_string(); }
     if low.contains("firefox") { return "Firefox".to_string(); }

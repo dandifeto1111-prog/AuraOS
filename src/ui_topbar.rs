@@ -172,20 +172,20 @@ pub fn render_topbar(ctx: &mut DrawCtx<'_>, state: &AppState, width: f32, hits: 
         });
     }
 
-    // ==================== RIGHT CLUSTER (Compute width first so Center Clock NEVER overlaps!) ====================
+    // ==================== RIGHT CLUSTER (Compute width first so Center Island NEVER overlaps!) ====================
     let has_bat = state.battery_status.is_some();
     let has_tasks = width >= 1400.0;
     let right_margin = if is_float { 16.0 } else { 10.0 };
     let right_cluster_total = right_margin
         + 26.0 * 3.0 // power, cfg, search
+        + 28.0       // notification bell pill
         + if has_bat { 64.0 } else { 0.0 }
         + (8.0 + 132.0) // sys tray
         + (8.0 + 78.0)  // media
-        + if has_tasks { 8.0 + 104.0 } else { 0.0 }
-        + (10.0 + 246.0); // 5-mode switcher (PC | Dev | Gamer | Studio | Fondos)
+        + if has_tasks { 8.0 + 104.0 } else { 0.0 };
     let right_start_x = width - right_cluster_total;
 
-    // ==================== CENTER CLUSTER (Clock + Weather + Pomodoro -> AuraCalendar!) ====================
+    // ==================== CENTER DYNAMIC ISLAND (Clock + Mac Mode Wheel Pill!) ====================
     let clock_str = format_top_clock();
     let pomo_suffix = if state.pomodoro_active {
         format!(" · {:02}:{:02}", state.pomodoro_secs_left / 60, state.pomodoro_secs_left % 60)
@@ -193,25 +193,32 @@ pub fn render_topbar(ctx: &mut DrawCtx<'_>, state: &AppState, width: f32, hits: 
         String::new()
     };
     let left_end_x = lx + if state.pending_update.is_some() { 94.0 } else { 86.0 };
-    let avail_mid = (right_start_x - left_end_x - 16.0).max(160.0);
-    let center_str = if avail_mid >= 325.0 && state.weather.loaded && !state.weather.city.is_empty() {
+    let (mode_lbl, _mode_sub, mode_icon, (mr, mg, mb)) = crate::ui_mode_wheel::mode_meta(state.mode);
+    let mode_col = theme::rgb(mr, mg, mb);
+    let island_w = 108.0f32;
+    let island_gap = 8.0f32;
+    let avail_mid = (right_start_x - left_end_x - 16.0).max(260.0);
+    let avail_clock = (avail_mid - island_w - island_gap).max(140.0);
+    let center_str = if avail_clock >= 325.0 && state.weather.loaded && !state.weather.city.is_empty() {
         format!("{} · {}°C {}{}", clock_str, state.weather.temp_c, state.weather.city, pomo_suffix)
-    } else if avail_mid >= 230.0 && state.weather.loaded {
+    } else if avail_clock >= 230.0 && state.weather.loaded {
         format!("{} · {}°C{}", clock_str, state.weather.temp_c, pomo_suffix)
     } else {
         format!("{}{}", clock_str, pomo_suffix)
     };
-    let desired_cw = (center_str.chars().count() as f32 * 7.2 + 26.0).clamp(160.0, 340.0);
-    let cw = desired_cw.min(avail_mid);
-    let ideal_cx = (width - cw) * 0.5;
-    let cx = ideal_cx.clamp(left_end_x + 8.0, (right_start_x - cw - 8.0).max(left_end_x + 8.0));
-    let center_rect = Rect::new(cx, 4.0, cw, 26.0);
+    let desired_cw = (center_str.chars().count() as f32 * 7.2 + 24.0).clamp(140.0, 320.0);
+    let cw = desired_cw.min(avail_clock);
+    let group_w = cw + island_gap + island_w;
+    let ideal_gx = (width - group_w) * 0.5;
+    let gx = ideal_gx.clamp(left_end_x + 8.0, (right_start_x - group_w - 8.0).max(left_end_x + 8.0));
+
+    let center_rect = Rect::new(gx, 4.0, cw, 26.0);
     if state.calendar_open {
-        ctx.fill_card(center_rect, 11.0, p.accent_tint, p.accent_border);
+        ctx.fill_card(center_rect, 13.0, p.accent_tint, p.accent_border);
     } else if state.hovered_id.as_deref() == Some("top_clock") {
-        ctx.fill_rrect(center_rect, 11.0, p.elevated);
+        ctx.fill_rrect(center_rect, 13.0, p.elevated);
     } else if !is_rect {
-        ctx.fill_card(center_rect, 11.0, theme::with_alpha(p.pill_subtle, 0.72), p.border);
+        ctx.fill_card(center_rect, 13.0, theme::with_alpha(p.pill_subtle, 0.72), p.border);
     }
     ctx.draw_text_center(&center_str, center_rect, TextStyle::Body12Semi, p.text_primary);
     hits.push(HitRegion {
@@ -220,6 +227,40 @@ pub fn render_topbar(ctx: &mut DrawCtx<'_>, state: &AppState, width: f32, hits: 
         action: Action::ToggleCalendar,
         right_action: Some(Action::ToggleOverview),
         tooltip: Some("Calendario Mensual y Temporizador Pomodoro".into()),
+        slider: None,
+    });
+
+    // Mac-style Floating Dynamic Island Pill for the Radial Mode Wheel
+    let island_r = Rect::new(gx + cw + island_gap, 4.0, island_w, 26.0);
+    let island_hov = state.hovered_id.as_deref() == Some("top_mode_island");
+    let island_bg = if state.mode_wheel_open {
+        theme::rgba(14, 16, 26, 0.98)
+    } else if island_hov {
+        theme::rgba(22, 24, 38, 0.96)
+    } else {
+        theme::rgba(11, 13, 21, 0.92)
+    };
+    let island_border = if state.mode_wheel_open || island_hov {
+        theme::with_alpha(mode_col, 0.90)
+    } else {
+        theme::with_alpha(mode_col, 0.42)
+    };
+    ctx.fill_card(island_r, 13.0, island_bg, island_border);
+    ctx.fill_circle(island_r.x + 12.0, 17.0, 3.6, mode_col);
+    ctx.draw_vector_icon(mode_icon, island_r.x + 25.0, 17.0, 11.5, theme::CRISP_WHITE);
+    ctx.draw_text(
+        mode_lbl,
+        Rect::new(island_r.x + 35.0, 4.0, 52.0, 26.0),
+        TextStyle::Small10Bold,
+        theme::CRISP_WHITE,
+    );
+    ctx.draw_vector_icon(VectorIcon::ChevronDown, island_r.x + island_w - 13.0, 17.0, 8.5, p.text_secondary);
+    hits.push(HitRegion {
+        id: "top_mode_island".into(),
+        rect: island_r,
+        action: Action::ToggleModeWheel,
+        right_action: Some(Action::ToggleOverview),
+        tooltip: Some("Isla de Modos (Rueda Radial: PC · Dev · Gamer · Studio · Fondos)  (Alt+M)".into()),
         slider: None,
     });
 
@@ -278,6 +319,42 @@ pub fn render_topbar(ctx: &mut DrawCtx<'_>, state: &AppState, width: f32, hits: 
         action: Action::ToggleOverview,
         right_action: None,
         tooltip: Some("Buscador instantáneo (Alt+Space)".into()),
+        slider: None,
+    });
+
+    // 3b. Notification Bell + DND Indicator Pill
+    rx -= 28.0;
+    let bell_rect = Rect::new(rx, 5.0, 26.0, 24.0);
+    let bell_hov = state.hovered_id.as_deref() == Some("top_notify");
+    if state.notify_panel_open {
+        ctx.fill_card(bell_rect, 11.0, p.accent_tint, p.accent_border);
+    } else if bell_hov {
+        ctx.fill_rrect(bell_rect, 11.0, p.elevated);
+    }
+    let unread_cnt = state.notify_history.iter().filter(|n| !n.read).count();
+    let bell_col = if state.settings.aura_notify_dnd {
+        theme::AMBER
+    } else if state.notify_panel_open || unread_cnt > 0 {
+        p.accent_light
+    } else {
+        p.text_secondary
+    };
+    ctx.draw_vector_icon(VectorIcon::Bell, bell_rect.x + 13.0, bell_rect.y + 12.0, 12.0, bell_col);
+    if state.settings.aura_notify_dnd {
+        ctx.fill_circle(bell_rect.x + 20.0, bell_rect.y + 7.5, 2.8, theme::AMBER);
+    } else if unread_cnt > 0 {
+        ctx.fill_circle(bell_rect.x + 20.0, bell_rect.y + 7.5, 2.8, theme::CORAL);
+    }
+    hits.push(HitRegion {
+        id: "top_notify".into(),
+        rect: bell_rect,
+        action: Action::ToggleNotifyPanel,
+        right_action: Some(Action::ToggleDndMode),
+        tooltip: Some(if state.settings.aura_notify_dnd {
+            "Notificaciones (No Molestar ON · Clic derecho para activar)".into()
+        } else {
+            "Centro de Notificaciones Aura (Clic derecho: No Molestar)".into()
+        }),
         slider: None,
     });
 
@@ -439,47 +516,6 @@ pub fn render_topbar(ctx: &mut DrawCtx<'_>, state: &AppState, width: f32, hits: 
             action: Action::LaunchAuraTasks,
             right_action: None,
             tooltip: Some("Abrir AuraTasks · Administrador de Tareas (Ctrl+Shift+Esc)".into()),
-            slider: None,
-        });
-    }
-
-    // 8. 5-Mode Segmented Switcher (PC | Dev | Gamer | Studio | Fondos)
-    rx -= 10.0;
-    let mode_w = 246.0;
-    rx -= mode_w;
-    let mode_box = Rect::new(rx, 5.0, mode_w, 24.0);
-    ctx.fill_card(mode_box, 11.0, p.pill_subtle, p.border);
-
-    let seg_w = (mode_w - 6.0) / 5.0;
-    let pill_x = rx + 3.0 + state.overview_tab_pill_x.value.clamp(0.0, 4.0) * seg_w;
-    ctx.fill_rrect(
-        Rect::new(pill_x, 7.0, seg_w, 20.0),
-        9.0,
-        if state.overview_open { p.accent } else { p.elevated_hover },
-    );
-
-    let modes = [
-        ("top_mode_pc", "PC", ShellMode::PC),
-        ("top_mode_dev", "Dev", ShellMode::Dev),
-        ("top_mode_gamer", "Gamer", ShellMode::Gamer),
-        ("top_mode_creative", "Studio", ShellMode::Creative),
-        ("top_mode_studio", "Fondos", ShellMode::Studio),
-    ];
-    for (i, (id, lbl, m)) in modes.into_iter().enumerate() {
-        let mr = Rect::new(rx + 3.0 + i as f32 * seg_w, 6.0, seg_w, 22.0);
-        let active = state.mode == m;
-        ctx.draw_text_center(
-            lbl,
-            mr,
-            if active { TextStyle::Small10Bold } else { TextStyle::Small10Med },
-            if active { p.text_primary } else { p.text_secondary },
-        );
-        hits.push(HitRegion {
-            id: id.into(),
-            rect: mr,
-            action: Action::ClickModeTab(m),
-            right_action: None,
-            tooltip: Some(format!("Cambiar a vista {}", lbl)),
             slider: None,
         });
     }

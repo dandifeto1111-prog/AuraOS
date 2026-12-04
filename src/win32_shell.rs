@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, MAX_PATH, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -34,20 +34,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellLinkW, SHAppBarMessage,
-    ShellExecuteW, ShellLink, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
-    ABM_SETSTATE, ABS_AUTOHIDE, ABE_TOP, APPBARDATA, FOS_FILEMUSTEXIST, FOS_NOCHANGEDIR,
-    FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH,
+    SHQueryUserNotificationState, ShellExecuteW, ShellLink, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS,
+    ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, ABS_AUTOHIDE, ABE_TOP, APPBARDATA, FOS_FILEMUSTEXIST,
+    FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SIGDN_FILESYSPATH,
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
-    SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_INPUTLANGCHANGEREQUEST,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    IsZoomed, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    HWND_BOTTOM, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SPIF_SENDCHANGE, SPI_SETWORKAREA,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL, WM_INPUTLANGCHANGEREQUEST, WS_CAPTION, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 
 static REGISTERED_APPBAR: AtomicIsize = AtomicIsize::new(0);
@@ -65,6 +67,17 @@ pub fn from_wide(buf: &[u16]) -> String {
 
 pub fn screen_size() -> (i32, i32) {
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+
+/// Returns `true` while AuraLock is visible so AuraShell never triggers bypass hotkeys behind it.
+pub fn is_aura_lock_active() -> bool {
+    unsafe {
+        let cls = to_wide("AuraLock_GPU_v43_Wnd");
+        if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+            return !hwnd.is_invalid() && IsWindowVisible(hwnd).as_bool();
+        }
+    }
+    false
 }
 
 pub fn cursor_pos() -> (i32, i32) {
@@ -365,6 +378,7 @@ pub fn enforce_taskbar_suppressed() {
 pub fn restore_windows_safely() {
     apply_display_gamma(100, false);
     set_keep_awake(false);
+    crate::notifications::restore_windows_toast_sound();
     crate::window_styler::restore_all_styled_windows();
     unregister_top_appbar();
     set_taskbar_visibility(true);
@@ -746,6 +760,14 @@ pub fn is_desktop_or_shell_window(hwnd: HWND) -> bool {
                         | "AuraWidgetMusic"
                         | "AuraWidgetWeather"
                         | "AuraWidgetMonitor"
+                        | "AuraWidgetSpotify"
+                        | "AuraWidgetYtm"
+                        | "AuraNotify"
+                        | "AuraCalendar"
+                        | "AuraClipboard"
+                        | "AuraDockMenu"
+                        | "AuraModeWheel"
+                        | "AuraOSD"
                 )
             {
                 return true;
@@ -783,45 +805,111 @@ pub fn is_desktop_or_shell_window(hwnd: HWND) -> bool {
     false
 }
 
+/// Returns true if a zoomed (maximized) window has standard/frameless desktop chrome (`WS_CAPTION` or `WS_THICKFRAME`),
+/// so Bloom's full work area `(0,0,sw,sh)` never misclassifies normal maximized apps as true fullscreen.
+#[inline]
+pub fn is_maximized_desktop_window_style(is_zoomed: bool, style: u32) -> bool {
+    is_zoomed && ((style & WS_CAPTION.0) == WS_CAPTION.0 || (style & WS_THICKFRAME.0) != 0)
+}
+
+unsafe fn window_covers_primary_monitor(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return false;
+    }
+    if is_desktop_or_shell_window(hwnd) {
+        return false;
+    }
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    if is_maximized_desktop_window_style(IsZoomed(hwnd).as_bool(), style) {
+        return false;
+    }
+    let mut cloaked: i32 = 0;
+    let _ = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut i32 as *mut _,
+        std::mem::size_of::<i32>() as u32,
+    );
+    if cloaked != 0 {
+        return false;
+    }
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    if (ex & WS_EX_TOOLWINDOW.0 as i32) != 0 {
+        return false;
+    }
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(mon, &mut mi).as_bool() || (mi.dwFlags & 1) == 0 {
+        return false;
+    }
+    let m = mi.rcMonitor;
+    let covers = |r: &RECT| {
+        r.left <= m.left + 4
+            && r.top <= m.top + 4
+            && r.right >= m.right - 4
+            && r.bottom >= m.bottom - 4
+    };
+
+    let mut r = RECT::default();
+    if GetWindowRect(hwnd, &mut r).is_ok() && covers(&r) {
+        return true;
+    }
+    let mut ext = RECT::default();
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut ext as *mut RECT as *mut _,
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok()
+        && covers(&ext)
+    {
+        return true;
+    }
+    false
+}
+
 pub fn is_fullscreen_app_active() -> bool {
     unsafe {
         let fg = GetForegroundWindow();
-        if is_desktop_or_shell_window(fg) {
+        if fg.is_invalid() {
             return false;
         }
-        let mut cloaked: i32 = 0;
-        let _ = DwmGetWindowAttribute(
-            fg,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut i32 as *mut _,
-            std::mem::size_of::<i32>() as u32,
-        );
-        if cloaked != 0 {
+        let root = GetAncestor(fg, GA_ROOT);
+        let root = if root.is_invalid() { fg } else { root };
+        if is_desktop_or_shell_window(fg) || is_desktop_or_shell_window(root) {
             return false;
         }
-        let ex = GetWindowLongW(fg, GWL_EXSTYLE);
-        if (ex & WS_EX_TOOLWINDOW.0 as i32) != 0 {
-            return false;
+
+        if window_covers_primary_monitor(root) || (root != fg && window_covers_primary_monitor(fg)) {
+            return true;
         }
-        let mut r = RECT::default();
-        if GetWindowRect(fg, &mut r).is_err() {
-            return false;
+
+        // Handle HTML5 / player popups owned by a fullscreen primary-monitor parent window
+        if let Ok(owner) = GetWindow(root, GW_OWNER) {
+            if !owner.is_invalid() && window_covers_primary_monitor(owner) {
+                return true;
+            }
         }
-        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
-            return false;
+
+        // Catch true exclusive D3D / Presentation fullscreen on the primary monitor (never QUNS_BUSY!)
+        if let Ok(quns) = SHQueryUserNotificationState() {
+            if quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE {
+                let mon = MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(mon, &mut mi).as_bool() && (mi.dwFlags & 1) != 0 {
+                    return true;
+                }
+            }
         }
-        // Multi-monitor fix: ONLY hide Primary Monitor AuraTopBar/AuraDock when the fullscreen app
-        // is actually on the PRIMARY monitor (MONITORINFOF_PRIMARY = 1)!
-        if (mi.dwFlags & 1) == 0 {
-            return false;
-        }
-        let m = mi.rcMonitor;
-        r.left <= m.left + 1 && r.top <= m.top + 1 && r.right >= m.right - 1 && r.bottom >= m.bottom - 1
+
+        false
     }
 }
 
@@ -1164,6 +1252,15 @@ pub fn launch_target(target: &str, args: &str) {
     if target_s.is_empty() {
         return;
     }
+    if let Some(pkg) = target_s.strip_prefix("aura-apk://") {
+        let pkg = pkg.trim().trim_matches('"');
+        if !pkg.is_empty() {
+            if let Some(apk_exe) = resolve_aura_app_path("AuraAPK.exe") {
+                launch_target(&apk_exe.to_string_lossy(), &format!("--launch \"{}\"", pkg));
+            }
+        }
+        return;
+    }
     let args_s = args.to_string();
 
     // Fast path for plain local .exe with no arguments (instant spawn, 0 ShellExecute modal risk!)
@@ -1303,6 +1400,35 @@ fn cleanup_stale_auralock_if_hidden() {
             }
         }
         let _ = windows::Win32::Foundation::CloseHandle(snap);
+    }
+}
+
+pub fn is_process_running(target_stem: &str) -> bool {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    let needle = target_stem.to_lowercase();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = false;
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                let exe = from_wide(&pe.szExeFile).to_lowercase();
+                if exe.starts_with(&needle) {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snap);
+        found
     }
 }
 
@@ -1447,6 +1573,40 @@ pub fn resolve_shortcut_target(lnk_path: &str) -> Option<String> {
         } else {
             None
         }
+    }
+}
+
+/// Creates a native Windows `.lnk` shortcut via COM `IShellLinkW` + `IPersistFile`.
+pub fn create_shortcut(
+    lnk_path: &str,
+    target_exe: &str,
+    args: &str,
+    work_dir: &str,
+    icon_path: &str,
+    description: &str,
+) -> bool {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else {
+            return false;
+        };
+        let Ok(persist) = windows::core::Interface::cast::<IPersistFile>(&link) else {
+            return false;
+        };
+        let _ = link.SetPath(PCWSTR(to_wide(target_exe).as_ptr()));
+        if !args.is_empty() {
+            let _ = link.SetArguments(PCWSTR(to_wide(args).as_ptr()));
+        }
+        if !work_dir.is_empty() {
+            let _ = link.SetWorkingDirectory(PCWSTR(to_wide(work_dir).as_ptr()));
+        }
+        if !icon_path.is_empty() {
+            let _ = link.SetIconLocation(PCWSTR(to_wide(icon_path).as_ptr()), 0);
+        }
+        if !description.is_empty() {
+            let _ = link.SetDescription(PCWSTR(to_wide(description).as_ptr()));
+        }
+        persist.Save(PCWSTR(to_wide(lnk_path).as_ptr()), true).is_ok()
     }
 }
 
@@ -2406,5 +2566,28 @@ pub fn control_service_elevated(svc_name: &str, stop: bool) -> bool {
         }
         windows::Win32::System::Com::CoUninitialize();
         code == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_or_invalid_hwnd_is_treated_as_desktop_and_never_fullscreen() {
+        let null_hw = HWND::default();
+        assert!(is_desktop_or_shell_window(null_hw));
+        unsafe {
+            assert!(!window_covers_primary_monitor(null_hw));
+        }
+    }
+
+    #[test]
+    fn maximized_desktop_windows_not_treated_as_fullscreen() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_OVERLAPPEDWINDOW, WS_POPUP};
+        assert!(is_maximized_desktop_window_style(true, WS_OVERLAPPEDWINDOW.0));
+        assert!(is_maximized_desktop_window_style(true, WS_POPUP.0 | WS_THICKFRAME.0));
+        assert!(!is_maximized_desktop_window_style(true, WS_POPUP.0));
+        assert!(!is_maximized_desktop_window_style(false, WS_OVERLAPPEDWINDOW.0));
     }
 }

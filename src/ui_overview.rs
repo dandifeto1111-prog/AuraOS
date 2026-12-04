@@ -1011,25 +1011,27 @@ fn render_creative_studio_bento(ctx: &mut DrawCtx<'_>, state: &AppState, area: R
         slider: None,
     });
 
-    // --- BOTTOM QUICK CREATIVE TOOLS STRIP ---
+    // --- BOTTOM QUICK CREATIVE & MEDIA SUITE STRIP ---
     let strip_y = main_y + main_h + gap;
     let tools = [
-        ("studio_tool_pdf", "AuraPDF Studio", "Lector & editor PDF nativo", VectorIcon::FileText, theme::CORAL, Action::LaunchAuraPdf),
-        ("studio_tool_shot", "AuraShot OCR", "Capturas y texto instantáneo", VectorIcon::Sparkle, p.accent_light, Action::LaunchAuraShot),
-        ("studio_tool_player", "AuraPlayer", "Video y audio sin bloatware", VectorIcon::Play, theme::BLUE, Action::LaunchAuraApp("AuraPlayer.exe")),
-        ("studio_tool_notes", "AuraNotes", "Notas, guiones y código", VectorIcon::Code, theme::EMERALD, Action::LaunchAuraApp("AuraNotes.exe")),
+        ("studio_tool_spotify", "AuraSpotify", "Spotify nativo + Spicetify", VectorIcon::MusicNote, theme::EMERALD, Action::LaunchAuraApp("AuraSpotify.exe")),
+        ("studio_tool_music", "AuraMusic", "YouTube Music + letras", VectorIcon::MusicNote, theme::CORAL, Action::LaunchAuraApp("AuraMusic.exe")),
+        ("studio_tool_tube", "AuraTube", "YouTube ligero + PiP", VectorIcon::Play, theme::BLUE, Action::LaunchAuraApp("AuraTube.exe")),
+        ("studio_tool_pdf", "AuraPDF Studio", "Lector & editor PDF", VectorIcon::FileText, theme::AMBER, Action::LaunchAuraPdf),
+        ("studio_tool_notes", "AuraNotes", "Notas y código rápido", VectorIcon::Code, theme::EMERALD, Action::LaunchAuraApp("AuraNotes.exe")),
     ];
-    let tw = (area.w - gap * 3.0) / 4.0;
+    let t_gap = 10.0f32;
+    let tw = (area.w - t_gap * 4.0) / 5.0;
     for (ti, (id, title, sub, icon, accent, act)) in tools.into_iter().enumerate() {
-        let tr = Rect::new(area.x + ti as f32 * (tw + gap), strip_y, tw, 76.0);
+        let tr = Rect::new(area.x + ti as f32 * (tw + t_gap), strip_y, tw, 76.0);
         let thov = state.hovered_id.as_deref() == Some(id);
         ctx.fill_card(tr, 18.0, if thov { p.elevated } else { p.card_bg }, if thov { p.accent_border } else { p.border });
-        let tib = Rect::new(tr.x + 14.0, tr.y + 18.0, 40.0, 40.0);
-        ctx.fill_rrect(tib, 12.0, theme::with_alpha(accent, 0.16));
-        ctx.draw_vector_icon(icon, tib.x + 20.0, tib.y + 20.0, 17.0, accent);
-        ctx.draw_text(title, Rect::new(tr.x + 64.0, tr.y + 17.0, tr.w - 86.0, 20.0), TextStyle::Body12Semi, p.text_primary);
-        ctx.draw_text(sub, Rect::new(tr.x + 64.0, tr.y + 39.0, tr.w - 86.0, 16.0), TextStyle::Small9Reg, p.text_tertiary);
-        ctx.draw_vector_icon(VectorIcon::External, tr.x + tr.w - 22.0, tr.y + 38.0, 11.0, if thov { p.text_primary } else { p.text_tertiary });
+        let tib = Rect::new(tr.x + 12.0, tr.y + 19.0, 38.0, 38.0);
+        ctx.fill_rrect(tib, 11.0, theme::with_alpha(accent, 0.16));
+        ctx.draw_vector_icon(icon, tib.x + 19.0, tib.y + 19.0, 16.0, accent);
+        ctx.draw_text(title, Rect::new(tr.x + 56.0, tr.y + 17.0, (tr.w - 74.0).max(60.0), 20.0), TextStyle::Body12Semi, p.text_primary);
+        ctx.draw_text(sub, Rect::new(tr.x + 56.0, tr.y + 39.0, (tr.w - 74.0).max(60.0), 16.0), TextStyle::Small9Reg, p.text_tertiary);
+        ctx.draw_vector_icon(VectorIcon::External, tr.x + tr.w - 18.0, tr.y + 38.0, 10.0, if thov { p.text_primary } else { p.text_tertiary });
         hits.push(HitRegion {
             id: id.into(),
             rect: tr,
@@ -1058,39 +1060,41 @@ fn render_studio_bento(ctx: &mut DrawCtx<'_>, state: &AppState, area: Rect, hits
 
     let specs = [
         (WidgetKind::Music, "Reproductor Musical", "Onda animada 60 FPS + SMTC", VectorIcon::MusicNote, theme::accent()),
+        (WidgetKind::SpotifyAlbum, "Álbum Spotify", "Portada flotante AuraSpotify", VectorIcon::MusicNote, theme::EMERALD),
+        (WidgetKind::YtmAlbum, "Álbum YouTube Music", "Portada flotante AuraMusic", VectorIcon::MusicNote, theme::CORAL),
         (WidgetKind::Clock, "Reloj y Fecha", "Tipografía ligera + Clima", VectorIcon::Sun, theme::BLUE),
         (WidgetKind::Weather, "Clima en Vivo", "Tarjeta violeta con humedad", VectorIcon::Cloud, theme::AMBER),
         (WidgetKind::Monitor, "Monitor PC", "Gráfica CPU + Barra RAM", VectorIcon::Code, theme::EMERALD),
     ];
 
-    let mut wy = wg_card.y + 62.0;
+    let mut wy = wg_card.y + 56.0;
     for (idx, (kind, title, sub, icon, accent)) in specs.into_iter().enumerate() {
         let cfg = state.widgets.get(kind);
         let enabled = cfg.map(|c| c.enabled).unwrap_or(false);
         let tier = cfg.map(|c| c.size_tier).unwrap_or(1);
-        let row_h = if enabled { 90.0 } else { 60.0 };
+        let row_h = if enabled { 72.0 } else { 46.0 };
         let rr = Rect::new(wg_card.x + 14.0, wy, left_w - 28.0, row_h);
         ctx.fill_card(
             rr,
-            15.0,
+            13.0,
             if enabled { theme::ELEVATED } else { theme::SURFACE },
             if enabled { theme::accent_border() } else { theme::BORDER },
         );
 
-        let ib = Rect::new(rr.x + 12.0, rr.y + 14.0, 32.0, 32.0);
-        ctx.fill_rrect(ib, 10.0, if enabled { accent } else { theme::CARD_BG });
-        ctx.draw_vector_icon(icon, ib.x + 16.0, ib.y + 16.0, 14.0, if enabled { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY });
+        let ib = Rect::new(rr.x + 10.0, rr.y + 8.0, 30.0, 30.0);
+        ctx.fill_rrect(ib, 9.0, if enabled { accent } else { theme::CARD_BG });
+        ctx.draw_vector_icon(icon, ib.x + 15.0, ib.y + 15.0, 13.0, if enabled { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY });
 
-        ctx.draw_text(title, Rect::new(rr.x + 52.0, rr.y + 12.0, rr.w - 110.0, 18.0), TextStyle::Body12Semi, theme::TEXT_PRIMARY);
-        ctx.draw_text(sub, Rect::new(rr.x + 52.0, rr.y + 31.0, rr.w - 110.0, 15.0), TextStyle::Small9Reg, theme::TEXT_TERTIARY);
+        ctx.draw_text(title, Rect::new(rr.x + 48.0, rr.y + 7.0, rr.w - 104.0, 17.0), TextStyle::Body12Semi, theme::TEXT_PRIMARY);
+        ctx.draw_text(sub, Rect::new(rr.x + 48.0, rr.y + 24.0, rr.w - 104.0, 14.0), TextStyle::Small9Reg, theme::TEXT_TERTIARY);
 
         // Toggle switch pill
-        let sw = Rect::new(rr.x + rr.w - 50.0, rr.y + 19.0, 38.0, 22.0);
-        ctx.fill_rrect(sw, 11.0, if enabled { theme::accent() } else { theme::CARD_BG });
-        ctx.fill_circle(if enabled { sw.x + 27.0 } else { sw.x + 11.0 }, sw.y + 11.0, 7.5, theme::CRISP_WHITE);
+        let sw = Rect::new(rr.x + rr.w - 48.0, rr.y + 13.0, 36.0, 20.0);
+        ctx.fill_rrect(sw, 10.0, if enabled { theme::accent() } else { theme::CARD_BG });
+        ctx.fill_circle(if enabled { sw.x + 26.0 } else { sw.x + 10.0 }, sw.y + 10.0, 7.0, theme::CRISP_WHITE);
         hits.push(HitRegion {
             id: format!("st_wg_tog_{}", idx),
-            rect: Rect::new(rr.x, rr.y, rr.w, 56.0),
+            rect: Rect::new(rr.x, rr.y, rr.w, 46.0),
             action: Action::ToggleWidget(kind),
             right_action: None,
             tooltip: None,
@@ -1099,13 +1103,13 @@ fn render_studio_bento(ctx: &mut DrawCtx<'_>, state: &AppState, area: Rect, hits
 
         // Inline Size Selector (S / M / L) when active!
         if enabled {
-            ctx.draw_text("Tamaño:", Rect::new(rr.x + 14.0, rr.y + 58.0, 56.0, 22.0), TextStyle::Small9Reg, theme::TEXT_TERTIARY);
+            ctx.draw_text("Tamaño:", Rect::new(rr.x + 12.0, rr.y + 44.0, 54.0, 21.0), TextStyle::Small9Reg, theme::TEXT_TERTIARY);
             let tiers = [("Compacto", 0u8), ("Normal", 1u8), ("Grande", 2u8)];
-            let tw = (rr.w - 86.0) / 3.0;
+            let tw = (rr.w - 82.0) / 3.0;
             for (ti, (tlbl, tv)) in tiers.into_iter().enumerate() {
-                let tr = Rect::new(rr.x + 70.0 + ti as f32 * (tw + 4.0), rr.y + 57.0, tw, 23.0);
+                let tr = Rect::new(rr.x + 66.0 + ti as f32 * (tw + 4.0), rr.y + 44.0, tw, 21.0);
                 let sel = tier == tv;
-                ctx.fill_rrect(tr, 8.0, if sel { theme::accent() } else { theme::CARD_BG });
+                ctx.fill_rrect(tr, 7.0, if sel { theme::accent() } else { theme::CARD_BG });
                 ctx.draw_text_center(tlbl, tr, TextStyle::Small9Reg, if sel { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY });
                 let delta = tv as i8 - tier as i8;
                 if delta != 0 {
@@ -1120,7 +1124,7 @@ fn render_studio_bento(ctx: &mut DrawCtx<'_>, state: &AppState, area: Rect, hits
                 }
             }
         }
-        wy += row_h + 10.0;
+        wy += row_h + 6.0;
     }
 
     let pal = theme::pal();
@@ -1420,15 +1424,17 @@ fn render_search_results(ctx: &mut DrawCtx<'_>, state: &AppState, area: Rect, hi
 fn render_settings_view(ctx: &mut DrawCtx<'_>, state: &AppState, area: Rect, hits: &mut Vec<HitRegion>) {
     let pw = 590.0f32.min(area.w);
     let px = area.x + (area.w - pw) * 0.5;
-    let card = Rect::new(px, area.y + 12.0, pw, 514.0);
+    let card = Rect::new(px, area.y + 8.0, pw, 566.0);
     ctx.fill_card(card, 22.0, theme::SURFACE, theme::BORDER_STRONG);
 
-    ctx.draw_text("Ajustes de AuraOS v3.1 (Rust)", Rect::new(card.x + 24.0, card.y + 18.0, 320.0, 24.0), TextStyle::Title16Semi, theme::TEXT_PRIMARY);
-    ctx.draw_text("100% nativo en Direct2D/DirectComposition · Zero .NET", Rect::new(card.x + 24.0, card.y + 42.0, 380.0, 16.0), TextStyle::Small10Med, theme::TEXT_TERTIARY);
+    ctx.draw_text("Ajustes de AuraOS v6.1 (Rust)", Rect::new(card.x + 24.0, card.y + 16.0, 320.0, 24.0), TextStyle::Title16Semi, theme::TEXT_PRIMARY);
+    ctx.draw_text("100% nativo en Direct2D/DirectComposition · Zero .NET", Rect::new(card.x + 24.0, card.y + 40.0, 380.0, 16.0), TextStyle::Small10Med, theme::TEXT_TERTIARY);
 
     let toggles = [
         ("hide_taskbar", "Ocultar barra clásica de Windows (Ctrl+Alt+W restaura)", state.settings.hide_windows_taskbar),
         ("style_windows_apps", "Estilo AuraOS en apps de Windows (Edge, bordes violeta, oscuro)", state.settings.style_windows_apps),
+        ("aura_notifications", "Notificaciones estilo móvil AuraNotify + Chime suave", state.settings.aura_notifications),
+        ("suppress_win_toasts", "Silenciar sonidos y banners duplicados de Windows", state.settings.aura_suppress_win_toasts),
         ("dock_auto_hide", "Ocultar Dock automáticamente al abrir/maximizar apps", state.settings.dock_auto_hide),
         ("dock_left", "Dock a la izquierda estilo Ubuntu (OFF = Abajo macOS)", !state.settings.dock_position.eq_ignore_ascii_case("Bottom")),
         ("desktop_clock", "Mostrar widgets interactivos en el escritorio (Música, Reloj)", state.settings.show_desktop_widgets),
@@ -1436,16 +1442,16 @@ fn render_settings_view(ctx: &mut DrawCtx<'_>, state: &AppState, area: Rect, hit
         ("auto_boost", "Permitir Game Boost en modo Gamer", state.settings.auto_game_boost),
     ];
 
-    let mut y = card.y + 76.0;
+    let mut y = card.y + 72.0;
     for (key, lbl, on) in toggles {
-        let rr = Rect::new(card.x + 20.0, y, card.w - 40.0, 44.0);
+        let rr = Rect::new(card.x + 20.0, y, card.w - 40.0, 42.0);
         ctx.fill_rrect(rr, 12.0, theme::ELEVATED);
-        ctx.draw_text(lbl, Rect::new(rr.x + 14.0, rr.y, rr.w - 78.0, 44.0), TextStyle::Body11Med, theme::TEXT_PRIMARY);
-        let sw = Rect::new(rr.x + rr.w - 54.0, rr.y + 11.0, 40.0, 22.0);
+        ctx.draw_text(lbl, Rect::new(rr.x + 14.0, rr.y, rr.w - 78.0, 42.0), TextStyle::Body11Med, theme::TEXT_PRIMARY);
+        let sw = Rect::new(rr.x + rr.w - 54.0, rr.y + 10.0, 40.0, 22.0);
         ctx.fill_rrect(sw, 11.0, if on { theme::accent() } else { theme::CARD_BG });
         ctx.fill_circle(if on { sw.x + 29.0 } else { sw.x + 11.0 }, sw.y + 11.0, 8.0, theme::CRISP_WHITE);
         hits.push(HitRegion { id: format!("set_{}", key), rect: rr, action: Action::ToggleSetting(key), right_action: None, tooltip: None, slider: None });
-        y += 51.0;
+        y += 47.0;
     }
 
     let btn_res = Rect::new(card.x + 20.0, y + 10.0, 224.0, 36.0);

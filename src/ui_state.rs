@@ -1,15 +1,57 @@
 //! Shared Application State, True-Toggle Debounce Guard, Hit Regions & Actions (v3.1)
 
+use crate::bloom_agents::AgentAlertState;
 use crate::models::*;
 use crate::motion::{Spring, TooltipGroup, Tween};
 use crate::radios::RadioStates;
 use crate::renderer::Rect;
 use std::time::Instant;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BloomNotchPanel {
+    Music,
+    CommandCenter,
+    Calendar,
+    Devices,
+    AuraHub,
+}
+
+impl BloomNotchPanel {
+    pub const ALL: [BloomNotchPanel; 5] = [
+        BloomNotchPanel::Music,
+        BloomNotchPanel::CommandCenter,
+        BloomNotchPanel::Calendar,
+        BloomNotchPanel::Devices,
+        BloomNotchPanel::AuraHub,
+    ];
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Music => "Música",
+            Self::CommandCenter => "Control",
+            Self::Calendar => "Agenda",
+            Self::Devices => "Dispositivos",
+            Self::AuraHub => "Aura",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     // Top Bar & Global Panels
     ToggleOverview,
+    ToggleModeWheel,
+    SelectWheelMode(ShellMode),
     ClickModeTab(ShellMode),
     LaunchAuraFiles(Option<String>),
     LaunchAuraSettings(Option<String>),
@@ -51,6 +93,8 @@ pub enum Action {
     MediaPlayPause,
     MediaNext,
     MediaSeek(f32),
+    MediaTargetControl(&'static str, &'static str),
+    MediaTargetSeek(&'static str, f32),
     ToggleMasterMute,
     SetMasterVolume(i32),
     SwitchAudioDeviceTab(bool), // false = output, true = mic
@@ -134,6 +178,30 @@ pub enum Action {
     CancelModal,
     FocusModalField(usize), // 0 = name, 1 = url
     ToggleSetting(&'static str),
+
+    // v6.0 AuraNotify Mobile Notifications
+    ToggleNotifyPanel,
+    ToggleDndMode,
+    DismissNotificationBanner(u64),
+    ActivateNotification(u64),
+    ClearAllNotifications,
+    TriggerSampleNotification,
+
+    // v6.1 Native Bloom Shell & Dynamic Island
+    SetUiShellStyle(String),
+    BloomNotchToggleOpen,
+    BloomNotchOpenPanel(BloomNotchPanel),
+    BloomNotchClose,
+    BloomNotchCyclePanel(i8),
+    BloomNotchTriggerDemoAgent,
+    BloomAgentDismiss(String, String),
+    BloomAgentsClear,
+    BloomToggleVolMixer,
+    BloomOpenRecycleBin,
+    BloomOpenKnownFolder(&'static str),
+    BloomToggleEdgeShine,
+    BloomCycleNotchMode,
+    BloomCycleDockMode,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +221,10 @@ pub enum SliderDragKind {
     AppVolume { x: f32, w: f32, pids: Vec<u32> },
     GlassOpacity { x: f32, w: f32 },
     MediaSeek { x: f32, w: f32 },
+    MediaSeekTarget { target: &'static str, x: f32, w: f32 },
+    VerticalMasterVolume { y: f32, h: f32 },
+    VerticalBrightness { y: f32, h: f32 },
+    VerticalAppVolume { y: f32, h: f32, pids: Vec<u32> },
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +266,11 @@ pub struct AppState {
     pub overview_tab_pill_x: Tween, // Smooth 180ms pill morph across PC / Dev / Gamer / Studio
     pub tab_content_anim: Tween,    // Directional 175ms content slide + fade on mode switch
     pub tab_slide_dir: f32,         // +1.0 (entering from right) or -1.0 (entering from left)
+    pub mode_wheel_open: bool,
+    pub mode_wheel_anim: Spring,
+    pub mode_wheel_last_closed: Option<Instant>,
+    pub mode_wheel_hover: Option<usize>,
+    pub mode_wheel_sector_springs: [Spring; 5],
     pub search_query: String,
     pub search_selected: usize,
 
@@ -252,6 +329,15 @@ pub struct AppState {
 
     pub osd_until: Option<Instant>,
 
+    // v6.0 AuraNotify Mobile Banners + Notification History
+    pub active_banners: Vec<crate::notifications::AuraNotification>,
+    pub notify_history: Vec<crate::notifications::AuraNotification>,
+    pub notify_panel_open: bool,
+    pub notify_panel_anim: Tween,
+    pub notify_panel_last_closed: Option<Instant>,
+    pub notify_panel_scroll: f32,
+    pub next_notify_id: u64,
+
     // Animated Music Widget continuous visualizer phase & smooth play energy
     pub music_wave_phase: f32,
     pub music_energy: f32,
@@ -280,6 +366,8 @@ pub struct AppState {
     pub drives: Vec<DriveInfo>,
     pub weather: WeatherInfo,
     pub now_playing: NowPlaying,
+    pub spotify_media: NowPlaying,
+    pub ytm_media: NowPlaying,
     pub master_vol: i32,
     pub master_muted: bool,
     pub output_devices: Vec<AudioDevice>,
@@ -310,6 +398,30 @@ pub struct AppState {
     pub pressed_id: Option<String>,
     pub active_slider: Option<SliderDragKind>,
     pub overview_scroll: f32,
+
+    // v6.1 Native Bloom Dynamic Island, Adaptive Dock & Edge HUD state
+    pub bloom_notch_open: bool,
+    pub bloom_notch_hovered: bool,
+    pub bloom_notch_hidden: bool,
+    pub bloom_notch_panel: BloomNotchPanel,
+    pub bloom_notch_last_closed: Option<Instant>,
+    pub bloom_notch_peek_until: Option<Instant>,
+    pub bloom_notch_w: Spring,
+    pub bloom_notch_h: Spring,
+    pub bloom_notch_r: Spring,
+    pub bloom_notch_y: Spring,
+    pub bloom_notch_panel_t: Spring,
+    pub bloom_viz_bars: [Spring; 5],
+    pub bloom_dock_adaptive_t: Spring,
+    pub bloom_vol_hud_open: bool,
+    pub bloom_vol_hud_until: Option<Instant>,
+    pub bloom_vol_mixer_open: bool,
+    pub bloom_vol_hud_x: Spring,
+    pub bloom_vol_hud_w: Spring,
+    pub bloom_bri_hud_open: bool,
+    pub bloom_bri_hud_until: Option<Instant>,
+    pub bloom_bri_hud_x: Spring,
+    pub bloom_agents: AgentAlertState,
 }
 
 impl AppState {
@@ -348,6 +460,17 @@ impl AppState {
             overview_tab_pill_x: Tween::new(initial_tab_idx),
             tab_content_anim: Tween::new(1.0),
             tab_slide_dir: 1.0,
+            mode_wheel_open: false,
+            mode_wheel_anim: Spring::new(0.0, 380.0, 28.0),
+            mode_wheel_last_closed: None,
+            mode_wheel_hover: None,
+            mode_wheel_sector_springs: [
+                Spring::ui_snappy(0.0),
+                Spring::ui_snappy(0.0),
+                Spring::ui_snappy(0.0),
+                Spring::ui_snappy(0.0),
+                Spring::ui_snappy(0.0),
+            ],
             search_query: String::new(),
             search_selected: 0,
             cc_open: false,
@@ -398,6 +521,13 @@ impl AppState {
             last_clip_seq: crate::ui_clipboard::get_clipboard_seq(),
             clip_target_hwnd: 0,
             osd_until: None,
+            active_banners: Vec::new(),
+            notify_history: Vec::new(),
+            notify_panel_open: false,
+            notify_panel_anim: Tween::new(0.0),
+            notify_panel_last_closed: None,
+            notify_panel_scroll: 0.0,
+            next_notify_id: 1,
             music_wave_phase: 0.0,
             music_energy: 0.0,
             dock_hidden: false,
@@ -419,6 +549,8 @@ impl AppState {
             drives: Vec::new(),
             weather: crate::system::load_cached_weather().unwrap_or_default(),
             now_playing: NowPlaying::default(),
+            spotify_media: NowPlaying::default(),
+            ytm_media: NowPlaying::default(),
             master_vol: 50,
             master_muted: false,
             output_devices: Vec::new(),
@@ -447,6 +579,34 @@ impl AppState {
             pressed_id: None,
             active_slider: None,
             overview_scroll: 0.0,
+            bloom_notch_open: false,
+            bloom_notch_hovered: false,
+            bloom_notch_hidden: false,
+            bloom_notch_panel: BloomNotchPanel::CommandCenter,
+            bloom_notch_last_closed: None,
+            bloom_notch_peek_until: None,
+            bloom_notch_w: Spring::new(232.0, 400.0, 31.0),
+            bloom_notch_h: Spring::new(34.0, 450.0, 29.0),
+            bloom_notch_r: Spring::new(18.0, 620.0, 36.0),
+            bloom_notch_y: Spring::new(0.0, 520.0, 40.0),
+            bloom_notch_panel_t: Spring::new(1.0, 420.0, 30.0),
+            bloom_viz_bars: [
+                Spring::new(0.25, 600.0, 30.0),
+                Spring::new(0.35, 600.0, 30.0),
+                Spring::new(0.45, 600.0, 30.0),
+                Spring::new(0.32, 600.0, 30.0),
+                Spring::new(0.22, 600.0, 30.0),
+            ],
+            bloom_dock_adaptive_t: Spring::new(0.0, 340.0, 32.0),
+            bloom_vol_hud_open: false,
+            bloom_vol_hud_until: None,
+            bloom_vol_mixer_open: false,
+            bloom_vol_hud_x: Spring::new(0.0, 460.0, 34.0),
+            bloom_vol_hud_w: Spring::new(46.0, 420.0, 32.0),
+            bloom_bri_hud_open: false,
+            bloom_bri_hud_until: None,
+            bloom_bri_hud_x: Spring::new(0.0, 460.0, 34.0),
+            bloom_agents: AgentAlertState::default(),
         }
     }
 

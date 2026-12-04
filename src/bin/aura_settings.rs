@@ -19,9 +19,9 @@ use aura_os::gradient_waves;
 use aura_os::holo_mosaic;
 use aura_os::aura_window::{self, SnapZone};
 use aura_os::models::{
-    app_data_dir, hash_lock_pin, load_custom_items, load_settings, load_widgets, save_custom_items,
-    save_settings, save_widgets, AudioAppSession, AudioDevice, CustomEntry, DriveInfo,
-    ShellSettings, WallpaperItem, WidgetKind, WidgetsStore,
+    app_data_dir, hash_lock_pin, load_custom_items, load_settings, load_widgets, now_unix_ms,
+    save_custom_items, save_settings, save_widgets, AudioAppSession, AudioDevice, CustomEntry,
+    DriveInfo, ShellSettings, WallpaperItem, WidgetKind, WidgetsStore,
 };
 use aura_os::radios::{self, RadioStates};
 use aura_os::renderer::{DrawCtx, GpuEngine, Rect, TextStyle, WindowSurface};
@@ -145,6 +145,7 @@ enum SetAct {
     ToggleWinAnimations,
     CleanTempFiles,
     OpenDiskAnalyzer,
+    OpenWinNetplwiz,
     // Display
     SetRefreshHz(u32),
     ToggleWinDarkMode,
@@ -185,6 +186,16 @@ enum SetAct {
     SetThemeScheme(&'static str),
     SetBarStyle(&'static str),
     SetClockStyle(&'static str),
+    SetUiShellStyle(&'static str),
+    SetBloomThemeMode(&'static str),
+    SetBloomThemeColor(&'static str),
+    SetBloomNotchMode(&'static str),
+    SetBloomDockMode(&'static str),
+    SetBloomDockExtras(&'static str),
+    SetBloomStartIcon(&'static str),
+    SetBloomMediaLayout(&'static str),
+    ToggleBloomSetting(&'static str),
+    TriggerBloomDemoAgent,
     ToggleWidget(WidgetKind),
     FocusCityInput,
     SaveWeatherCity,
@@ -224,6 +235,10 @@ enum SliderKind {
     WavesRelief { x: f32, w: f32 },
     HoloSpeed { x: f32, w: f32 },
     HoloSaturation { x: f32, w: f32 },
+    BloomOpacity { x: f32, w: f32 },
+    BloomSaturation { x: f32, w: f32 },
+    BloomBrightness { x: f32, w: f32 },
+    BloomScale { x: f32, w: f32 },
 }
 
 #[derive(Clone)]
@@ -596,6 +611,7 @@ struct SettingsRuntime {
     username: String,
     cpu_cores: usize,
     wm_palette_changed: u32,
+    last_broadcast: Instant,
 }
 
 thread_local! {
@@ -612,6 +628,14 @@ impl SettingsRuntime {
         save_settings(&self.settings);
         save_widgets(&self.widgets);
         win32_shell::notify_shell_settings_changed();
+    }
+
+    fn save_and_broadcast_throttled(&mut self) {
+        if self.last_broadcast.elapsed().as_millis() < 45 {
+            return;
+        }
+        self.last_broadcast = Instant::now();
+        self.save_and_broadcast();
     }
 
     fn register_custom_wallpaper(&mut self, path: &str, is_vid: bool) {
@@ -802,7 +826,7 @@ impl SettingsRuntime {
             SliderKind::GlassOpacity { x, w } => {
                 let frac = ((px - x) / w.max(1.0)).clamp(0.0, 1.0);
                 self.settings.glass_opacity = 0.50 + frac * 0.46;
-                self.save_and_broadcast();
+                self.save_and_broadcast_throttled();
                 self.redraw();
             }
             SliderKind::WavesSpeed { x, w } => {
@@ -829,6 +853,31 @@ impl SettingsRuntime {
                 let frac = ((px - x) / w.max(1.0)).clamp(0.0, 1.0);
                 let v = holo_mosaic::SAT_MIN + frac * (holo_mosaic::SAT_MAX - holo_mosaic::SAT_MIN);
                 self.settings.holo_saturation = (v * 20.0).round() / 20.0;
+                self.redraw();
+            }
+            SliderKind::BloomOpacity { x, w } => {
+                let frac = ((px - x) / w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.bloom_theme_opacity = (0.25 + frac * 0.75).clamp(0.25, 1.0);
+                self.save_and_broadcast_throttled();
+                self.redraw();
+            }
+            SliderKind::BloomSaturation { x, w } => {
+                let frac = ((px - x) / w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.bloom_theme_saturation = frac;
+                self.save_and_broadcast_throttled();
+                self.redraw();
+            }
+            SliderKind::BloomBrightness { x, w } => {
+                let frac = ((px - x) / w.max(1.0)).clamp(0.0, 1.0);
+                self.settings.bloom_theme_brightness = (0.05 + frac * 0.87).clamp(0.05, 0.92);
+                self.save_and_broadcast_throttled();
+                self.redraw();
+            }
+            SliderKind::BloomScale { x, w } => {
+                let frac = ((px - x) / w.max(1.0)).clamp(0.0, 1.0);
+                let v = 0.80 + frac * 0.50;
+                self.settings.bloom_scale = ((v * 20.0).round() / 20.0).clamp(0.80, 1.30);
+                self.save_and_broadcast_throttled();
                 self.redraw();
             }
         }
@@ -899,6 +948,10 @@ impl SettingsRuntime {
             }
             SetAct::OpenDiskAnalyzer => {
                 win32_shell::launch_aurafiles(None);
+            }
+            SetAct::OpenWinNetplwiz => {
+                let _ = std::process::Command::new(r"C:\Windows\System32\netplwiz.exe").spawn();
+                self.show_toast("Abriendo netplwiz (Opciones de inicio de sesión Windows)", true);
             }
             SetAct::SetRefreshHz(hz) => {
                 if apply_refresh_hz(hz) {
@@ -1280,6 +1333,114 @@ impl SettingsRuntime {
                 self.settings.clock_widget_style = style.to_string();
                 self.save_and_broadcast();
                 self.show_toast(format!("Estilo de reloj '{}' aplicado en vivo", style), true);
+            }
+            SetAct::SetUiShellStyle(style) => {
+                self.settings.ui_shell_style = style.to_string();
+                self.save_and_broadcast();
+                self.show_toast(
+                    if style.eq_ignore_ascii_case("Bloom") {
+                        "Interfaz Bloom (Isla Dinámica + Dock) activada en vivo"
+                    } else {
+                        "Interfaz clásica AuraOS (Barra Superior + Dock) activada en vivo"
+                    },
+                    true,
+                );
+            }
+            SetAct::SetBloomThemeMode(m) => {
+                self.settings.bloom_theme_mode = m.to_string();
+                self.save_and_broadcast();
+                self.show_toast(format!("Tema Bloom '{}' aplicado", m), true);
+            }
+            SetAct::SetBloomThemeColor(hex) => {
+                self.settings.bloom_theme_color = hex.to_string();
+                self.settings.bloom_theme_mode = "Custom".to_string();
+                self.save_and_broadcast();
+                self.show_toast(format!("Color Bloom {} aplicado en vivo", hex), true);
+            }
+            SetAct::SetBloomNotchMode(m) => {
+                self.settings.bloom_notch_mode = m.to_string();
+                self.save_and_broadcast();
+                self.show_toast(format!("Modo de Isla Bloom: {}", m), true);
+            }
+            SetAct::SetBloomDockMode(m) => {
+                self.settings.bloom_dock_mode = m.to_string();
+                self.save_and_broadcast();
+                self.show_toast(format!("Modo de Dock Bloom: {}", m), true);
+            }
+            SetAct::SetBloomDockExtras(e) => {
+                self.settings.bloom_dock_extras = e.to_string();
+                self.save_and_broadcast();
+                self.show_toast(format!("Extras de Dock Bloom: {}", e), true);
+            }
+            SetAct::SetBloomStartIcon(ic) => {
+                self.settings.bloom_dock_start_icon = ic.to_string();
+                self.save_and_broadcast();
+                self.show_toast("Icono de Inicio actualizado en el Dock", true);
+            }
+            SetAct::SetBloomMediaLayout(lay) => {
+                self.settings.bloom_media_layout = lay.to_string();
+                self.save_and_broadcast();
+                self.show_toast(format!("Reproductor Bloom '{}' aplicado", lay), true);
+            }
+            SetAct::ToggleBloomSetting(k) => {
+                match k {
+                    "edge_shine" => self.settings.bloom_edge_shine = !self.settings.bloom_edge_shine,
+                    "corners" => self.settings.bloom_corners_enabled = !self.settings.bloom_corners_enabled,
+                    "dock_enabled" => self.settings.bloom_dock_enabled = !self.settings.bloom_dock_enabled,
+                    "dock_adaptive" => self.settings.bloom_dock_adaptive = !self.settings.bloom_dock_adaptive,
+                    "dock_icon_only" => self.settings.bloom_dock_icon_only = !self.settings.bloom_dock_icon_only,
+                    "dock_separator" => self.settings.bloom_dock_separator = !self.settings.bloom_dock_separator,
+                    "dock_task_view" => self.settings.bloom_dock_task_view = !self.settings.bloom_dock_task_view,
+                    "time_24h" => self.settings.bloom_time_24h = !self.settings.bloom_time_24h,
+                    "music_compact_notch" => self.settings.bloom_music_compact_notch = !self.settings.bloom_music_compact_notch,
+                    "media_viz" => self.settings.bloom_media_visualizer = !self.settings.bloom_media_visualizer,
+                    "media_amb" => self.settings.bloom_media_ambience = !self.settings.bloom_media_ambience,
+                    "cal_mon" => self.settings.bloom_calendar_monday_first = !self.settings.bloom_calendar_monday_first,
+                    "vol_hud" => self.settings.bloom_volume_hud = !self.settings.bloom_volume_hud,
+                    "vol_edge" => self.settings.bloom_volume_edge_hover = !self.settings.bloom_volume_edge_hover,
+                    "bri_hud" => self.settings.bloom_brightness_hud = !self.settings.bloom_brightness_hud,
+                    "bri_edge" => self.settings.bloom_brightness_edge_hover = !self.settings.bloom_brightness_edge_hover,
+                    "agent_alerts" => self.settings.bloom_agent_alerts = !self.settings.bloom_agent_alerts,
+                    _ => {}
+                }
+                self.save_and_broadcast();
+                self.show_toast("Preferencia Bloom actualizada en vivo", true);
+            }
+            SetAct::TriggerBloomDemoAgent => {
+                let bridge = app_data_dir().join("agents").join("bridge.json");
+                let tx = self.bg_tx.clone();
+                std::thread::spawn(move || {
+                    let Ok(raw) = std::fs::read_to_string(&bridge) else {
+                        let _ = tx.send(BgUpdate::Toast("Inicia AuraShell en modo Bloom para probar el puente".into(), false));
+                        return;
+                    };
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
+                    let port = v["port"].as_u64().unwrap_or(0) as u16;
+                    let token = v["token"].as_str().unwrap_or("");
+                    if port == 0 {
+                        return;
+                    }
+                    let body = serde_json::json!({
+                        "agent": "claude",
+                        "session": "aura-preview",
+                        "project": "AuraOS",
+                        "kind": "working",
+                        "activity": "editing",
+                        "at": now_unix_ms()
+                    })
+                    .to_string();
+                    if let Ok(mut st) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                        use std::io::Write;
+                        let req = format!(
+                            "POST /alert HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            token,
+                            body.len(),
+                            body
+                        );
+                        let _ = st.write_all(req.as_bytes());
+                        let _ = tx.send(BgUpdate::Toast("Actividad en vivo enviada a la Isla Bloom".into(), true));
+                    }
+                });
             }
             SetAct::FocusCityInput => {
                 self.city_focused = true;
@@ -2232,6 +2393,209 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
             }
         }
         Tab::Personalize => {
+            // v6.1 Dual Shell Interface Selector: Native Bloom (Dynamic Island + Dock) vs Aura Classic!
+            ctx.draw_text("ESTILO DE INTERFAZ DEL SISTEMA (CAMBIO EN VIVO)", Rect::new(cx, y, cw, 16.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
+            y += 22.0;
+            let is_bloom = s.settings.is_bloom_mode();
+            let card_w2 = (cw - 12.0) * 0.5;
+            for (i, (id, title, sub, active, target_style)) in [
+                (
+                    "sh_bloom",
+                    "Bloom (Isla Dinámica + Dock)",
+                    "Notch fluido superior, Dock dinámico, HUD lateral y alertas IA",
+                    is_bloom,
+                    "Bloom",
+                ),
+                (
+                    "sh_aura",
+                    "Aura Clásico (Barra + Dock)",
+                    "Barra superior tradicional de 34 px + Dock macOS/Ubuntu",
+                    !is_bloom,
+                    "Aura",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let r = Rect::new(cx + i as f32 * (card_w2 + 12.0), y, card_w2, 58.0);
+                ctx.fill_card(
+                    r,
+                    14.0,
+                    if active { theme::accent_tint() } else { theme::CARD_BG },
+                    if active { theme::accent_light() } else { theme::BORDER },
+                );
+                ctx.fill_circle(r.x + 16.0, r.y + 21.0, 5.5, if active { theme::accent_light() } else { theme::TEXT_TERTIARY });
+                ctx.draw_text(title, Rect::new(r.x + 28.0, r.y + 10.0, r.w - 36.0, 20.0), TextStyle::Body12Semi, theme::TEXT_PRIMARY);
+                ctx.draw_text(sub, Rect::new(r.x + 28.0, r.y + 32.0, r.w - 36.0, 16.0), TextStyle::Small9Reg, theme::TEXT_SECONDARY);
+                hits.push(Hit { id: id.into(), rect: r, act: SetAct::SetUiShellStyle(target_style), slider: None });
+            }
+            y += 70.0;
+
+            // Bloom Basic & Appearance Settings (aligned with little-systems/bloom SETTINGS.md!)
+            ctx.draw_text("PERSONALIZACIÓN DE BLOOM (ISLA DINÁMICA, DOCK Y HUD)", Rect::new(cx, y, cw, 16.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
+            y += 22.0;
+
+            let bt_modes = [
+                ("bt_adp", "Adaptativo", "Adaptive"),
+                ("bt_drk", "Oscuro", "Dark"),
+                ("bt_lgt", "Claro", "Light"),
+                ("bt_cst", "Personalizado", "Custom"),
+            ];
+            let bm4 = (cw - 24.0) / 4.0;
+            for (i, (id, lbl, key)) in bt_modes.into_iter().enumerate() {
+                let r = Rect::new(cx + i as f32 * (bm4 + 8.0), y, bm4, 34.0);
+                let act = s.settings.bloom_theme_mode.eq_ignore_ascii_case(key);
+                ctx.fill_card(r, 10.0, if act { theme::accent() } else { theme::CARD_BG }, if act { theme::accent_light() } else { theme::BORDER });
+                ctx.draw_text_center(lbl, r, TextStyle::Small10Bold, theme::TEXT_PRIMARY);
+                hits.push(Hit { id: id.into(), rect: r, act: SetAct::SetBloomThemeMode(key), slider: None });
+            }
+            y += 42.0;
+
+            // 8 Color Swatches for Bloom Custom Color
+            let swatches = ["#7C5CFF", "#007AFF", "#38BDF8", "#34D399", "#F59E0B", "#F43F5E", "#EC4899", "#E5E7EB"];
+            let sw_sz = 28.0;
+            ctx.draw_text("Color personalizado:", Rect::new(cx, y + 4.0, 148.0, 20.0), TextStyle::Small10Bold, theme::TEXT_SECONDARY);
+            for (i, hex) in swatches.into_iter().enumerate() {
+                let sr = Rect::new(cx + 154.0 + i as f32 * (sw_sz + 8.0), y, sw_sz, sw_sz);
+                let (cr, cg, cb) = theme::parse_hex_rgb(hex).unwrap_or((124, 92, 255));
+                let active = s.settings.bloom_theme_mode.eq_ignore_ascii_case("Custom")
+                    && s.settings.bloom_theme_color.eq_ignore_ascii_case(hex);
+                ctx.fill_rrect(sr, 9.0, theme::rgb(cr, cg, cb));
+                if active {
+                    ctx.stroke_rrect(sr.inset(-2.0, -2.0), 11.0, theme::TEXT_PRIMARY, 2.0);
+                }
+                hits.push(Hit {
+                    id: format!("bsw_{}", i),
+                    rect: sr,
+                    act: SetAct::SetBloomThemeColor(hex),
+                    slider: None,
+                });
+            }
+            y += 38.0;
+
+            // 4 Bloom Sliders (2x2 Grid): Opacity, Saturation, Brightness, UI Scale
+            let half_w = (cw - 14.0) * 0.5;
+            let op_frac = ((s.settings.bloom_theme_opacity - 0.25) / 0.75).clamp(0.0, 1.0);
+            let sat_frac = s.settings.bloom_theme_saturation.clamp(0.0, 1.0);
+            let bri_frac = ((s.settings.bloom_theme_brightness - 0.05) / 0.87).clamp(0.0, 1.0);
+            let sc_frac = ((s.settings.bloom_scale - 0.80) / 0.50).clamp(0.0, 1.0);
+
+            for (row_i, pair) in [
+                (
+                    ("bsl_op", "Opacidad Bloom", format!("{}%", (s.settings.bloom_theme_opacity * 100.0).round() as i32), op_frac, 0u8),
+                    ("bsl_sat", "Saturación", format!("{}%", (s.settings.bloom_theme_saturation * 100.0).round() as i32), sat_frac, 1u8),
+                ),
+                (
+                    ("bsl_bri", "Brillo de fondo", format!("{}%", (s.settings.bloom_theme_brightness * 100.0).round() as i32), bri_frac, 2u8),
+                    ("bsl_sc", "Escala UI Bloom", format!("{:.2}×", s.settings.bloom_scale), sc_frac, 3u8),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let ry = y + row_i as f32 * 52.0;
+                for (col_i, (id, lbl, val_s, frac, kind_i)) in [pair.0, pair.1].into_iter().enumerate() {
+                    let bx = cx + col_i as f32 * (half_w + 14.0);
+                    let card = Rect::new(bx, ry, half_w, 46.0);
+                    ctx.fill_card(card, 11.0, theme::CARD_BG, theme::BORDER);
+                    ctx.draw_text(lbl, Rect::new(bx + 12.0, ry + 6.0, half_w - 76.0, 16.0), TextStyle::Small10Bold, theme::TEXT_SECONDARY);
+                    ctx.draw_text_right(&val_s, Rect::new(bx + half_w - 66.0, ry + 6.0, 54.0, 16.0), TextStyle::Mono11Med, theme::accent_light());
+                    let tr = Rect::new(bx + 12.0, ry + 28.0, half_w - 24.0, 8.0);
+                    ctx.fill_rrect(tr, 4.0, theme::ELEVATED);
+                    ctx.fill_rrect(Rect::new(tr.x, tr.y, (tr.w * frac).max(6.0), tr.h), 4.0, theme::accent());
+                    ctx.fill_circle(tr.x + (tr.w * frac).clamp(4.0, tr.w - 4.0), tr.y + 4.0, 6.0, theme::TEXT_PRIMARY);
+                    let sk = match kind_i {
+                        0 => SliderKind::BloomOpacity { x: tr.x, w: tr.w },
+                        1 => SliderKind::BloomSaturation { x: tr.x, w: tr.w },
+                        2 => SliderKind::BloomBrightness { x: tr.x, w: tr.w },
+                        _ => SliderKind::BloomScale { x: tr.x, w: tr.w },
+                    };
+                    hits.push(Hit { id: id.into(), rect: Rect::new(tr.x - 4.0, tr.y - 8.0, tr.w + 8.0, 24.0), act: SetAct::SetBloomThemeMode("Adaptive"), slider: Some(sk) });
+                }
+            }
+            y += 110.0;
+
+            // Notch Mode & Dock Mode side-by-side
+            ctx.draw_text("COMPORTAMIENTO DE ISLA (NOTCH)", Rect::new(cx, y, half_w, 15.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
+            ctx.draw_text("COMPORTAMIENTO DE BLOOM DOCK", Rect::new(cx + half_w + 14.0, y, half_w, 15.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
+            y += 19.0;
+            let b3w = (half_w - 12.0) / 3.0;
+            for (i, (id, lbl, key)) in [("bnm_f", "Fija", "Fixed"), ("bnm_s", "Inteligente", "Smart"), ("bnm_p", "Asomar", "Peek")].into_iter().enumerate() {
+                let r = Rect::new(cx + i as f32 * (b3w + 6.0), y, b3w, 32.0);
+                let act = s.settings.bloom_notch_mode.eq_ignore_ascii_case(key);
+                ctx.fill_card(r, 10.0, if act { theme::accent() } else { theme::CARD_BG }, if act { theme::accent_light() } else { theme::BORDER });
+                ctx.draw_text_center(lbl, r, TextStyle::Small10Bold, theme::TEXT_PRIMARY);
+                hits.push(Hit { id: id.into(), rect: r, act: SetAct::SetBloomNotchMode(key), slider: None });
+            }
+            for (i, (id, lbl, key)) in [("bdm_f", "Fijo", "Fixed"), ("bdm_s", "Inteligente", "Smart"), ("bdm_p", "Asomar", "Peek")].into_iter().enumerate() {
+                let r = Rect::new(cx + half_w + 14.0 + i as f32 * (b3w + 6.0), y, b3w, 32.0);
+                let act = s.settings.bloom_dock_mode.eq_ignore_ascii_case(key);
+                ctx.fill_card(r, 10.0, if act { theme::accent() } else { theme::CARD_BG }, if act { theme::accent_light() } else { theme::BORDER });
+                ctx.draw_text_center(lbl, r, TextStyle::Small10Bold, theme::TEXT_PRIMARY);
+                hits.push(Hit { id: id.into(), rect: r, act: SetAct::SetBloomDockMode(key), slider: None });
+            }
+            y += 42.0;
+
+            // Dock Extras + Start Icon + Media Layout selectors
+            ctx.draw_text("EXTRAS DEL DOCK (DISCOS / CARPETAS / PAPELERA)", Rect::new(cx, y, half_w, 15.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
+            ctx.draw_text("ICONO DE INICIO Y REPRODUCTOR", Rect::new(cx + half_w + 14.0, y, half_w, 15.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
+            y += 19.0;
+            for (i, (id, lbl, key)) in [("bde_o", "Apagado", "Off"), ("bde_l", "Izquierda", "Left"), ("bde_r", "Derecha", "Right")].into_iter().enumerate() {
+                let r = Rect::new(cx + i as f32 * (b3w + 6.0), y, b3w, 32.0);
+                let act = s.settings.bloom_dock_extras.eq_ignore_ascii_case(key);
+                ctx.fill_card(r, 10.0, if act { theme::accent() } else { theme::CARD_BG }, if act { theme::accent_light() } else { theme::BORDER });
+                ctx.draw_text_center(lbl, r, TextStyle::Small10Bold, theme::TEXT_PRIMARY);
+                hits.push(Hit { id: id.into(), rect: r, act: SetAct::SetBloomDockExtras(key), slider: None });
+            }
+            for (i, (id, lbl, key)) in [("bsi_a", "Aura", "aura"), ("bsi_b", "Bloom", "bloom"), ("bsi_w", "Windows", "windows")].into_iter().enumerate() {
+                let r = Rect::new(cx + half_w + 14.0 + i as f32 * (b3w + 6.0), y, b3w, 32.0);
+                let act = s.settings.bloom_dock_start_icon.eq_ignore_ascii_case(key);
+                ctx.fill_card(r, 10.0, if act { theme::accent() } else { theme::CARD_BG }, if act { theme::accent_light() } else { theme::BORDER });
+                ctx.draw_text_center(lbl, r, TextStyle::Small10Bold, theme::TEXT_PRIMARY);
+                hits.push(Hit { id: id.into(), rect: r, act: SetAct::SetBloomStartIcon(key), slider: None });
+            }
+            y += 40.0;
+
+            let bloom_toggles = [
+                ("bt_shine", "Edge Shine (Contorno especular reflectivo)", "Ilumina suavemente los bordes curvos de la Isla, Dock y HUD", s.settings.bloom_edge_shine, "edge_shine"),
+                ("bt_corners", "Esquinas redondeadas superiores de pantalla", "Redondea suavemente las esquinas superiores del monitor", s.settings.bloom_corners_enabled, "corners"),
+                ("bt_dock_en", "Mostrar Bloom Dock inferior", "Reemplazo fluido de la barra de tareas con extras y lupa", s.settings.bloom_dock_enabled, "dock_enabled"),
+                ("bt_dock_ad", "Dock adaptativo al maximizar ventanas (Modo Fijo)", "Expande el Dock de borde a borde al maximizar programas", s.settings.bloom_dock_adaptive, "dock_adaptive"),
+                ("bt_dock_io", "Bloom Dock minimalista (Solo iconos)", "Oculta las cápsulas de fondo detrás de los iconos", s.settings.bloom_dock_icon_only, "dock_icon_only"),
+                ("bt_dock_sep", "Separador entre apps abiertas y ancladas", "Línea divisoria vertical sutil en el Bloom Dock", s.settings.bloom_dock_separator, "dock_separator"),
+                ("bt_dock_tv", "Botón Vista de Tareas junto a Inicio", "Acceso directo a Actividades y espacios de AuraOS", s.settings.bloom_dock_task_view, "dock_task_view"),
+                ("bt_24h", "Reloj de 24 horas en Isla Bloom", "Desactivado = formato 12h AM/PM estilo Bloom", s.settings.bloom_time_24h, "time_24h"),
+                ("bt_m_cmp", "Reproductor compacto en Isla contraída", "Carátula + visualizador de 5 bandas en la barra superior", s.settings.bloom_music_compact_notch, "music_compact_notch"),
+                ("bt_m_viz", "Visualizador musical de 5 bandas con física spring", "Barras reactivas junto al reloj y reproductor expandido", s.settings.bloom_media_visualizer, "media_viz"),
+                ("bt_m_amb", "Resplandor ambiental detrás de la carátula", "Glow cromático suave en el reproductor de la Isla", s.settings.bloom_media_ambience, "media_amb"),
+                ("bt_cal_m", "Calendario inicia los lunes", "Organiza la cuadrícula mensual de Lunes a Domingo", s.settings.bloom_calendar_monday_first, "cal_mon"),
+                ("bt_vhud", "HUD lateral de Volumen + Mezclador por app", "Borde izquierdo deslizable con mezclador multi-aplicación", s.settings.bloom_volume_hud, "vol_hud"),
+                ("bt_vedge", "Mostrar HUD de Volumen al rozar borde izquierdo", "Despliega el mezclador al acercar el cursor al borde", s.settings.bloom_volume_edge_hover, "vol_edge"),
+                ("bt_bhud", "HUD lateral de Brillo y Luz Nocturna", "Borde derecho deslizable con brillo nativo", s.settings.bloom_brightness_hud, "bri_hud"),
+                ("bt_bedge", "Mostrar HUD de Brillo al rozar borde derecho", "Despliega el control de brillo al acercar el cursor", s.settings.bloom_brightness_edge_hover, "bri_edge"),
+                ("bt_agent", "Live Activities de Agentes IA (Claude / Codex / OpenCode)", "Muestra progreso en vivo y temporizador dentro de la Isla", s.settings.bloom_agent_alerts, "agent_alerts"),
+            ];
+            for (id, title, sub, on, key) in bloom_toggles {
+                draw_toggle_row(ctx, Rect::new(cx, y, cw, 44.0), id, title, sub, on, s.hovered, SetAct::ToggleBloomSetting(key), hits);
+                y += 49.0;
+            }
+
+            let demo_r = Rect::new(cx, y, 250.0, 34.0);
+            ctx.fill_card(demo_r, 10.0, theme::accent_tint(), theme::accent_light());
+            ctx.draw_text_center("Probar Live Activity de Agente IA", demo_r, TextStyle::Small10Bold, theme::TEXT_PRIMARY);
+            hits.push(Hit { id: "bt_demo_ag".into(), rect: demo_r, act: SetAct::TriggerBloomDemoAgent, slider: None });
+
+            let lay_c_r = Rect::new(cx + 262.0, y, 160.0, 34.0);
+            let lay_m_r = Rect::new(cx + 430.0, y, 160.0, 34.0);
+            let is_cmp = s.settings.bloom_media_layout.eq_ignore_ascii_case("Compact");
+            ctx.fill_card(lay_c_r, 10.0, if !is_cmp { theme::accent() } else { theme::CARD_BG }, theme::BORDER);
+            ctx.draw_text_center("Música: Clásico", lay_c_r, TextStyle::Small10Bold, theme::TEXT_PRIMARY);
+            ctx.fill_card(lay_m_r, 10.0, if is_cmp { theme::accent() } else { theme::CARD_BG }, theme::BORDER);
+            ctx.draw_text_center("Música: Compacto", lay_m_r, TextStyle::Small10Bold, theme::TEXT_PRIMARY);
+            hits.push(Hit { id: "bml_cls".into(), rect: lay_c_r, act: SetAct::SetBloomMediaLayout("Classic"), slider: None });
+            hits.push(Hit { id: "bml_cmp".into(), rect: lay_m_r, act: SetAct::SetBloomMediaLayout("Compact"), slider: None });
+            y += 48.0;
+
             // v5.1 Material You 3 Theme Scheme Selector!
             ctx.draw_text("TEMA MATERIAL YOU 3 (ADAPTATIVO AL FONDO DE PANTALLA)", Rect::new(cx, y, cw, 16.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
             y += 22.0;
@@ -2331,13 +2695,17 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
             let wgs = [
                 ("wg_c", "Reloj y Fecha", WidgetKind::Clock),
                 ("wg_m", "Música SMTC", WidgetKind::Music),
+                ("wg_sp", "Álbum Spotify", WidgetKind::SpotifyAlbum),
+                ("wg_ytm", "Álbum YT Music", WidgetKind::YtmAlbum),
                 ("wg_w", "Clima en vivo", WidgetKind::Weather),
                 ("wg_s", "Monitor CPU/RAM", WidgetKind::Monitor),
             ];
-            let ww = (cw - 30.0) / 4.0;
+            let ww = (cw - 20.0) / 3.0;
             for (i, (id, lbl, wk)) in wgs.into_iter().enumerate() {
                 let on = s.widgets.get(wk).map(|w| w.enabled).unwrap_or(false);
-                let wr = Rect::new(cx + i as f32 * (ww + 10.0), y, ww, 42.0);
+                let col_i = (i % 3) as f32;
+                let row_i = (i / 3) as f32;
+                let wr = Rect::new(cx + col_i * (ww + 10.0), y + row_i * 44.0, ww, 36.0);
                 ctx.fill_card(wr, 12.0, if on { theme::accent_tint() } else { theme::CARD_BG }, if on { theme::accent_light() } else { theme::BORDER });
                 ctx.draw_text_center(lbl, wr, TextStyle::Body11Med, theme::TEXT_PRIMARY);
                 hits.push(Hit { id: id.into(), rect: wr, act: SetAct::ToggleWidget(wk), slider: None });
@@ -2600,6 +2968,16 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
             draw_toggle_row(ctx, Rect::new(cx, y, cw, 48.0), "lk_boot", "Mostrar AuraLock automáticamente al iniciar AuraShell", "Abre la pantalla de bloqueo GPU justo al cargar AuraOS", s.settings.lock_on_startup, s.hovered, SetAct::ToggleShellSetting("lock_startup"), hits);
             y += 55.0;
             draw_toggle_row(ctx, Rect::new(cx, y, cw, 48.0), "lk_med", "Mostrar controles de música en pantalla de bloqueo", "Mini reproductor flotante con Spotify/YouTube", s.settings.lock_show_media, s.hovered, SetAct::ToggleShellSetting("lock_media"), hits);
+            y += 56.0;
+
+            let nw_card = Rect::new(cx, y, cw, 54.0);
+            ctx.fill_card(nw_card, 12.0, theme::CARD_BG, theme::BORDER);
+            ctx.draw_text("Inicio directo sin pantalla Windows (netplwiz)", Rect::new(nw_card.x + 14.0, nw_card.y + 8.0, cw - 190.0, 18.0), TextStyle::Body11Med, theme::TEXT_PRIMARY);
+            ctx.draw_text("Desmarca clave en netplwiz y pon 'Nunca' tras suspender para entrar directo a AuraLock", Rect::new(nw_card.x + 14.0, nw_card.y + 28.0, cw - 190.0, 16.0), TextStyle::Small9Reg, theme::TEXT_TERTIARY);
+            let nw_btn = Rect::new(nw_card.x + cw - 166.0, nw_card.y + 11.0, 152.0, 32.0);
+            ctx.fill_card(nw_btn, 9.0, theme::ELEVATED, theme::accent_border());
+            ctx.draw_text_center("Abrir netplwiz", nw_btn, TextStyle::Small10Bold, theme::TEXT_PRIMARY);
+            hits.push(Hit { id: "lk_netplwiz".into(), rect: nw_btn, act: SetAct::OpenWinNetplwiz, slider: None });
             y += 66.0;
 
             // Custom Wallpapers Picker Header
@@ -2652,17 +3030,21 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
             }
         }
         Tab::StartupAndApps => {
-            ctx.draw_text("SUITE NATIVA AURAOS v5.2 (100% RUST + GPU)", Rect::new(cx, y, cw, 16.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
+            ctx.draw_text("SUITE NATIVA AURAOS v6.1 (100% RUST + GPU)", Rect::new(cx, y, cw, 16.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
             y += 22.0;
             let suite = [
                 ("st_af", "AuraFiles", "AuraFiles.exe"),
+                ("st_sp", "AuraSpotify", "AuraSpotify.exe"),
+                ("st_ym", "AuraMusic", "AuraMusic.exe"),
+                ("st_yt", "AuraTube", "AuraTube.exe"),
+                ("st_apk", "AuraAPK (WSA)", "AuraAPK.exe"),
                 ("st_pdf", "AuraPDF Studio", "AuraPDF.exe"),
                 ("st_ap", "AuraPhotos Studio", "AuraPhotos.exe"),
                 ("st_sh", "AuraShot Capturas", "AuraShot.exe"),
                 ("st_at", "AuraTasks Monitor", "AuraTasks.exe"),
-                ("st_av", "AuraPlayer", "AuraPlayer.exe"),
                 ("st_an", "AuraNotes", "AuraNotes.exe"),
                 ("st_al", "AuraLock", "AuraLock.exe"),
+                ("st_av", "AuraPlayer", "AuraPlayer.exe"),
             ];
             let cols = 4usize;
             let sw = (cw - 30.0) / cols as f32;
@@ -2675,7 +3057,7 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
                 ctx.draw_text_center(lbl, r, TextStyle::Body11Med, theme::TEXT_PRIMARY);
                 hits.push(Hit { id: id.into(), rect: r, act: SetAct::LaunchSuiteExe(exe), slider: None });
             }
-            y += 2.0 * 46.0 + 10.0;
+            y += 3.0 * 46.0 + 10.0;
 
             let apb_r = Rect::new(cx, y, cw, 46.0);
             ctx.fill_card(apb_r, 13.0, theme::accent_tint(), theme::accent_light());
@@ -2810,6 +3192,13 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
 }
 
 unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        settings_wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+unsafe fn settings_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_CLOSE {
         let _ = ShowWindow(hwnd, SW_HIDE);
         PostQuitMessage(0);
@@ -2856,9 +3245,11 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
 
         if rt.wm_palette_changed != 0 && msg == rt.wm_palette_changed {
             let _ = theme::load_active_palette();
-            rt.settings = load_settings();
-            gradient_waves::set_tuning(rt.settings.waves_speed, rt.settings.waves_relief);
-            gradient_waves::set_custom_color(&rt.settings.waves_custom_color);
+            if rt.active_slider.is_none() {
+                rt.settings = load_settings();
+                gradient_waves::set_tuning(rt.settings.waves_speed, rt.settings.waves_relief);
+                gradient_waves::set_custom_color(&rt.settings.waves_custom_color);
+            }
             rt.redraw();
             return true;
         }
@@ -2944,6 +3335,10 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
                             | SliderKind::WavesRelief { .. }
                             | SliderKind::HoloSpeed { .. }
                             | SliderKind::HoloSaturation { .. }
+                            | SliderKind::BloomOpacity { .. }
+                            | SliderKind::BloomSaturation { .. }
+                            | SliderKind::BloomBrightness { .. }
+                            | SliderKind::BloomScale { .. }
                     ) {
                         rt.save_and_broadcast();
                     }
@@ -2966,7 +3361,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as i16) as f32;
                 let step = if delta > 0.0 { -64.0 } else { 64.0 };
-                rt.scroll = (rt.scroll + step).clamp(0.0, 1600.0);
+                rt.scroll = (rt.scroll + step).clamp(0.0, 2400.0);
                 rt.redraw();
                 true
             }
@@ -3298,6 +3693,7 @@ fn main() {
         username: std::env::var("USERNAME").unwrap_or_else(|_| "Usuario".into()),
         cpu_cores: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8),
         wm_palette_changed: win32_shell::register_palette_changed_msg(),
+        last_broadcast: Instant::now() - std::time::Duration::from_secs(1),
     };
     rt.spawn_audio_refresh();
     rt.spawn_radios_refresh();

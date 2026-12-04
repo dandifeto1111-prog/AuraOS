@@ -1,6 +1,6 @@
 [package]
 name = "aura_os"
-version = "5.7.0"
+version = "6.1.0"
 edition = "2021"
 
 [[bin]]
@@ -47,6 +47,10 @@ path = "src/bin/aura_pdf.rs"
 name = "AuraShot"
 path = "src/bin/aura_shot.rs"
 
+[[bin]]
+name = "AuraAPK"
+path = "src/bin/aura_apk.rs"
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -59,6 +63,9 @@ features = [
     "Foundation",
     "Foundation_Collections",
     "Foundation_Numerics",
+    "ApplicationModel",
+    "UI_Notifications",
+    "UI_Notifications_Management",
     "Devices_Radios",
     "Networking_Connectivity",
     "Networking_NetworkOperators",

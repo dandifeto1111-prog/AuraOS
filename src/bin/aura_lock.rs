@@ -12,7 +12,7 @@ use aura_os::audio;
 use aura_os::aura_window;
 use aura_os::gradient_waves;
 use aura_os::models::{
-    hash_lock_pin, load_custom_items, load_settings, save_settings, NowPlaying, ShellSettings,
+    load_custom_items, load_settings, save_settings, verify_lock_pin, NowPlaying, ShellSettings,
     WallpaperItem, WallpaperKind, WeatherInfo,
 };
 use aura_os::renderer::{GpuEngine, Rect, TextStyle, WindowSurface};
@@ -23,8 +23,9 @@ use aura_os::wallpaper;
 use aura_os::win32_shell;
 use std::cell::RefCell;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,14 +33,79 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_BACK, VK_ESCAPE, VK_RETURN, VK_SPACE,
+    GetAsyncKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_F4, VK_LWIN, VK_MENU,
+    VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    LoadCursorW, PostQuitMessage, RegisterClassW, SetTimer, ShowWindow, TranslateMessage,
-    IDC_ARROW, MSG, SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetSystemMetrics, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+    HHOOK, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, WA_INACTIVE,
+    WH_KEYBOARD_LL, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_POPUP,
 };
+
+static LOCK_HOOK: AtomicIsize = AtomicIsize::new(0);
+static LOCK_PROTECTED_FLAG: AtomicBool = AtomicBool::new(false);
+
+fn zeroize_string(s: &mut String) {
+    unsafe {
+        let bytes = s.as_bytes_mut();
+        for b in bytes.iter_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
+
+unsafe extern "system" fn lock_kbd_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code < 0 || !LOCK_PROTECTED_FLAG.load(Ordering::Relaxed) {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+    let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+    let vk = kb.vkCode as u16;
+    let msg = wparam.0 as u32;
+    let is_sys = msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP;
+    let alt = is_sys || (kb.flags.0 & 0x20) != 0 || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+    let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+    let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+
+    // Suppress Win keys, PrintScreen, Alt+Tab, Alt+Esc, Alt+F4, Ctrl+Esc, Ctrl+Shift+Esc while locked
+    if vk == VK_LWIN.0
+        || vk == VK_RWIN.0
+        || vk == 0x2C
+        || (alt && (vk == VK_TAB.0 || vk == VK_ESCAPE.0 || vk == VK_F4.0))
+        || (ctrl && vk == VK_ESCAPE.0)
+        || (ctrl && shift && vk == VK_ESCAPE.0)
+    {
+        return LRESULT(1);
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+fn install_lock_hook(protected: bool) {
+    LOCK_PROTECTED_FLAG.store(protected, Ordering::SeqCst);
+    if !protected || LOCK_HOOK.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    unsafe {
+        if let Ok(hh) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(lock_kbd_hook_proc), None, 0) {
+            LOCK_HOOK.store(hh.0 as isize, Ordering::SeqCst);
+        }
+    }
+}
+
+fn uninstall_lock_hook() {
+    LOCK_PROTECTED_FLAG.store(false, Ordering::SeqCst);
+    let raw = LOCK_HOOK.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut _));
+        }
+    }
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const TIMER_FRAME: usize = 1;
@@ -102,6 +168,7 @@ struct LockRuntime {
     surf: WindowSurface,
     width: f32,
     height: f32,
+    pri_rect: (f32, f32, f32, f32),
     settings: ShellSettings,
     wallpapers: Vec<WallpaperItem>,
     active_wp_id: String,
@@ -125,6 +192,8 @@ struct LockRuntime {
     hovered_id: Option<String>,
     last_frame: Instant,
     confirm_pwr: Option<&'static str>,
+    failed_attempts: u32,
+    locked_until: Option<Instant>,
 }
 
 enum LockBgMsg {
@@ -197,25 +266,55 @@ impl LockRuntime {
             self.unlock_and_exit();
             return;
         }
+        if let Some(until) = self.locked_until {
+            let now = Instant::now();
+            if now < until {
+                let secs = until.duration_since(now).as_secs() + 1;
+                zeroize_string(&mut self.input);
+                self.error_msg = format!("Demasiados intentos · Espera {}s", secs);
+                self.shake_t = 0.8;
+                self.redraw();
+                return;
+            }
+            self.locked_until = None;
+        }
         let has_custom = !self.settings.lock_pin_hash.trim().is_empty();
-        let custom_ok = has_custom && hash_lock_pin(&self.input) == self.settings.lock_pin_hash;
+        let custom_ok = has_custom && verify_lock_pin(&self.input, &self.settings.lock_pin_hash);
         let win_ok = self.settings.lock_use_windows_pwd
             && verify_windows_password(&self.username, &self.input);
         if custom_ok || win_ok {
+            self.failed_attempts = 0;
+            self.locked_until = None;
+            zeroize_string(&mut self.input);
             self.unlock_and_exit();
         } else {
-            self.input.clear();
-            self.error_msg = if self.settings.lock_use_windows_pwd && !has_custom {
-                "Contraseña de Windows incorrecta".to_string()
+            zeroize_string(&mut self.input);
+            self.failed_attempts = self.failed_attempts.saturating_add(1);
+            if self.failed_attempts >= 5 {
+                let wait = if self.failed_attempts >= 10 {
+                    60
+                } else if self.failed_attempts >= 8 {
+                    30
+                } else {
+                    15
+                };
+                self.locked_until = Some(Instant::now() + Duration::from_secs(wait));
+                self.error_msg = format!("Bloqueo temporal · Espera {}s", wait);
             } else {
-                "Contraseña incorrecta · Intenta de nuevo".to_string()
-            };
+                self.error_msg = if self.settings.lock_use_windows_pwd && !has_custom {
+                    format!("Contraseña de Windows incorrecta ({}/5)", self.failed_attempts)
+                } else {
+                    format!("Contraseña incorrecta · Intento {}/5", self.failed_attempts)
+                };
+            }
             self.shake_t = 1.0;
             self.redraw();
         }
     }
 
     fn unlock_and_exit(&mut self) {
+        zeroize_string(&mut self.input);
+        uninstall_lock_hook();
         if let Some(mut v) = self.video.take() {
             v.stop_now();
         }
@@ -228,10 +327,11 @@ impl LockRuntime {
     }
 
     fn execute(&mut self, act: LockAct) {
+        let protected = self.is_protected();
         match act {
             LockAct::UnlockAttempt => self.try_unlock(),
             LockAct::QuickExitIfUnprotected => {
-                if !self.is_protected() {
+                if !protected {
                     self.unlock_and_exit();
                 } else {
                     self.error_msg = "Introduce tu PIN para desbloquear".to_string();
@@ -240,10 +340,16 @@ impl LockRuntime {
                 }
             }
             LockAct::TogglePickerDrawer => {
+                if protected {
+                    return;
+                }
                 self.picker_open = !self.picker_open;
                 self.redraw();
             }
             LockAct::CycleWallpaper => {
+                if protected {
+                    return;
+                }
                 let candidates: Vec<String> = self
                     .wallpapers
                     .iter()
@@ -260,6 +366,9 @@ impl LockRuntime {
                 }
             }
             LockAct::PickLocalWallpaper => {
+                if protected {
+                    return;
+                }
                 if let Some(path) = win32_shell::pick_file_dialog(
                     "Elegir fondo personalizado para AuraLock (Imagen o Video)",
                     "Imágenes y Videos (*.png;*.jpg;*.jpeg;*.webp;*.mp4;*.webm;*.mkv;*.mov;*.m4v;*.wmv;*.avi)",
@@ -275,6 +384,9 @@ impl LockRuntime {
                 }
             }
             LockAct::SelectWallpaper(id) => {
+                if protected {
+                    return;
+                }
                 self.picker_open = false;
                 self.save_lock_wallpaper(id);
             }
@@ -324,6 +436,20 @@ impl LockRuntime {
             self.fade_in = (self.fade_in + dt * 4.5).min(1.0);
             dirty = true;
         }
+        if let Some(until) = self.locked_until {
+            let now = Instant::now();
+            if now >= until {
+                self.locked_until = None;
+                self.error_msg.clear();
+            } else {
+                let secs = until.duration_since(now).as_secs() + 1;
+                let msg = format!("Bloqueo temporal · Espera {}s", secs);
+                if self.error_msg != msg {
+                    self.error_msg = msg;
+                }
+            }
+            dirty = true;
+        }
         if self.shake_t > 0.0 {
             self.shake_t = (self.shake_t - dt * 2.8).max(0.0);
             dirty = true;
@@ -360,6 +486,7 @@ impl LockRuntime {
     fn redraw(&mut self) {
         let w = self.width;
         let h = self.height;
+        let pri = self.pri_rect;
         let mut hits = Vec::new();
         let protected = self.is_protected();
         let use_win_pwd = self.settings.lock_use_windows_pwd;
@@ -396,6 +523,7 @@ impl LockRuntime {
                 ctx,
                 w,
                 h,
+                pri,
                 &active_wp_id,
                 active_img.as_deref(),
                 avatar_path.as_deref(),
@@ -425,8 +553,9 @@ impl LockRuntime {
 #[allow(clippy::too_many_arguments)]
 fn render_lock_screen(
     ctx: &mut aura_os::renderer::DrawCtx<'_>,
-    w: f32,
-    h: f32,
+    total_w: f32,
+    total_h: f32,
+    pri_rect: (f32, f32, f32, f32),
     active_wp_id: &str,
     active_img: Option<&str>,
     avatar_path: Option<&str>,
@@ -448,9 +577,10 @@ fn render_lock_screen(
     confirm_pwr: Option<&'static str>,
     hits: &mut Vec<Hit>,
 ) {
-    let full = Rect::new(0.0, 0.0, w, h);
+    let full = Rect::new(0.0, 0.0, total_w, total_h);
+    let (ox, oy, w, h) = pri_rect;
 
-    // 1. FULLSCREEN WALLPAPER BACKDROP (Video / HD Custom Image / Animated GPU Preset)
+    // 1. FULLSCREEN WALLPAPER BACKDROP (Video / HD Custom Image / Animated GPU Preset across ALL monitors!)
     let mut drew_media = false;
     if let Some((fw, fh, bgra)) = video_frame {
         ctx.draw_bgra_live("lock_vid", fw, fh, bgra, full);
@@ -461,60 +591,62 @@ fn render_lock_screen(
 
     if !drew_media {
         let preset_key = active_wp_id.strip_prefix("preset:").unwrap_or("waves_ocean");
-        wallpaper::draw_wallpaper_frame(ctx, aura_os::models::WallpaperKind::Preset, preset_key, w, h, phase);
+        wallpaper::draw_wallpaper_frame(ctx, aura_os::models::WallpaperKind::Preset, preset_key, total_w, total_h, phase);
     }
 
-    // Cinematic dark scrim for effortless readability on bright wallpapers
-    ctx.fill_rrect(full, 0.0, theme::rgba(8, 8, 14, 0.36));
+    // Cinematic dark scrim for effortless readability on bright wallpapers across all monitors
+    ctx.fill_rrect(full, 0.0, theme::rgba(8, 8, 14, 0.42));
 
     // 2. TOP-LEFT UNIFIED macOS TRAFFIC LIGHTS (Cohesive AuraOS chrome!)
-    let tl_pill = Rect::new(18.0, 16.0, 68.0, 24.0);
-    ctx.fill_card(tl_pill, 12.0, theme::rgba(14, 14, 22, 0.62), theme::rgba(255, 255, 255, 0.12));
-    let tl_hov = matches!(hovered, Some("lk_tl_x") | Some("lk_tl_min") | Some("lk_tl_wp"));
-    let lights = [
-        ("lk_tl_x", 32.0f32, theme::CORAL, "×", LockAct::QuickExitIfUnprotected),
-        ("lk_tl_min", 52.0f32, theme::AMBER, "−", LockAct::Sleep),
-        ("lk_tl_wp", 72.0f32, theme::EMERALD, "+", LockAct::TogglePickerDrawer),
-    ];
-    for (id, cx, col, glyph, act) in lights {
-        ctx.fill_circle(cx, 28.0, if tl_hov { 5.8 } else { 5.2 }, col);
-        if tl_hov {
-            ctx.draw_text_center(glyph, Rect::new(cx - 5.5, 21.5, 11.0, 12.0), TextStyle::Small9Reg, theme::DARK_INK);
+    if !protected {
+        let tl_pill = Rect::new(ox + 18.0, oy + 16.0, 68.0, 24.0);
+        ctx.fill_card(tl_pill, 12.0, theme::rgba(14, 14, 22, 0.62), theme::rgba(255, 255, 255, 0.12));
+        let tl_hov = matches!(hovered, Some("lk_tl_x") | Some("lk_tl_min") | Some("lk_tl_wp"));
+        let lights = [
+            ("lk_tl_x", ox + 32.0f32, theme::CORAL, "×", LockAct::QuickExitIfUnprotected),
+            ("lk_tl_min", ox + 52.0f32, theme::AMBER, "−", LockAct::Sleep),
+            ("lk_tl_wp", ox + 72.0f32, theme::EMERALD, "+", LockAct::TogglePickerDrawer),
+        ];
+        for (id, cx, col, glyph, act) in lights {
+            ctx.fill_circle(cx, oy + 28.0, if tl_hov { 5.8 } else { 5.2 }, col);
+            if tl_hov {
+                ctx.draw_text_center(glyph, Rect::new(cx - 5.5, oy + 21.5, 11.0, 12.0), TextStyle::Small9Reg, theme::DARK_INK);
+            }
+            hits.push(Hit { id: id.into(), rect: Rect::new(cx - 8.0, oy + 20.0, 16.0, 16.0), act });
         }
-        hits.push(Hit { id: id.into(), rect: Rect::new(cx - 8.0, 20.0, 16.0, 16.0), act });
     }
 
     // Top-right subtle brand & status pill
-    let top_r = Rect::new(w - 178.0, 16.0, 160.0, 24.0);
+    let top_r = Rect::new(ox + w - 186.0, oy + 16.0, 168.0, 24.0);
     ctx.fill_card(top_r, 12.0, theme::rgba(14, 14, 22, 0.62), theme::rgba(255, 255, 255, 0.12));
     ctx.draw_vector_icon(VectorIcon::Lock, top_r.x + 16.0, top_r.y + 12.0, 10.5, theme::accent_light());
-    ctx.draw_text("AuraLock · v4.5", Rect::new(top_r.x + 28.0, top_r.y, 126.0, 24.0), TextStyle::Small10Bold, theme::TEXT_PRIMARY);
+    ctx.draw_text("AuraLock · Seguro", Rect::new(top_r.x + 28.0, top_r.y, 134.0, 24.0), TextStyle::Small10Bold, theme::TEXT_PRIMARY);
 
     // 3. MACOS SONOMA HERO CLOCK & DATE AT TOP CENTER
     let (time_str, date_str) = current_clock_and_date();
-    let clock_y = (h * 0.12).clamp(64.0, 150.0);
+    let clock_y = oy + (h * 0.12).clamp(64.0, 150.0);
     ctx.draw_text_center(
         &date_str,
-        Rect::new(0.0, clock_y, w, 28.0),
+        Rect::new(ox, clock_y, w, 28.0),
         TextStyle::Title16Semi,
         theme::rgba(240, 240, 252, 0.90),
     );
     ctx.draw_text_center(
         &time_str,
-        Rect::new(2.0, clock_y + 24.0, w, 92.0),
+        Rect::new(ox + 2.0, clock_y + 24.0, w, 92.0),
         TextStyle::Clock72Light,
         theme::rgba(0, 0, 0, 0.38),
     );
     ctx.draw_text_center(
         &time_str,
-        Rect::new(0.0, clock_y + 22.0, w, 92.0),
+        Rect::new(ox, clock_y + 22.0, w, 92.0),
         TextStyle::Clock72Light,
         theme::rgba(255, 255, 255, 0.98),
     );
 
     if weather.loaded {
         let wp_w = 248.0;
-        let wp_r = Rect::new((w - wp_w) * 0.5, clock_y + 122.0, wp_w, 30.0);
+        let wp_r = Rect::new(ox + (w - wp_w) * 0.5, clock_y + 122.0, wp_w, 30.0);
         ctx.fill_card(wp_r, 15.0, theme::rgba(16, 16, 26, 0.68), theme::rgba(255, 255, 255, 0.14));
         let w_txt = format!("{}°C  ·  {}  ·  {}", weather.temp_c, weather.condition, weather.city);
         ctx.draw_text_center(&w_txt, wp_r, TextStyle::Body11Med, theme::TEXT_PRIMARY);
@@ -523,7 +655,7 @@ fn render_lock_screen(
     // 4. OPTIONAL LIVE NOW PLAYING GLASS PILL (when music active)
     if show_media && np.active {
         let mw = 340.0;
-        let mr = Rect::new((w - mw) * 0.5, clock_y + 166.0, mw, 58.0);
+        let mr = Rect::new(ox + (w - mw) * 0.5, clock_y + 166.0, mw, 58.0);
         ctx.fill_card(mr, 18.0, theme::rgba(18, 18, 28, 0.78), theme::accent_border());
         let ic = Rect::new(mr.x + 12.0, mr.y + 11.0, 36.0, 36.0);
         ctx.fill_gradient_rrect(ic, 11.0, theme::accent_light(), theme::accent_deep());
@@ -558,10 +690,10 @@ fn render_lock_screen(
         0.0
     };
     let card_w = 328.0;
-    let base_y = h - 226.0;
+    let base_y = oy + h - 226.0;
 
     // Avatar circle (Custom Circular Profile Photo OR Violet Initial Badge!)
-    let av_cx = w * 0.5 + shake_dx;
+    let av_cx = ox + w * 0.5 + shake_dx;
     let av_cy = base_y - 4.0;
     let av_r = 38.0f32;
     ctx.fill_circle(av_cx, av_cy, av_r + 5.0, theme::rgba(124, 92, 255, 0.28));
@@ -581,13 +713,13 @@ fn render_lock_screen(
 
     ctx.draw_text_center(
         username,
-        Rect::new(0.0, base_y + 44.0, w, 24.0),
+        Rect::new(ox, base_y + 44.0, w, 24.0),
         TextStyle::Title16Semi,
         theme::TEXT_PRIMARY,
     );
 
     if protected {
-        let pin_r = Rect::new((w - card_w) * 0.5 + shake_dx, base_y + 76.0, card_w, 42.0);
+        let pin_r = Rect::new(ox + (w - card_w) * 0.5 + shake_dx, base_y + 76.0, card_w, 42.0);
         ctx.fill_card(
             pin_r,
             21.0,
@@ -614,7 +746,7 @@ fn render_lock_screen(
         ctx.draw_vector_icon(VectorIcon::ChevronRight, go_r.x + 15.0, go_r.y + 15.0, 12.0, theme::TEXT_PRIMARY);
         hits.push(Hit { id: "lk_go".into(), rect: go_r, act: LockAct::UnlockAttempt });
     } else {
-        let btn_r = Rect::new((w - 220.0) * 0.5, base_y + 74.0, 220.0, 40.0);
+        let btn_r = Rect::new(ox + (w - 220.0) * 0.5, base_y + 74.0, 220.0, 40.0);
         let hov = hovered == Some("lk_unlock");
         ctx.fill_card(
             btn_r,
@@ -635,21 +767,23 @@ fn render_lock_screen(
     };
     ctx.draw_text_center(
         hint,
-        Rect::new(0.0, base_y + 124.0, w, 18.0),
+        Rect::new(ox, base_y + 124.0, w, 18.0),
         TextStyle::Small10Med,
         if !error_msg.is_empty() { theme::CORAL } else { theme::rgba(230, 230, 245, 0.72) },
     );
 
-    // 6. BOTTOM-RIGHT FROSTED WALLPAPER & POWER CONTROLS
-    let pwr_items = [
-        ("lk_wp_pick", "Fondos", VectorIcon::Image, LockAct::TogglePickerDrawer),
-        ("lk_winlock", "Win+L", VectorIcon::Lock, LockAct::WinLock),
-        ("lk_sleep", "Suspender", VectorIcon::Sleep, LockAct::Sleep),
-        ("lk_restart", if confirm_pwr == Some("restart") { "Confirmar" } else { "Reiniciar" }, VectorIcon::Restart, LockAct::Restart),
-        ("lk_shutdown", if confirm_pwr == Some("shutdown") { "Confirmar" } else { "Apagar" }, VectorIcon::Power, LockAct::Shutdown),
-    ];
-    let mut px = w - 20.0;
-    let py = h - 54.0;
+    // 6. BOTTOM-RIGHT FROSTED WALLPAPER (unprotected only!) & POWER CONTROLS
+    let mut pwr_items = Vec::new();
+    if !protected {
+        pwr_items.push(("lk_wp_pick", "Fondos", VectorIcon::Image, LockAct::TogglePickerDrawer));
+    }
+    pwr_items.push(("lk_winlock", "Win+L", VectorIcon::Lock, LockAct::WinLock));
+    pwr_items.push(("lk_sleep", "Suspender", VectorIcon::Sleep, LockAct::Sleep));
+    pwr_items.push(("lk_restart", if confirm_pwr == Some("restart") { "Confirmar" } else { "Reiniciar" }, VectorIcon::Restart, LockAct::Restart));
+    pwr_items.push(("lk_shutdown", if confirm_pwr == Some("shutdown") { "Confirmar" } else { "Apagar" }, VectorIcon::Power, LockAct::Shutdown));
+
+    let mut px = ox + w - 20.0;
+    let py = oy + h - 54.0;
     for (id, lbl, icon, act) in pwr_items.into_iter().rev() {
         let bw = (lbl.len() as f32 * 6.5 + 38.0).max(86.0);
         px -= bw;
@@ -669,11 +803,11 @@ fn render_lock_screen(
         px -= 8.0;
     }
 
-    // 7. FLOATING WALLPAPER PICKER DRAWER (when user clicks "Fondos" or green + button!)
-    if picker_open {
+    // 7. FLOATING WALLPAPER PICKER DRAWER (unprotected mode only!)
+    if picker_open && !protected {
         let dw = 540.0f32.min(w - 48.0);
         let dh = 264.0;
-        let dr = Rect::new(w - dw - 20.0, py - dh - 12.0, dw, dh);
+        let dr = Rect::new(ox + w - dw - 20.0, py - dh - 12.0, dw, dh);
         ctx.fill_card(dr, 20.0, theme::rgba(15, 15, 23, 0.94), theme::accent_border());
         ctx.draw_text("Fondos de AuraLock", Rect::new(dr.x + 18.0, dr.y + 14.0, 200.0, 20.0), TextStyle::Title14Semi, theme::TEXT_PRIMARY);
 
@@ -748,6 +882,7 @@ unsafe extern "system" fn lock_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     g.as_mut().map(|r| {
                         let ok = !r.is_protected();
                         if ok {
+                            zeroize_string(&mut r.input);
                             if let Some(mut v) = r.video.take() {
                                 v.stop_now();
                             }
@@ -755,9 +890,10 @@ unsafe extern "system" fn lock_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         ok
                     })
                 })
-                .unwrap_or(true)
+                .unwrap_or(false)
         });
         if should_exit {
+            uninstall_lock_hook();
             let _ = KillTimer(hwnd, TIMER_FRAME);
             let _ = ShowWindow(hwnd, SW_HIDE);
             let _ = DestroyWindow(hwnd);
@@ -766,7 +902,16 @@ unsafe extern "system" fn lock_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         return LRESULT(0);
     }
     if msg == WM_DESTROY {
+        uninstall_lock_hook();
         PostQuitMessage(0);
+        return LRESULT(0);
+    }
+    if (msg == WM_ACTIVATE && ((wparam.0 & 0xFFFF) as u32) == WA_INACTIVE) || msg == WM_KILLFOCUS {
+        if LOCK_PROTECTED_FLAG.load(Ordering::Relaxed) {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
+        }
         return LRESULT(0);
     }
 
@@ -829,7 +974,7 @@ unsafe extern "system" fn lock_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
             WM_CHAR => {
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                    if !ch.is_control() && rt.is_protected() && rt.input.len() < 32 {
+                    if !ch.is_control() && rt.is_protected() && rt.input.chars().count() < 128 {
                         rt.input.push(ch);
                         rt.error_msg.clear();
                         rt.redraw();
@@ -879,7 +1024,9 @@ fn capture_lock_png(out_png: &Path) {
     let np = NowPlaying {
         title: "Midnight City".into(),
         artist: "M83".into(),
+        album: "Hurry Up, We're Dreaming".into(),
         source_app: "Spotify".into(),
+        cover_path: None,
         is_playing: true,
         active: true,
         position_sec: 92.0,
@@ -894,6 +1041,7 @@ fn capture_lock_png(out_png: &Path) {
             ctx,
             1440.0,
             900.0,
+            (0.0, 0.0, 1440.0, 900.0),
             &active_wp,
             active_img.as_deref(),
             avatar_path.as_deref(),
@@ -935,7 +1083,15 @@ fn main() {
 
     let Ok(mut gpu) = GpuEngine::new() else { return };
     gpu.enable_async_loader();
-    let (sw, sh) = win32_shell::screen_size();
+    let (pri_w, pri_h) = win32_shell::screen_size();
+    let (vx, vy, vw, vh) = unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw > 0 && vh > 0 { (vx, vy, vw, vh) } else { (0, 0, pri_w, pri_h) }
+    };
+    let pri_rect = ((-vx) as f32, (-vy) as f32, pri_w as f32, pri_h as f32);
     let _ = theme::load_active_palette();
     let settings = load_settings();
     gradient_waves::set_tuning(settings.waves_speed, settings.waves_relief);
@@ -964,10 +1120,10 @@ fn main() {
             PCWSTR(cls_name.as_ptr()),
             PCWSTR(title.as_ptr()),
             WS_POPUP,
-            0,
-            0,
-            sw,
-            sh,
+            vx,
+            vy,
+            vw,
+            vh,
             HWND::default(),
             None,
             hinst,
@@ -980,7 +1136,7 @@ fn main() {
     }
 
     aura_window::apply_app_icon(hwnd);
-    let Ok(surf) = WindowSurface::new(&gpu, hwnd, sw as u32, sh as u32) else { return };
+    let Ok(surf) = WindowSurface::new(&gpu, hwnd, vw as u32, vh as u32) else { return };
 
     // Async MTA weather & now-playing poller (0ms UI block!)
     let (bg_tx, bg_rx) = mpsc::channel();
@@ -1020,8 +1176,9 @@ fn main() {
         hwnd,
         gpu,
         surf,
-        width: sw as f32,
-        height: sh as f32,
+        width: vw as f32,
+        height: vh as f32,
+        pri_rect,
         settings,
         wallpapers,
         active_wp_id: init_wp.clone(),
@@ -1045,11 +1202,15 @@ fn main() {
         hovered_id: None,
         last_frame: Instant::now(),
         confirm_pwr: None,
+        failed_attempts: 0,
+        locked_until: None,
     };
+    let start_protected = rt.is_protected();
     rt.apply_wallpaper(&init_wp);
     rt.redraw();
 
     LOCK_RT.with(|c| *c.borrow_mut() = Some(rt));
+    install_lock_hook(start_protected);
 
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1064,6 +1225,8 @@ fn main() {
         }
         let _ = KillTimer(hwnd, TIMER_FRAME);
     }
+
+    uninstall_lock_hook();
 
     LOCK_RT.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {

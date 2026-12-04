@@ -17,6 +17,7 @@ pub fn widget_base_size(kind: WidgetKind) -> (f32, f32) {
         WidgetKind::Music => (396.0, 174.0),
         WidgetKind::Weather => (308.0, 152.0),
         WidgetKind::Monitor => (308.0, 144.0),
+        WidgetKind::SpotifyAlbum | WidgetKind::YtmAlbum => (246.0, 304.0),
     }
 }
 
@@ -57,6 +58,8 @@ pub fn render_desktop_widget(
         WidgetKind::Music => render_music_widget(ctx, state, bw, bh, hits),
         WidgetKind::Weather => render_weather_widget(ctx, state, bw, bh),
         WidgetKind::Monitor => render_monitor_widget(ctx, state, bw, bh),
+        WidgetKind::SpotifyAlbum => render_album_widget(ctx, state, bw, bh, true, hits),
+        WidgetKind::YtmAlbum => render_album_widget(ctx, state, bw, bh, false, hits),
     }
 
     if magnetic_locked {
@@ -400,4 +403,188 @@ fn render_monitor_widget(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32
         3.5,
         if state.ram_pct > 80 { theme::CORAL } else { theme::EMERALD },
     );
+}
+
+// ==================== 5. FLOATING ALBUM ART WIDGETS (SPOTIFY & YOUTUBE MUSIC) ====================
+
+fn render_album_widget(
+    ctx: &mut DrawCtx<'_>,
+    state: &AppState,
+    w: f32,
+    h: f32,
+    is_spotify: bool,
+    hits: &mut Vec<HitRegion>,
+) {
+    let p = theme::pal();
+    let media = if is_spotify { &state.spotify_media } else { &state.ytm_media };
+    let target: &'static str = if is_spotify { "spotify" } else { "ytm" };
+    let accent = if is_spotify {
+        theme::rgba(29, 185, 84, 1.0)
+    } else {
+        theme::rgba(255, 45, 85, 1.0)
+    };
+    let accent_deep = if is_spotify {
+        theme::rgba(14, 92, 42, 1.0)
+    } else {
+        theme::rgba(130, 14, 42, 1.0)
+    };
+    let playing = media.is_playing;
+    let phase = state.music_wave_phase;
+
+    let card = Rect::new(4.0, 4.0, w - 8.0, h - 8.0);
+    let border = if playing {
+        theme::with_alpha(accent, 0.56 + 0.16 * (phase * 1.4).sin().abs())
+    } else {
+        theme::with_alpha(accent, 0.28)
+    };
+    ctx.fill_card(card, 22.0, theme::with_alpha(p.surface, 0.92), border);
+    ctx.push_clip(card.inset(2.0, 2.0));
+
+    ctx.fill_radial_glow(
+        card.x + card.w * 0.5,
+        card.y + 88.0,
+        132.0,
+        theme::with_alpha(accent, if playing { 0.24 } else { 0.12 }),
+        theme::with_alpha(accent, 0.0),
+    );
+
+    // Top-right source pill (clears top-left traffic light cluster cleanly)
+    let badge_lbl = if is_spotify { "SPOTIFY" } else { "YT MUSIC" };
+    let badge_r = Rect::new(card.x + card.w - 86.0, card.y + 10.0, 74.0, 17.0);
+    ctx.fill_card(badge_r, 8.5, theme::with_alpha(accent, 0.16), theme::with_alpha(accent, 0.42));
+    ctx.fill_circle(
+        badge_r.x + 9.0,
+        badge_r.y + 8.5,
+        3.0,
+        if playing { accent } else { p.text_tertiary },
+    );
+    ctx.draw_text(
+        badge_lbl,
+        Rect::new(badge_r.x + 15.0, badge_r.y + 1.0, badge_r.w - 18.0, 15.0),
+        TextStyle::Small9Reg,
+        accent,
+    );
+
+    // Large centered square album cover art (click cover -> focus / open app)
+    let cover_sz = 144.0f32;
+    let art_r = Rect::new(card.x + (card.w - cover_sz) * 0.5, card.y + 32.0, cover_sz, cover_sz);
+    let mut drew_cover = false;
+    if let Some(cov) = media.cover_path.as_deref() {
+        drew_cover = ctx.draw_image_rrect(cov, art_r, 16.0, 1.0);
+    }
+    if !drew_cover {
+        ctx.fill_gradient_rrect(art_r, 16.0, accent, accent_deep);
+        ctx.stroke_circle(art_r.x + cover_sz * 0.5, art_r.y + cover_sz * 0.5, 34.0, theme::rgba(255, 255, 255, 0.18), 1.5);
+        ctx.draw_vector_icon(VectorIcon::MusicNote, art_r.x + cover_sz * 0.5, art_r.y + cover_sz * 0.5, 40.0, theme::CRISP_WHITE);
+    }
+    ctx.stroke_rrect(art_r, 16.0, theme::rgba(255, 255, 255, 0.18), 1.2);
+    hits.push(HitRegion {
+        id: format!("alb_{target}_open"),
+        rect: art_r,
+        action: Action::MediaTargetControl(target, "focus"),
+        right_action: None,
+        tooltip: Some(if is_spotify { "Abrir AuraSpotify".into() } else { "Abrir AuraMusic".into() }),
+        slider: None,
+    });
+
+    // Track title + artist/album
+    let text_x = card.x + 14.0;
+    let text_w = card.w - 28.0;
+    ctx.draw_text_center(
+        &media.title,
+        Rect::new(text_x, art_r.y + cover_sz + 8.0, text_w, 20.0),
+        TextStyle::Title14Semi,
+        p.text_primary,
+    );
+    let sub_line = if !media.album.is_empty() && !media.artist.is_empty() {
+        format!("{} · {}", media.artist, media.album)
+    } else if !media.artist.is_empty() {
+        media.artist.clone()
+    } else if is_spotify {
+        "AuraSpotify".to_string()
+    } else {
+        "AuraMusic".to_string()
+    };
+    ctx.draw_text_center(
+        &sub_line,
+        Rect::new(text_x, art_r.y + cover_sz + 28.0, text_w, 16.0),
+        TextStyle::Small10Med,
+        p.text_secondary,
+    );
+
+    // Interactive wavy seek bar + timestamps
+    let has_tl = media.has_timeline && media.duration_sec > 0.5;
+    let wave_prog = media.live_progress();
+    let bar_y = card.y + card.h - 58.0;
+    let (bx, bw) = if has_tl {
+        let pos_t = crate::models::NowPlaying::format_time(media.live_position_sec());
+        let dur_t = crate::models::NowPlaying::format_time(media.duration_sec);
+        ctx.draw_text(&pos_t, Rect::new(card.x + 12.0, bar_y, 38.0, 14.0), TextStyle::Small9Reg, p.text_secondary);
+        ctx.draw_text_right(&dur_t, Rect::new(card.x + card.w - 50.0, bar_y, 38.0, 14.0), TextStyle::Small9Reg, p.text_tertiary);
+        (card.x + 52.0, (card.w - 104.0).max(54.0))
+    } else {
+        (card.x + 18.0, (card.w - 36.0).max(60.0))
+    };
+    let bar_r = Rect::new(bx, bar_y + 1.0, bw, 12.0);
+    ctx.draw_wavy_progress_bar(
+        bar_r,
+        wave_prog,
+        phase,
+        playing && has_tl,
+        accent,
+        theme::with_alpha(p.border_strong, 0.72),
+    );
+    if has_tl {
+        hits.push(HitRegion {
+            id: format!("alb_{target}_seek"),
+            rect: Rect::new(bar_r.x - 4.0, bar_r.y - 4.0, bar_r.w + 8.0, bar_r.h + 8.0),
+            action: Action::MediaTargetSeek(target, wave_prog),
+            right_action: None,
+            tooltip: Some("Saltar en la pista".into()),
+            slider: Some(crate::ui_state::SliderDragKind::MediaSeekTarget {
+                target,
+                x: bar_r.x,
+                w: bar_r.w,
+            }),
+        });
+    }
+
+    // Bottom transport controls
+    let ctrl_y = card.y + card.h - 38.0;
+    let cx = card.x + card.w * 0.5;
+    let btns = [
+        ("prev", cx - 44.0, 26.0, VectorIcon::Prev, false),
+        ("play_pause", cx, 32.0, VectorIcon::PlayPause, true),
+        ("next", cx + 44.0, 26.0, VectorIcon::Next, false),
+    ];
+    for (cmd, btn_cx, sz, ic, hero) in btns {
+        let id = format!("alb_{target}_{cmd}");
+        let br = Rect::new(btn_cx - sz * 0.5, ctrl_y + (32.0 - sz) * 0.5, sz, sz);
+        let hov = state.hovered_id.as_deref() == Some(id.as_str());
+        let bg = if hero {
+            if hov { accent } else { theme::CRISP_WHITE }
+        } else if hov {
+            p.elevated_hover
+        } else {
+            p.elevated
+        };
+        ctx.fill_rrect(br, sz * 0.5, bg);
+        ctx.draw_vector_icon(
+            ic,
+            btn_cx,
+            br.y + sz * 0.5,
+            if hero { 13.0 } else { 11.0 },
+            if hero { theme::DARK_INK } else { p.text_primary },
+        );
+        hits.push(HitRegion {
+            id,
+            rect: br,
+            action: Action::MediaTargetControl(target, cmd),
+            right_action: None,
+            tooltip: None,
+            slider: None,
+        });
+    }
+
+    ctx.pop_clip();
 }

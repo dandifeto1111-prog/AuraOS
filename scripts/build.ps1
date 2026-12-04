@@ -1,6 +1,6 @@
 ﻿param(
-    [string]$Version = "5.7.0",
-    [string]$Changelog = "v5.7.0: Instalador unico todo-en-uno (.exe), AuraBeats DAW + ArtCraft Suite en Aura Studio, desinstalacion limpia sin rastros desde Restaurar Windows (Explorer y Ctrl+Shift+Esc intactos) y optimizacion profunda de CPU/GPU/RAM."
+    [string]$Version = "6.1.0",
+    [string]$Changelog = "v6.1.0: Bloom Dynamic Island + Dock auto-ocultable, revelado por bordes en pantalla completa, AuraNotify movil, AuraAPK con WSA nativo automatico y correcciones de estabilidad."
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,25 +30,66 @@ if (-not $hasMsvc) {
     $cargoArgsPrefix = @("+stable-x86_64-pc-windows-gnu")
 }
 
-Write-Host "Compilando AuraOS Suite v$Version (11 binarios 100% Rust + paquete integrado en AuraShell-Setup.exe)..." -ForegroundColor Cyan
-Set-Location $root
-$buildArgs = $cargoArgsPrefix + @(
-    "build", "--release",
-    "--bin", "AuraShell", "--bin", "AuraWallpaper", "--bin", "AuraFiles", "--bin", "AuraPhotos",
-    "--bin", "AuraPlayer", "--bin", "AuraNotes", "--bin", "AuraLock", "--bin", "AuraSettings",
-    "--bin", "AuraTasks", "--bin", "AuraPDF", "--bin", "AuraShot"
+$auraFilesRepo = "D:\AuraFiles"
+$useExternalAuraFiles = Test-Path (Join-Path $auraFilesRepo "Cargo.toml")
+
+if ($useExternalAuraFiles) {
+    Write-Host "Compilando AuraFiles GPUI (WinDirStat++ integrado) desde $auraFilesRepo..." -ForegroundColor Cyan
+    Push-Location $auraFilesRepo
+    try {
+        & cargo build --release -p rf-app --bin rustyfiles
+        if ($LASTEXITCODE -ne 0) { Write-Error "Falló cargo build --release en $auraFilesRepo" }
+    } finally {
+        Pop-Location
+    }
+    Copy-Item (Join-Path $auraFilesRepo "target\release\rustyfiles.exe") (Join-Path $appDir "AuraFiles.exe") -Force
+    $afLicense = Join-Path $auraFilesRepo "LICENSE"
+    if (Test-Path $afLicense) {
+        Copy-Item $afLicense (Join-Path $appDir "AuraFiles-LICENSE.txt") -Force
+    }
+}
+
+# Copy standalone Aura Media Suite binaries when already built in sibling repos
+$extApps = @(
+    @{ Name = "AuraSpotify"; Exe = "D:\AuraSpotifast\target\release\spotifast.exe"; Lic = "D:\AuraSpotifast\LICENSE" },
+    @{ Name = "AuraMusic";   Exe = "D:\AuraYTM\target\release\ytm-rs.exe";         Lic = "D:\AuraYTM\LICENSE" },
+    @{ Name = "AuraTube";    Exe = "D:\AuraTube\target\release\aura_tube.exe";      Lic = "" }
 )
+foreach ($ea in $extApps) {
+    if (Test-Path $ea.Exe) {
+        Copy-Item $ea.Exe (Join-Path $appDir ($ea.Name + ".exe")) -Force
+    }
+    if ($ea.Lic -and (Test-Path $ea.Lic)) {
+        Copy-Item $ea.Lic (Join-Path $appDir ($ea.Name + "-LICENSE.txt")) -Force
+    }
+}
+
+Write-Host "Compilando AuraOS Suite v$Version (binarios 100% Rust + paquete integrado en AuraShell-Setup.exe)..." -ForegroundColor Cyan
+Set-Location $root
+$osBinTargets = @(
+    "AuraShell", "AuraWallpaper", "AuraPhotos", "AuraPlayer", "AuraNotes",
+    "AuraLock", "AuraSettings", "AuraTasks", "AuraPDF", "AuraShot", "AuraAPK"
+)
+if (-not $useExternalAuraFiles) {
+    $osBinTargets += "AuraFiles"
+}
+$buildArgs = $cargoArgsPrefix + @("build", "--release")
+foreach ($t in $osBinTargets) {
+    $buildArgs += @("--bin", $t)
+}
 & cargo @buildArgs
 if ($LASTEXITCODE -ne 0) { Write-Error "Falló cargo build --release" }
+
+foreach ($t in $osBinTargets) {
+    $exe = "$t.exe"
+    Copy-Item (Join-Path $root "target\release\$exe") (Join-Path $appDir $exe) -Force
+}
 
 $bins = @(
     "AuraShell.exe", "AuraWallpaper.exe", "AuraFiles.exe", "AuraPhotos.exe", "AuraPlayer.exe",
     "AuraNotes.exe", "AuraLock.exe", "AuraSettings.exe", "AuraTasks.exe",
-    "AuraPDF.exe", "AuraShot.exe"
-)
-foreach ($b in $bins) {
-    Copy-Item (Join-Path $root "target\release\$b") (Join-Path $appDir $b) -Force
-}
+    "AuraPDF.exe", "AuraShot.exe", "AuraAPK.exe", "AuraSpotify.exe", "AuraMusic.exe", "AuraTube.exe"
+) | Where-Object { Test-Path (Join-Path $appDir $_) }
 
 # Copy ALL `.ico` and `*_256.png` companion icons from assets/icons into app/
 $iconsDir = Join-Path $root "assets\icons"

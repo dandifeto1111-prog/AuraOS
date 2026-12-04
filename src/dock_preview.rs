@@ -263,7 +263,7 @@ impl DockPreviewPopup {
         }
 
         let px = x.clamp(8, (screen_w - PREVIEW_W - 8).max(8));
-        let py = y.clamp(40, (screen_h - PREVIEW_H - 8).max(40));
+        let py = y.clamp(8, (screen_h - PREVIEW_H - 8).max(8));
         self.bounds = RECT {
             left: px,
             top: py,
@@ -337,7 +337,7 @@ impl DockPreviewPopup {
             && cx >= self.bounds.left - 8
             && cx <= self.bounds.right + 8
             && cy >= self.bounds.top - 8
-            && cy <= self.bounds.bottom + 8
+            && cy <= self.bounds.bottom + 32
     }
 
     fn unregister_thumb(&mut self) {
