@@ -67,12 +67,35 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
     }
     ctx.draw_text("Centro AuraOS", Rect::new(lx + 56.0, y, 120.0, 22.0), TextStyle::Title14Semi, p.text_primary);
 
-    // Uptime badge (illogical-impulse touch!)
-    let up_r = Rect::new(lx + 178.0, y + 2.0, 96.0, 18.0);
+    // Uptime badge (illogical-impulse touch!) + quick Record pill + Settings
+    let up_r = Rect::new(lx + 174.0, y + 2.0, 74.0, 18.0);
     ctx.fill_rrect(up_r, 9.0, p.pill_subtle);
     ctx.draw_text_center(&state.uptime_label, up_r, TextStyle::Small9Reg, p.text_tertiary);
 
-    let aura_cfg_r = Rect::new(lx + cw - 82.0, y, 82.0, 22.0);
+    let rec_r = Rect::new(lx + 254.0, y + 1.0, 62.0, 20.0);
+    let rec_hov = state.hovered_id.as_deref() == Some("cc_rec");
+    ctx.fill_card(
+        rec_r,
+        10.0,
+        if rec_hov { theme::CORAL } else { theme::CORAL_BG },
+        theme::CORAL,
+    );
+    ctx.draw_text_center(
+        "● Grabar",
+        rec_r,
+        TextStyle::Small9Reg,
+        if rec_hov { theme::CRISP_WHITE } else { theme::CORAL },
+    );
+    hits.push(HitRegion {
+        id: "cc_rec".into(),
+        rect: rec_r,
+        action: Action::LaunchAuraRecorder,
+        right_action: Some(Action::LaunchAuraShot),
+        tooltip: Some("Grabar pantalla o GIF (Win+Shift+R)".into()),
+        slider: None,
+    });
+
+    let aura_cfg_r = Rect::new(lx + cw - 52.0, y, 52.0, 22.0);
     ctx.draw_text_right("Ajustes", aura_cfg_r, TextStyle::Body11Med, p.accent_light);
     hits.push(HitRegion {
         id: "cc_wincfg".into(),

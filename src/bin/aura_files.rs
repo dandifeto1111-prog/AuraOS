@@ -20,10 +20,10 @@ use aura_os::renderer::{DrawCtx, GpuEngine, Rect, TextStyle, WindowSurface};
 use aura_os::system::get_local_drives;
 use aura_os::theme::{self, VectorIcon};
 use aura_os::win32_shell::{self, to_wide};
+use aura_os::zip_util;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::os::windows::fs::MetadataExt;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -1388,22 +1388,8 @@ impl FilesRuntime {
                     self.show_toast(format!("Comprimiendo {} elementos en ZIP...", n), true);
                     std::thread::spawn(move || {
                         let out = dst_dir.join(format!("Seleccion_{}_archivos.zip", n));
-                        let list = paths
-                            .iter()
-                            .map(|p| format!("'{}'", p.replace('\'', "''")))
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        let cmd = format!(
-                            "Compress-Archive -Path @({}) -DestinationPath '{}' -Force",
-                            list,
-                            out.to_string_lossy().replace('\'', "''")
-                        );
-                        let ok = std::process::Command::new("powershell.exe")
-                            .args(["-NoProfile", "-Command", &cmd])
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .status()
-                            .map(|s| s.success())
-                            .unwrap_or(false);
+                        let src_paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+                        let ok = zip_util::compress_paths_to_zip(&src_paths, &out).is_ok();
                         let _ = tx.send(BgMessage::Toast {
                             text: if ok {
                                 format!("{} elementos comprimidos en ZIP", n)
@@ -1482,11 +1468,7 @@ impl FilesRuntime {
             FileAction::QuickRotate90(path) => {
                 let tx = self.bg_tx.clone();
                 std::thread::spawn(move || {
-                    let py = format!(
-                        "from PIL import Image; p=r'{}'; Image.open(p).rotate(-90, expand=True).save(p)",
-                        path
-                    );
-                    let ok = std::process::Command::new("python").args(["-c", &py]).status().map(|s| s.success()).unwrap_or(false);
+                    let ok = native_rotate_image_90_cw(Path::new(&path)).is_ok();
                     let _ = tx.send(BgMessage::Toast {
                         text: if ok { "Imagen rotada 90°".into() } else { "Error al rotar imagen".into() },
                         ok,
@@ -1500,12 +1482,7 @@ impl FilesRuntime {
                     let p = Path::new(&path);
                     let is_png = p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("png")).unwrap_or(false);
                     let dst = p.with_extension(if is_png { "jpg" } else { "png" });
-                    let py = if is_png {
-                        format!("from PIL import Image; Image.open(r'{}').convert('RGB').save(r'{}', quality=94)", path, dst.to_string_lossy())
-                    } else {
-                        format!("from PIL import Image; Image.open(r'{}').save(r'{}')", path, dst.to_string_lossy())
-                    };
-                    let ok = std::process::Command::new("python").args(["-c", &py]).status().map(|s| s.success()).unwrap_or(false);
+                    let ok = native_convert_image(p, &dst).is_ok();
                     let _ = tx.send(BgMessage::Toast {
                         text: if ok { format!("Convertido a {}", if is_png { "JPG" } else { "PNG" }) } else { "Error al convertir".into() },
                         ok,
@@ -1519,19 +1496,13 @@ impl FilesRuntime {
                 self.show_toast(if is_zip { "Extrayendo ZIP..." } else { "Comprimiendo a ZIP..." }, true);
                 std::thread::spawn(move || {
                     let p = Path::new(&path);
-                    let cmd = if is_zip {
+                    let ok = if is_zip {
                         let out = p.with_extension("");
-                        format!("Expand-Archive -Path '{}' -DestinationPath '{}' -Force", path.replace('\'', "''"), out.to_string_lossy().replace('\'', "''"))
+                        zip_util::extract_zip_to_dir(p, &out).is_ok()
                     } else {
-                        let out = format!("{}.zip", path);
-                        format!("Compress-Archive -Path '{}' -DestinationPath '{}' -Force", path.replace('\'', "''"), out.replace('\'', "''"))
+                        let out = PathBuf::from(format!("{}.zip", path));
+                        zip_util::compress_paths_to_zip(&[p.to_path_buf()], &out).is_ok()
                     };
-                    let ok = std::process::Command::new("powershell.exe")
-                        .args(["-NoProfile", "-Command", &cmd])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
                     let _ = tx.send(BgMessage::Toast {
                         text: if ok { if is_zip { "ZIP extraído correctamente".into() } else { "Archivo comprimido en ZIP".into() } } else { "Error con ZIP".into() },
                         ok,
@@ -3916,6 +3887,162 @@ fn capture_aurafiles_png(out_png: &Path, dir: PathBuf, analyzer_mode: bool) {
         let mut h = Vec::new();
         let _ = render_files_ui(ctx, &snap, 1240.0, 760.0, &mut h);
     });
+}
+
+fn native_wic_decode_bgra(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| e.to_string())?;
+        let wp = to_wide(&path.to_string_lossy());
+        let dec = wic
+            .CreateDecoderFromFilename(
+                PCWSTR(wp.as_ptr()),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .map_err(|e| e.to_string())?;
+        let frame = dec.GetFrame(0).map_err(|e| e.to_string())?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        frame.GetSize(&mut w, &mut h).map_err(|e| e.to_string())?;
+        if w == 0 || h == 0 {
+            return Err("Empty image dimensions".into());
+        }
+        let conv = wic.CreateFormatConverter().map_err(|e| e.to_string())?;
+        conv.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .map_err(|e| e.to_string())?;
+        let stride = w * 4;
+        let mut buf = vec![0u8; (stride * h) as usize];
+        conv.CopyPixels(std::ptr::null(), stride, &mut buf)
+            .map_err(|e| e.to_string())?;
+        let _ = conv.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSource>();
+        Ok((w, h, buf))
+    }
+}
+
+fn native_wic_encode_bgra(path: &Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), String> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
+        GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
+        WICBitmapEncoderNoCache,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+    let is_jpg = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "jpg" | "jpeg"))
+        .unwrap_or(false);
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| e.to_string())?;
+        let stream = wic.CreateStream().map_err(|e| e.to_string())?;
+        let wp = to_wide(&path.to_string_lossy());
+        stream
+            .InitializeFromFilename(PCWSTR(wp.as_ptr()), windows::Win32::Foundation::GENERIC_WRITE.0)
+            .map_err(|e| e.to_string())?;
+        if is_jpg {
+            let mut bgr24 = Vec::with_capacity(w as usize * h as usize * 3);
+            for px in bgra.chunks_exact(4) {
+                bgr24.push(px[0]);
+                bgr24.push(px[1]);
+                bgr24.push(px[2]);
+            }
+            let bmp = wic
+                .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat24bppBGR, w * 3, &bgr24)
+                .map_err(|e| e.to_string())?;
+            let enc = wic
+                .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+                .map_err(|e| e.to_string())?;
+            enc.Initialize(&stream, WICBitmapEncoderNoCache)
+                .map_err(|e| e.to_string())?;
+            let mut frame = None;
+            let mut bag = None;
+            enc.CreateNewFrame(&mut frame, &mut bag)
+                .map_err(|e| e.to_string())?;
+            let frame = frame.ok_or("Missing JPEG frame")?;
+            frame.Initialize(bag.as_ref()).map_err(|e| e.to_string())?;
+            frame.SetSize(w, h).map_err(|e| e.to_string())?;
+            let mut pf = GUID_WICPixelFormat24bppBGR;
+            frame.SetPixelFormat(&mut pf).map_err(|e| e.to_string())?;
+            frame.WriteSource(&bmp, std::ptr::null()).map_err(|e| e.to_string())?;
+            frame.Commit().map_err(|e| e.to_string())?;
+            enc.Commit().map_err(|e| e.to_string())?;
+        } else {
+            let bmp = wic
+                .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGRA, w * 4, bgra)
+                .map_err(|e| e.to_string())?;
+            let enc = wic
+                .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+                .map_err(|e| e.to_string())?;
+            enc.Initialize(&stream, WICBitmapEncoderNoCache)
+                .map_err(|e| e.to_string())?;
+            let mut frame = None;
+            let mut bag = None;
+            enc.CreateNewFrame(&mut frame, &mut bag)
+                .map_err(|e| e.to_string())?;
+            let frame = frame.ok_or("Missing PNG frame")?;
+            frame.Initialize(bag.as_ref()).map_err(|e| e.to_string())?;
+            frame.SetSize(w, h).map_err(|e| e.to_string())?;
+            let mut pf = GUID_WICPixelFormat32bppBGRA;
+            frame.SetPixelFormat(&mut pf).map_err(|e| e.to_string())?;
+            frame.WriteSource(&bmp, std::ptr::null()).map_err(|e| e.to_string())?;
+            frame.Commit().map_err(|e| e.to_string())?;
+            enc.Commit().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn rotate_bgra_90_cw(w: u32, h: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
+    let nw = h;
+    let nh = w;
+    let mut dst = vec![0u8; src.len()];
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let nw_us = nw as usize;
+    for y in 0..h_us {
+        for x in 0..w_us {
+            let si = (y * w_us + x) * 4;
+            let dx = h_us - 1 - y;
+            let dy = x;
+            let di = (dy * nw_us + dx) * 4;
+            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    (nw, nh, dst)
+}
+
+fn native_rotate_image_90_cw(path: &Path) -> Result<(), String> {
+    let (w, h, bgra) = native_wic_decode_bgra(path)?;
+    let (nw, nh, rot) = rotate_bgra_90_cw(w, h, &bgra);
+    native_wic_encode_bgra(path, nw, nh, &rot)
+}
+
+fn native_convert_image(src: &Path, dst: &Path) -> Result<(), String> {
+    let (w, h, bgra) = native_wic_decode_bgra(src)?;
+    native_wic_encode_bgra(dst, w, h, &bgra)
 }
 
 #[cfg(test)]

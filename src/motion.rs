@@ -25,15 +25,49 @@ impl CubicBezier {
 
     pub fn eval(&self, t: f32) -> f32 {
         let x = t.clamp(0.0, 1.0);
-        if x <= 0.0 { return 0.0; }
-        if x >= 1.0 { return 1.0; }
-        // Solve bezier_x(u) = x via Newton-Raphson (5 fast iterations)
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x >= 1.0 {
+            return 1.0;
+        }
+        // Solve bezier_x(u) = x via Newton-Raphson with bounded bisection fallback
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
         let mut u = x;
-        for _ in 0..5 {
+        for _ in 0..6 {
             let bx = sample_curve(self.x1, self.x2, u) - x;
+            if bx.abs() < 1e-6 {
+                return sample_curve(self.y1, self.y2, u);
+            }
+            if bx < 0.0 {
+                lo = lo.max(u);
+            } else {
+                hi = hi.min(u);
+            }
             let dx = sample_curve_deriv(self.x1, self.x2, u);
-            if dx.abs() < 1e-6 { break; }
-            u = (u - bx / dx).clamp(0.0, 1.0);
+            if dx.abs() < 1e-5 {
+                u = 0.5 * (lo + hi);
+            } else {
+                let next = u - bx / dx;
+                if next <= lo || next >= hi {
+                    u = 0.5 * (lo + hi);
+                } else {
+                    u = next;
+                }
+            }
+        }
+        for _ in 0..8 {
+            let bx = sample_curve(self.x1, self.x2, u) - x;
+            if bx.abs() < 1e-6 {
+                break;
+            }
+            if bx < 0.0 {
+                lo = u;
+            } else {
+                hi = u;
+            }
+            u = 0.5 * (lo + hi);
         }
         sample_curve(self.y1, self.y2, u)
     }
@@ -81,6 +115,26 @@ impl Spring {
         Self::new(initial, 290.0, 30.0)
     }
 
+    /// Crisp topbar / notch auto-hide reveal spring (fast, near-critically damped)
+    pub fn top_reveal(initial: f32) -> Self {
+        Self::new(initial, 440.0, 38.0)
+    }
+
+    /// Smooth window open scale/opacity spring (subtle organic settle)
+    pub fn window_open(initial: f32) -> Self {
+        Self::new(initial, 380.0, 32.0)
+    }
+
+    /// Snappy window close scale/opacity spring (zero bounce exit)
+    pub fn window_close(initial: f32) -> Self {
+        Self::new(initial, 520.0, 44.0)
+    }
+
+    /// Dynamic Island / Bloom Notch width, height & corner radius morph spring
+    pub fn notch_morph(initial: f32) -> Self {
+        Self::new(initial, 410.0, 31.0)
+    }
+
     pub fn set_target(&mut self, target: f32) {
         self.target = target;
     }
@@ -91,15 +145,73 @@ impl Spring {
         self.velocity = 0.0;
     }
 
-    /// Advance spring by dt seconds (returns true while still moving)
+    /// Advance spring by `dt_sec` seconds using an exact analytical damped harmonic oscillator.
+    /// Frame-rate invariant across 60Hz, 120Hz, 144Hz, and 240Hz; preserves velocity on target reversal.
     pub fn step(&mut self, dt_sec: f32) -> bool {
-        let dt = dt_sec.clamp(0.001, 0.033);
-        let disp = self.value - self.target;
-        let force = -self.stiffness * disp - self.damping * self.velocity;
-        self.velocity += force * dt;
-        self.value += self.velocity * dt;
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return self.is_moving();
+        }
+        if !self.is_moving() {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
 
-        if (self.value - self.target).abs() < 0.0012 && self.velocity.abs() < 0.004 {
+        // Cap extreme single-frame stalls (e.g. debugger/sleep) while keeping 60..1000Hz exact.
+        let dt = (dt_sec as f64).min(0.1);
+        let k = (self.stiffness as f64).max(0.0);
+        let c = (self.damping as f64).max(0.0);
+        let target = self.target as f64;
+        let y0 = (self.value as f64) - target;
+        let v0 = self.velocity as f64;
+
+        let (y_next, v_next) = if k <= 1e-9 {
+            // Degenerate zero-stiffness viscous drag
+            if c <= 1e-9 {
+                (y0 + v0 * dt, v0)
+            } else {
+                let e = (-c * dt).exp();
+                (y0 + v0 * (1.0 - e) / c, v0 * e)
+            }
+        } else {
+            let gamma = 0.5 * c;
+            let disc = gamma * gamma - k;
+            if disc < -1e-9 {
+                // Underdamped oscillator
+                let wd = (-disc).sqrt();
+                let decay = (-gamma * dt).exp();
+                let (sin_w, cos_w) = (wd * dt).sin_cos();
+                let a = y0;
+                let b = (v0 + gamma * y0) / wd;
+                let y = decay * (a * cos_w + b * sin_w);
+                let v = decay * (v0 * cos_w - ((gamma * v0 + k * y0) / wd) * sin_w);
+                (y, v)
+            } else if disc <= 1e-9 {
+                // Critically damped oscillator
+                let decay = (-gamma * dt).exp();
+                let b = v0 + gamma * y0;
+                let y = decay * (y0 + b * dt);
+                let v = decay * (v0 - gamma * b * dt);
+                (y, v)
+            } else {
+                // Overdamped oscillator
+                let sqrt_d = disc.sqrt();
+                let r1 = -gamma + sqrt_d;
+                let r2 = -gamma - sqrt_d;
+                let c2 = (v0 - r1 * y0) / (r2 - r1);
+                let c1 = y0 - c2;
+                let e1 = (r1 * dt).exp();
+                let e2 = (r2 * dt).exp();
+                let y = c1 * e1 + c2 * e2;
+                let v = c1 * r1 * e1 + c2 * r2 * e2;
+                (y, v)
+            }
+        };
+
+        self.value = (target + y_next) as f32;
+        self.velocity = v_next as f32;
+
+        if !self.is_moving() {
             self.value = self.target;
             self.velocity = 0.0;
             false
@@ -173,7 +285,10 @@ impl Tween {
         if !self.active {
             return false;
         }
-        self.elapsed_ms += dt_ms.clamp(1.0, 50.0);
+        if !dt_ms.is_finite() || dt_ms <= 0.0 {
+            return self.active;
+        }
+        self.elapsed_ms += dt_ms.min(100.0);
         let t = (self.elapsed_ms / self.duration_ms).clamp(0.0, 1.0);
         let eased = self.curve.eval(t);
         self.value = self.start + (self.target - self.start) * eased;

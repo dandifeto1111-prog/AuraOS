@@ -12,6 +12,7 @@ use aura_os::renderer::{DrawCtx, GpuEngine, Rect, TextStyle, WindowSurface};
 use aura_os::theme::{self, VectorIcon};
 use aura_os::win32_shell;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
@@ -20,9 +21,33 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
+use windows::core::{GUID, Interface, PCWSTR, PROPVARIANT};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Media::MediaFoundation::{
+    IMFAttributes, IMFDXGIDeviceManager, IMFSourceReader, MFCreateAttributes,
+    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio,
+    MFMediaType_Video, MFAudioFormat_AAC, MFAudioFormat_FLAC, MFAudioFormat_MP3, MFAudioFormat_PCM,
+    MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_MJPG,
+    MFVideoFormat_RGB32, MFVideoFormat_WMV3, MFSTARTUP_NOSOCKET, MF_LOW_LATENCY,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
+    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SPACE,
 };
@@ -39,6 +64,8 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 const TIMER_FRAME: usize = 30;
 const TOP_BAR_H: f32 = 44.0;
 const CTRL_BAR_H: f32 = 86.0;
+const PCM_RATE: u32 = 48_000;
+const PCM_CHANNELS: u32 = 2;
 
 // ==================== MINIMAL WIN32 WINMM.DLL WAVEOUT STEREO ENGINE ====================
 
@@ -101,7 +128,192 @@ struct MediaInfo {
     fps: f64,
     has_video: bool,
     has_audio: bool,
+    from_mf: bool,
     codec: String,
+}
+
+struct MfComGuard {
+    mf_ok: bool,
+    co_owned: bool,
+}
+
+impl MfComGuard {
+    fn init() -> Option<Self> {
+        unsafe {
+            let co_owned = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok() {
+                Some(Self { mf_ok: true, co_owned })
+            } else {
+                if co_owned {
+                    CoUninitialize();
+                }
+                None
+            }
+        }
+    }
+}
+
+impl Drop for MfComGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if self.mf_ok {
+                let _ = MFShutdown();
+            }
+            if self.co_owned {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn label_for_video_subtype(g: GUID) -> &'static str {
+    if g == MFVideoFormat_H264 {
+        "H.264"
+    } else if g == MFVideoFormat_HEVC {
+        "HEVC"
+    } else if g == MFVideoFormat_WMV3 {
+        "WMV3"
+    } else if g == MFVideoFormat_MJPG {
+        "MJPG"
+    } else {
+        "VIDEO"
+    }
+}
+
+fn label_for_audio_subtype(g: GUID) -> &'static str {
+    if g == MFAudioFormat_AAC {
+        "AAC"
+    } else if g == MFAudioFormat_MP3 {
+        "MP3"
+    } else if g == MFAudioFormat_FLAC {
+        "FLAC"
+    } else if g == MFAudioFormat_PCM {
+        "PCM"
+    } else {
+        "AUDIO"
+    }
+}
+
+fn try_create_dxgi_video_mgr() -> Option<(ID3D11Device, IMFDXGIDeviceManager)> {
+    unsafe {
+        let mut dev: Option<ID3D11Device> = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            None,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut dev),
+            None,
+            None,
+        )
+        .ok()?;
+        let dev = dev?;
+        if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+        let mut token = 0u32;
+        let mut mgr: Option<IMFDXGIDeviceManager> = None;
+        MFCreateDXGIDeviceManager(&mut token, &mut mgr).ok()?;
+        let mgr = mgr?;
+        mgr.ResetDevice(&dev, token).ok()?;
+        Some((dev, mgr))
+    }
+}
+
+fn copy_rgb32_to_bgra(src: &[u8], w: u32, h: u32, stride: i32, dst: &mut Vec<u8>) {
+    let row_bytes = (w as usize) * 4;
+    let needed = row_bytes * (h as usize);
+    if dst.len() != needed {
+        dst.resize(needed, 255);
+    }
+    let abs_stride = stride.unsigned_abs() as usize;
+    let bottom_up = stride < 0;
+    if abs_stride < row_bytes || src.len() < abs_stride * (h as usize) {
+        return;
+    }
+    if !bottom_up && abs_stride == row_bytes {
+        dst.copy_from_slice(&src[..needed]);
+    } else {
+        for y in 0..h as usize {
+            let sy = if bottom_up { (h as usize) - 1 - y } else { y };
+            let srow = &src[sy * abs_stride..sy * abs_stride + row_bytes];
+            let drow = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+            drow.copy_from_slice(srow);
+        }
+    }
+}
+
+fn probe_media_mf(path: &Path) -> Option<MediaInfo> {
+    if !path.is_file() {
+        return None;
+    }
+    let _guard = MfComGuard::init()?;
+    let wpath = win32_shell::to_wide(&path.to_string_lossy());
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let audio_only_ext = win32_shell::is_audio_ext(ext);
+
+    unsafe {
+        let reader = MFCreateSourceReaderFromURL(PCWSTR(wpath.as_ptr()), None).ok()?;
+        let mut info = MediaInfo {
+            fps: 30.0,
+            ..Default::default()
+        };
+
+        if let Ok(pv) =
+            reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+        {
+            let ticks = u64::try_from(&pv)
+                .or_else(|_| i64::try_from(&pv).map(|v| v.max(0) as u64))
+                .unwrap_or(0);
+            if ticks > 0 {
+                info.duration = ticks as f64 / 10_000_000.0;
+            }
+        }
+
+        if !audio_only_ext {
+            if let Ok(vt) = reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0) {
+                info.has_video = true;
+                if let Ok(fsz) = vt.GetUINT64(&MF_MT_FRAME_SIZE) {
+                    info.src_w = (fsz >> 32) as u32;
+                    info.src_h = (fsz & 0xFFFF_FFFF) as u32;
+                }
+                if let Ok(fr) = vt.GetUINT64(&MF_MT_FRAME_RATE) {
+                    let num = (fr >> 32) as f64;
+                    let den = (fr & 0xFFFF_FFFF) as f64;
+                    if den > 0.0 && num > 0.0 {
+                        info.fps = (num / den).clamp(10.0, 120.0);
+                    }
+                }
+                if let Ok(sub) = vt.GetGUID(&MF_MT_SUBTYPE) {
+                    info.codec = label_for_video_subtype(sub).to_string();
+                }
+            }
+        }
+
+        if let Ok(at) = reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, 0) {
+            info.has_audio = true;
+            if info.codec.is_empty() {
+                if let Ok(sub) = at.GetGUID(&MF_MT_SUBTYPE) {
+                    info.codec = label_for_audio_subtype(sub).to_string();
+                }
+            }
+        }
+
+        if !info.has_video && !info.has_audio {
+            return None;
+        }
+        if info.has_video {
+            let sw = if info.src_w > 0 { info.src_w } else { 1280 };
+            let sh = if info.src_h > 0 { info.src_h } else { 720 };
+            let scale = (1920.0 / sw as f64).min(1080.0 / sh as f64).min(1.0);
+            info.dec_w = (((sw as f64 * scale) as u32) & !1).max(64);
+            info.dec_h = (((sh as f64 * scale) as u32) & !1).max(64);
+        }
+        info.from_mf = true;
+        Some(info)
+    }
 }
 
 struct SharedFrame {
@@ -165,6 +377,10 @@ impl Drop for PlaybackSession {
 }
 
 fn probe_media(path: &Path) -> MediaInfo {
+    if let Some(mf_info) = probe_media_mf(path) {
+        return mf_info;
+    }
+
     let mut info = MediaInfo {
         fps: 30.0,
         ..Default::default()
@@ -228,7 +444,7 @@ fn probe_media(path: &Path) -> MediaInfo {
                     if let Some((a, b)) = v.split_once('/') {
                         if let (Ok(na), Ok(nb)) = (a.parse::<f64>(), b.parse::<f64>()) {
                             if nb > 0.0 && na > 0.0 {
-                                info.fps = (na / nb).clamp(12.0, 60.0);
+                                info.fps = (na / nb).clamp(12.0, 120.0);
                             }
                         }
                     }
@@ -244,7 +460,7 @@ fn probe_media(path: &Path) -> MediaInfo {
     if info.has_video {
         let sw = if info.src_w > 0 { info.src_w } else { 1280 };
         let sh = if info.src_h > 0 { info.src_h } else { 720 };
-        let scale = (1280.0 / sw as f64).min(720.0 / sh as f64).min(1.0);
+        let scale = (1920.0 / sw as f64).min(1080.0 / sh as f64).min(1.0);
         let dw = (((sw as f64 * scale) as u32) / 2 * 2).max(64);
         let dh = (((sh as f64 * scale) as u32) / 2 * 2).max(64);
         info.dec_w = dw;
@@ -255,7 +471,261 @@ fn probe_media(path: &Path) -> MediaInfo {
     info
 }
 
-fn spawn_playback_session(
+fn pump_pcm_to_waveout<F>(
+    mut read_chunk: F,
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+    vol_pct: &AtomicU32,
+    muted: &AtomicBool,
+    frame: &Mutex<SharedFrame>,
+    audio_only: bool,
+) where
+    F: FnMut(&mut [u8]) -> usize,
+{
+    let wfx = WaveFormatEx {
+        format_tag: 1,
+        channels: PCM_CHANNELS as u16,
+        samples_per_sec: PCM_RATE,
+        avg_bytes_per_sec: PCM_RATE * 4,
+        block_align: 4,
+        bits_per_sample: 16,
+        cb_size: 0,
+    };
+
+    let mut hwo: *mut c_void = std::ptr::null_mut();
+    let open_res = unsafe { waveOutOpen(&mut hwo, WAVE_MAPPER, &wfx, 0, 0, 0) };
+    if open_res != 0 || hwo.is_null() {
+        return;
+    }
+
+    const SLOTS: usize = 5;
+    const CHUNK: usize = 4096;
+    let mut bufs: Vec<Vec<u8>> = (0..SLOTS).map(|_| vec![0u8; CHUNK]).collect();
+    let mut hdrs: Vec<WaveHdr> = (0..SLOTS)
+        .map(|_| WaveHdr {
+            lp_data: std::ptr::null_mut(),
+            dw_buffer_length: 0,
+            dw_bytes_recorded: 0,
+            dw_user: 0,
+            dw_flags: WHDR_DONE,
+            dw_loops: 0,
+            lp_next: std::ptr::null_mut(),
+            reserved: 0,
+        })
+        .collect();
+    let mut prepared = [false; SLOTS];
+    let mut slot = 0usize;
+    let mut was_paused = false;
+    let mut last_vol_word = u32::MAX;
+
+    if paused.load(Ordering::Relaxed) {
+        unsafe {
+            waveOutPause(hwo);
+        }
+        was_paused = true;
+    }
+
+    let mut tmp = vec![0u8; CHUNK];
+    while !stop.load(Ordering::Relaxed) {
+        let is_m = muted.load(Ordering::Relaxed);
+        let vp = if is_m { 0 } else { vol_pct.load(Ordering::Relaxed).min(100) };
+        let ch_v = ((vp * 0xFFFF) / 100) as u32;
+        let vol_word = ch_v | (ch_v << 16);
+        if vol_word != last_vol_word {
+            unsafe {
+                waveOutSetVolume(hwo, vol_word);
+            }
+            last_vol_word = vol_word;
+        }
+
+        let is_p = paused.load(Ordering::Relaxed);
+        if is_p != was_paused {
+            unsafe {
+                if is_p {
+                    waveOutPause(hwo);
+                } else {
+                    waveOutRestart(hwo);
+                }
+            }
+            was_paused = is_p;
+        }
+        if is_p {
+            std::thread::sleep(Duration::from_millis(12));
+            continue;
+        }
+
+        while (hdrs[slot].dw_flags & WHDR_DONE) == 0 && !stop.load(Ordering::Relaxed) {
+            if paused.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        if stop.load(Ordering::Relaxed) || paused.load(Ordering::Relaxed) {
+            continue;
+        }
+
+        if prepared[slot] {
+            unsafe {
+                waveOutUnprepareHeader(hwo, &mut hdrs[slot], std::mem::size_of::<WaveHdr>() as u32);
+            }
+            prepared[slot] = false;
+        }
+
+        let read_total = read_chunk(&mut tmp);
+        if read_total == 0 {
+            if audio_only {
+                if let Ok(mut f) = frame.lock() {
+                    f.eof = true;
+                }
+            }
+            break;
+        }
+
+        if audio_only {
+            let samples = read_total / 4;
+            let step = (samples / 28).max(1);
+            let mut bars = [0.0f32; 28];
+            for (b, out_bar) in bars.iter_mut().enumerate() {
+                let start_s = b * step;
+                let end_s = ((b + 1) * step).min(samples);
+                let mut acc = 0.0f32;
+                let mut cnt = 0;
+                for s_i in start_s..end_s {
+                    let off = s_i * 4;
+                    let l = i16::from_le_bytes([tmp[off], tmp[off + 1]]) as f32 / 32768.0;
+                    let r = i16::from_le_bytes([tmp[off + 2], tmp[off + 3]]) as f32 / 32768.0;
+                    acc += (l.abs() + r.abs()) * 0.5;
+                    cnt += 1;
+                }
+                *out_bar = if cnt > 0 {
+                    (acc / cnt as f32 * 3.4).clamp(0.06, 1.0)
+                } else {
+                    0.08
+                };
+            }
+            if let Ok(mut f) = frame.lock() {
+                for i in 0..28 {
+                    f.audio_bars[i] = f.audio_bars[i] * 0.45 + bars[i] * 0.55;
+                }
+            }
+        }
+
+        bufs[slot][..read_total].copy_from_slice(&tmp[..read_total]);
+        hdrs[slot] = WaveHdr {
+            lp_data: bufs[slot].as_mut_ptr(),
+            dw_buffer_length: read_total as u32,
+            dw_bytes_recorded: 0,
+            dw_user: 0,
+            dw_flags: 0,
+            dw_loops: 0,
+            lp_next: std::ptr::null_mut(),
+            reserved: 0,
+        };
+        unsafe {
+            waveOutPrepareHeader(hwo, &mut hdrs[slot], std::mem::size_of::<WaveHdr>() as u32);
+            prepared[slot] = true;
+            waveOutWrite(hwo, &mut hdrs[slot], std::mem::size_of::<WaveHdr>() as u32);
+        }
+        slot = (slot + 1) % SLOTS;
+    }
+
+    unsafe {
+        waveOutReset(hwo);
+        for i in 0..SLOTS {
+            if prepared[i] {
+                waveOutUnprepareHeader(hwo, &mut hdrs[i], std::mem::size_of::<WaveHdr>() as u32);
+            }
+        }
+        waveOutClose(hwo);
+    }
+}
+
+fn open_mf_video_reader(
+    path: &Path,
+    target_w: u32,
+    target_h: u32,
+    start_sec: f64,
+    use_hw: bool,
+) -> Option<(
+    IMFSourceReader,
+    u32,
+    u32,
+    i32,
+    Option<ID3D11Device>,
+    Option<IMFDXGIDeviceManager>,
+)> {
+    unsafe {
+        let mut attrs: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs, 4).ok()?;
+        let attrs = attrs?;
+        let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+        let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+
+        let mut d3d_dev = None;
+        let mut dxgi_mgr = None;
+        if use_hw {
+            if let Some((dev, mgr)) = try_create_dxgi_video_mgr() {
+                let _ = attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &mgr);
+                let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1);
+                d3d_dev = Some(dev);
+                dxgi_mgr = Some(mgr);
+            } else {
+                let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+            }
+        } else {
+            let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+        }
+
+        let wpath = win32_shell::to_wide(&path.to_string_lossy());
+        let reader = MFCreateSourceReaderFromURL(PCWSTR(wpath.as_ptr()), &attrs).ok()?;
+        let all = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
+        let first_v = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        let _ = reader.SetStreamSelection(all, false);
+        reader.SetStreamSelection(first_v, true).ok()?;
+
+        let mut set_ok = false;
+        if target_w >= 64 && target_h >= 64 {
+            if let Ok(mt) = MFCreateMediaType() {
+                if mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).is_ok()
+                    && mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).is_ok()
+                    && mt
+                        .SetUINT64(&MF_MT_FRAME_SIZE, ((target_w as u64) << 32) | (target_h as u64))
+                        .is_ok()
+                    && reader.SetCurrentMediaType(first_v, None, &mt).is_ok()
+                {
+                    set_ok = true;
+                }
+            }
+        }
+        if !set_ok {
+            let mt = MFCreateMediaType().ok()?;
+            mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
+            mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).ok()?;
+            reader.SetCurrentMediaType(first_v, None, &mt).ok()?;
+        }
+
+        let cur = reader.GetCurrentMediaType(first_v).ok()?;
+        let fsz = cur.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+        let w = (fsz >> 32) as u32;
+        let h = (fsz & 0xFFFF_FFFF) as u32;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let stride = cur
+            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+            .map(|v| v as i32)
+            .unwrap_or((w * 4) as i32);
+
+        if start_sec > 0.05 {
+            let pos = PROPVARIANT::from((start_sec * 10_000_000.0) as i64);
+            let _ = reader.SetCurrentPosition(&GUID::zeroed(), &pos);
+        }
+
+        Some((reader, w, h, stride, d3d_dev, dxgi_mgr))
+    }
+}
+
+fn spawn_mf_playback_session(
     path: &Path,
     info: &MediaInfo,
     start_sec: f64,
@@ -278,52 +748,278 @@ fn spawn_playback_session(
         eof: false,
     }));
 
-    let Some(ffmpeg) = win32_shell::find_ffmpeg_tool("ffmpeg.exe") else {
-        // Zero-dependency Native Windows Media Foundation fallback when ffmpeg.exe is not installed!
-        if info.has_video {
-            let p_str = path.to_string_lossy().to_string();
-            if let Some(mut mf) = aura_os::video_decoder::NativeVideoStream::spawn(&p_str, 1280, 720, 30) {
-                let stop_mf = stop.clone();
-                let pause_mf = paused.clone();
-                let fr_mf = frame.clone();
-                std::thread::spawn(move || {
-                    let mut seq = 0u64;
-                    let mut scratch = Vec::new();
-                    while !stop_mf.load(Ordering::Relaxed) {
-                        if !pause_mf.load(Ordering::Relaxed) {
-                            if let Some((w, h)) = mf.swap_latest_frame(&mut seq, &mut scratch) {
-                                if let Ok(mut f) = fr_mf.lock() {
-                                    f.w = w;
-                                    f.h = h;
-                                    std::mem::swap(&mut f.bgra, &mut scratch);
+    if info.has_video {
+        let p_v = path.to_path_buf();
+        let stop_v = stop.clone();
+        let pause_v = paused.clone();
+        let fr_v = frame.clone();
+        let tw = info.dec_w;
+        let th = info.dec_h;
+        let spd = speed.clamp(0.25, 4.0);
+
+        std::thread::Builder::new()
+            .name("AuraPlayer-MFVideo".into())
+            .spawn(move || {
+                let Some(_guard) = MfComGuard::init() else { return };
+                let Some((reader, rw, rh, stride, _dev, _mgr)) =
+                    open_mf_video_reader(&p_v, tw, th, start_sec, true)
+                        .or_else(|| open_mf_video_reader(&p_v, tw, th, start_sec, false))
+                else {
+                    return;
+                };
+
+                let first_v = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+                let seek_100ns = (start_sec * 10_000_000.0) as i64;
+                let mut local_bgra = vec![255u8; (rw as usize) * (rh as usize) * 4];
+                let mut anchor_ts_100ns: Option<i64> = None;
+                let mut anchor_wall = Instant::now();
+
+                while !stop_v.load(Ordering::Relaxed) {
+                    if pause_v.load(Ordering::Relaxed) {
+                        let pause_t0 = Instant::now();
+                        while pause_v.load(Ordering::Relaxed) && !stop_v.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(12));
+                        }
+                        anchor_wall += pause_t0.elapsed();
+                        if stop_v.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+
+                    let mut flags = 0u32;
+                    let mut ts_100ns = 0i64;
+                    let mut sample = None;
+                    let ok = unsafe {
+                        reader.ReadSample(
+                            first_v,
+                            0,
+                            None,
+                            Some(&mut flags),
+                            Some(&mut ts_100ns),
+                            Some(&mut sample),
+                        )
+                    };
+                    if ok.is_err() || (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                        if let Ok(mut f) = fr_v.lock() {
+                            f.eof = true;
+                        }
+                        break;
+                    }
+                    let Some(samp) = sample else { continue };
+
+                    let near_seek = ts_100ns + 350_000 >= seek_100ns || anchor_ts_100ns.is_some();
+                    if near_seek {
+                        let base_ts = *anchor_ts_100ns.get_or_insert_with(|| {
+                            anchor_wall = Instant::now();
+                            ts_100ns
+                        });
+                        let media_rel_sec =
+                            ((ts_100ns - base_ts).max(0) as f64) / 10_000_000.0 / spd;
+                        let target_wall = anchor_wall + Duration::from_secs_f64(media_rel_sec);
+                        let now = Instant::now();
+                        if target_wall > now {
+                            while target_wall.saturating_duration_since(Instant::now())
+                                > Duration::from_millis(15)
+                                && !stop_v.load(Ordering::Relaxed)
+                                && !pause_v.load(Ordering::Relaxed)
+                            {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            if !stop_v.load(Ordering::Relaxed) && !pause_v.load(Ordering::Relaxed) {
+                                let final_wait = target_wall.saturating_duration_since(Instant::now());
+                                if !final_wait.is_zero() {
+                                    std::thread::sleep(final_wait);
+                                }
+                            }
+                        } else if now - target_wall > Duration::from_millis(140) {
+                            continue;
+                        }
+                    }
+
+                    unsafe {
+                        if let Ok(buf) = samp.ConvertToContiguousBuffer() {
+                            let mut ptr: *mut u8 = std::ptr::null_mut();
+                            let mut cur_len = 0u32;
+                            if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() && !ptr.is_null() {
+                                let slice = std::slice::from_raw_parts(ptr, cur_len as usize);
+                                copy_rgb32_to_bgra(slice, rw, rh, stride, &mut local_bgra);
+                                let _ = buf.Unlock();
+                                if let Ok(mut f) = fr_v.lock() {
+                                    f.w = rw;
+                                    f.h = rh;
+                                    std::mem::swap(&mut f.bgra, &mut local_bgra);
                                     f.seq = f.seq.wrapping_add(1);
                                 }
                             }
                         }
-                        std::thread::sleep(Duration::from_millis(16));
                     }
-                    mf.stop_now();
-                });
-                return Some(PlaybackSession {
-                    stop,
-                    paused,
-                    vol_pct: vol_atom,
-                    muted: mute_atom,
-                    children,
-                    frame,
-                    base_sec: start_sec,
-                    speed,
-                    started_at: Instant::now(),
-                    accum_sec: 0.0,
-                });
-            }
-        }
-        return None;
-    };
+                }
+            })
+            .ok();
+    }
 
+    if info.has_audio {
+        let p_a = path.to_path_buf();
+        let stop_a = stop.clone();
+        let pause_a = paused.clone();
+        let vol_a = vol_atom.clone();
+        let mute_a = mute_atom.clone();
+        let fr_a = frame.clone();
+        let spd_a = speed.clamp(0.5, 2.0);
+        let audio_only = !info.has_video;
+
+        std::thread::Builder::new()
+            .name("AuraPlayer-MFAudio".into())
+            .spawn(move || {
+                let Some(_guard) = MfComGuard::init() else { return };
+                let wpath = win32_shell::to_wide(&p_a.to_string_lossy());
+                let reader = unsafe {
+                    let Ok(r) = MFCreateSourceReaderFromURL(PCWSTR(wpath.as_ptr()), None) else {
+                        return;
+                    };
+                    let all = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
+                    let first_a = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+                    let _ = r.SetStreamSelection(all, false);
+                    if r.SetStreamSelection(first_a, true).is_err() {
+                        return;
+                    }
+                    let Ok(mt) = MFCreateMediaType() else { return };
+                    let _ = mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+                    let _ = mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+                    let _ = mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+                    let _ = mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, PCM_RATE);
+                    let _ = mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, PCM_CHANNELS);
+                    let _ = mt.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+                    let _ = mt.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, PCM_RATE * 4);
+                    if r.SetCurrentMediaType(first_a, None, &mt).is_err() {
+                        return;
+                    }
+                    if start_sec > 0.05 {
+                        let pos = PROPVARIANT::from((start_sec * 10_000_000.0) as i64);
+                        let _ = r.SetCurrentPosition(&GUID::zeroed(), &pos);
+                    }
+                    r
+                };
+
+                let first_a = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+                let seek_100ns = (start_sec * 10_000_000.0) as i64;
+                let mut pcm_q: VecDeque<u8> = VecDeque::with_capacity(65536);
+                let mut reached_seek = seek_100ns <= 500_000;
+                let mut eof_flag = false;
+                let mut speed_pos: f64 = 0.0;
+
+                let read_chunk = |out: &mut [u8]| -> usize {
+                    while pcm_q.len() < out.len() && !eof_flag && !stop_a.load(Ordering::Relaxed) {
+                        let mut flags = 0u32;
+                        let mut ts_100ns = 0i64;
+                        let mut sample = None;
+                        let ok = unsafe {
+                            reader.ReadSample(
+                                first_a,
+                                0,
+                                None,
+                                Some(&mut flags),
+                                Some(&mut ts_100ns),
+                                Some(&mut sample),
+                            )
+                        };
+                        if ok.is_err() || (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                            eof_flag = true;
+                            break;
+                        }
+                        if !reached_seek {
+                            if ts_100ns + 250_000 < seek_100ns {
+                                continue;
+                            }
+                            reached_seek = true;
+                        }
+                        let Some(samp) = sample else { continue };
+                        unsafe {
+                            if let Ok(buf) = samp.ConvertToContiguousBuffer() {
+                                let mut ptr: *mut u8 = std::ptr::null_mut();
+                                let mut cur_len = 0u32;
+                                if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok()
+                                    && !ptr.is_null()
+                                {
+                                    let raw = std::slice::from_raw_parts(ptr, cur_len as usize);
+                                    if (spd_a - 1.0).abs() <= 0.02 {
+                                        pcm_q.extend(raw.iter().copied());
+                                    } else {
+                                        let in_frames = raw.len() / 4;
+                                        while (speed_pos as usize) < in_frames {
+                                            let f_idx = speed_pos as usize;
+                                            let off = f_idx * 4;
+                                            pcm_q.extend(raw[off..off + 4].iter().copied());
+                                            speed_pos += spd_a;
+                                        }
+                                        speed_pos -= in_frames as f64;
+                                    }
+                                    let _ = buf.Unlock();
+                                }
+                            }
+                        }
+                    }
+
+                    let take = (pcm_q.len() & !3).min(out.len() & !3);
+                    for dst in &mut out[..take] {
+                        *dst = pcm_q.pop_front().unwrap_or(0);
+                    }
+                    take
+                };
+
+                pump_pcm_to_waveout(read_chunk, &stop_a, &pause_a, &vol_a, &mute_a, &fr_a, audio_only);
+            })
+            .ok();
+    }
+
+    Some(PlaybackSession {
+        stop,
+        paused,
+        vol_pct: vol_atom,
+        muted: mute_atom,
+        children,
+        frame,
+        base_sec: start_sec,
+        speed,
+        started_at: Instant::now(),
+        accum_sec: 0.0,
+    })
+}
+
+fn spawn_playback_session(
+    path: &Path,
+    info: &MediaInfo,
+    start_sec: f64,
+    speed: f64,
+    vol_pct: u32,
+    muted: bool,
+    start_paused: bool,
+) -> Option<PlaybackSession> {
+    if info.from_mf {
+        if let Some(sess) =
+            spawn_mf_playback_session(path, info, start_sec, speed, vol_pct, muted, start_paused)
+        {
+            return Some(sess);
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(start_paused));
+    let vol_atom = Arc::new(AtomicU32::new(vol_pct));
+    let mute_atom = Arc::new(AtomicBool::new(muted));
+    let children: Arc<Mutex<Vec<Child>>> = Arc::new(Mutex::new(Vec::new()));
+    let frame = Arc::new(Mutex::new(SharedFrame {
+        w: info.dec_w,
+        h: info.dec_h,
+        bgra: Vec::new(),
+        seq: 0,
+        audio_bars: [0.0; 28],
+        eof: false,
+    }));
+
+    let ffmpeg = win32_shell::find_ffmpeg_tool("ffmpeg.exe")?;
     let seek_str = format!("{:.3}", start_sec.max(0.0));
 
-    // 1. Spawn Video BGRA Decoder Thread
     if info.has_video && info.dec_w > 0 && info.dec_h > 0 {
         let ff_v = ffmpeg.clone();
         let p_v = path.to_path_buf();
@@ -333,35 +1029,28 @@ fn spawn_playback_session(
         let fr_v = frame.clone();
         let dw = info.dec_w;
         let dh = info.dec_h;
-        let fps = info.fps.clamp(15.0, 60.0);
+        let fps = info.fps.clamp(15.0, 120.0);
         let seek_v = seek_str.clone();
         let spd_v = speed;
 
         std::thread::spawn(move || {
             let mut cmd = Command::new(&ff_v);
-            cmd.args([
-                "-hide_banner",
-                "-loglevel",
-                "quiet",
-                "-ss",
-                &seek_v,
-                "-i",
-            ])
-            .arg(&p_v)
-            .args([
-                "-an",
-                "-sn",
-                "-vf",
-                &format!("scale={}:{}:flags=fast_bilinear", dw, dh),
-                "-pix_fmt",
-                "bgra",
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW);
+            cmd.args(["-hide_banner", "-loglevel", "quiet", "-ss", &seek_v, "-i"])
+                .arg(&p_v)
+                .args([
+                    "-an",
+                    "-sn",
+                    "-vf",
+                    &format!("scale={}:{}:flags=fast_bilinear", dw, dh),
+                    "-pix_fmt",
+                    "bgra",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
 
             let Ok(mut child) = cmd.spawn() else { return };
             let Some(mut stdout) = child.stdout.take() else {
@@ -411,7 +1100,6 @@ fn spawn_playback_session(
         });
     }
 
-    // 2. Spawn Synchronized Stereo PCM Audio Thread (Win32 waveOut!)
     if info.has_audio {
         let ff_a = ffmpeg;
         let p_a = path.to_path_buf();
@@ -447,161 +1135,17 @@ fn spawn_playback_session(
                 list.push(child);
             }
 
-            let wfx = WaveFormatEx {
-                format_tag: 1, // WAVE_FORMAT_PCM
-                channels: 2,
-                samples_per_sec: 48000,
-                avg_bytes_per_sec: 48000 * 4,
-                block_align: 4,
-                bits_per_sample: 16,
-                cb_size: 0,
-            };
-
-            let mut hwo: *mut c_void = std::ptr::null_mut();
-            let open_res = unsafe { waveOutOpen(&mut hwo, WAVE_MAPPER, &wfx, 0, 0, 0) };
-            if open_res != 0 || hwo.is_null() {
-                return;
-            }
-
-            const SLOTS: usize = 6;
-            const CHUNK: usize = 8192; // ~42ms stereo 48kHz
-            let mut bufs: Vec<Vec<u8>> = (0..SLOTS).map(|_| vec![0u8; CHUNK]).collect();
-            let mut hdrs: Vec<WaveHdr> = (0..SLOTS)
-                .map(|_| WaveHdr {
-                    lp_data: std::ptr::null_mut(),
-                    dw_buffer_length: 0,
-                    dw_bytes_recorded: 0,
-                    dw_user: 0,
-                    dw_flags: WHDR_DONE,
-                    dw_loops: 0,
-                    lp_next: std::ptr::null_mut(),
-                    reserved: 0,
-                })
-                .collect();
-            let mut prepared = [false; SLOTS];
-            let mut slot = 0usize;
-            let mut was_paused = false;
-            let mut last_vol_word = u32::MAX;
-
-            if pause_a.load(Ordering::Relaxed) {
-                unsafe { waveOutPause(hwo); }
-                was_paused = true;
-            }
-
-            let mut tmp = vec![0u8; CHUNK];
-            while !stop_a.load(Ordering::Relaxed) {
-                // Apply volume/mute instantaneously via waveOutSetVolume
-                let is_m = mute_a.load(Ordering::Relaxed);
-                let vp = if is_m { 0 } else { vol_a.load(Ordering::Relaxed).min(100) };
-                let ch_v = ((vp * 0xFFFF) / 100) as u32;
-                let vol_word = ch_v | (ch_v << 16);
-                if vol_word != last_vol_word {
-                    unsafe { waveOutSetVolume(hwo, vol_word); }
-                    last_vol_word = vol_word;
-                }
-
-                // Honor Pause/Resume instantly
-                let is_p = pause_a.load(Ordering::Relaxed);
-                if is_p != was_paused {
-                    unsafe {
-                        if is_p { waveOutPause(hwo); } else { waveOutRestart(hwo); }
-                    }
-                    was_paused = is_p;
-                }
-                if is_p {
-                    std::thread::sleep(Duration::from_millis(16));
-                    continue;
-                }
-
-                // Wait for next ring slot to finish playback
-                while (hdrs[slot].dw_flags & WHDR_DONE) == 0 && !stop_a.load(Ordering::Relaxed) {
-                    if pause_a.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(6));
-                }
-                if stop_a.load(Ordering::Relaxed) || pause_a.load(Ordering::Relaxed) {
-                    continue;
-                }
-
-                if prepared[slot] {
-                    unsafe {
-                        waveOutUnprepareHeader(hwo, &mut hdrs[slot], std::mem::size_of::<WaveHdr>() as u32);
-                    }
-                    prepared[slot] = false;
-                }
-
+            let read_chunk = |tmp: &mut [u8]| -> usize {
                 let mut read_total = 0usize;
-                while read_total < CHUNK && !stop_a.load(Ordering::Relaxed) {
+                while read_total < tmp.len() && !stop_a.load(Ordering::Relaxed) {
                     match stdout.read(&mut tmp[read_total..]) {
-                        Ok(0) => break,
+                        Ok(0) | Err(_) => break,
                         Ok(n) => read_total += n,
-                        Err(_) => break,
                     }
                 }
-                if read_total == 0 {
-                    if audio_only {
-                        if let Ok(mut f) = fr_a.lock() {
-                            f.eof = true;
-                        }
-                    }
-                    break;
-                }
-
-                // Compute live 28-band energy bars directly from PCM for music visualizer!
-                if audio_only {
-                    let samples = read_total / 4;
-                    let step = (samples / 28).max(1);
-                    let mut bars = [0.0f32; 28];
-                    for (b, out_bar) in bars.iter_mut().enumerate() {
-                        let start_s = b * step;
-                        let end_s = ((b + 1) * step).min(samples);
-                        let mut acc = 0.0f32;
-                        let mut cnt = 0;
-                        for s_i in start_s..end_s {
-                            let off = s_i * 4;
-                            let l = i16::from_le_bytes([tmp[off], tmp[off + 1]]) as f32 / 32768.0;
-                            let r = i16::from_le_bytes([tmp[off + 2], tmp[off + 3]]) as f32 / 32768.0;
-                            acc += (l.abs() + r.abs()) * 0.5;
-                            cnt += 1;
-                        }
-                        *out_bar = if cnt > 0 { (acc / cnt as f32 * 3.4).clamp(0.06, 1.0) } else { 0.08 };
-                    }
-                    if let Ok(mut f) = fr_a.lock() {
-                        for i in 0..28 {
-                            f.audio_bars[i] = f.audio_bars[i] * 0.45 + bars[i] * 0.55;
-                        }
-                    }
-                }
-
-                bufs[slot][..read_total].copy_from_slice(&tmp[..read_total]);
-                hdrs[slot] = WaveHdr {
-                    lp_data: bufs[slot].as_mut_ptr(),
-                    dw_buffer_length: read_total as u32,
-                    dw_bytes_recorded: 0,
-                    dw_user: 0,
-                    dw_flags: 0,
-                    dw_loops: 0,
-                    lp_next: std::ptr::null_mut(),
-                    reserved: 0,
-                };
-                unsafe {
-                    waveOutPrepareHeader(hwo, &mut hdrs[slot], std::mem::size_of::<WaveHdr>() as u32);
-                    prepared[slot] = true;
-                    waveOutWrite(hwo, &mut hdrs[slot], std::mem::size_of::<WaveHdr>() as u32);
-                }
-                slot = (slot + 1) % SLOTS;
-            }
-
-            unsafe {
-                waveOutReset(hwo);
-                for i in 0..SLOTS {
-                    if prepared[i] {
-                        waveOutUnprepareHeader(hwo, &mut hdrs[i], std::mem::size_of::<WaveHdr>() as u32);
-                    }
-                }
-                waveOutClose(hwo);
-            }
+                read_total
+            };
+            pump_pcm_to_waveout(read_chunk, &stop_a, &pause_a, &vol_a, &mute_a, &fr_a, audio_only);
         });
     }
 
@@ -668,10 +1212,18 @@ struct PlayerRuntime {
 
     dragging_seek: Option<(f32, f32)>,
     dragging_vol: Option<(f32, f32)>,
+    scrub_preview_sec: Option<f64>,
+    hover_seek_sec: Option<(f32, f64)>,
+    last_timeline_draw: Instant,
     hovered_id: Option<String>,
     hits: Vec<Hit>,
     toast: Option<(String, Instant)>,
     phase: f32,
+}
+
+#[inline]
+fn compute_seek_fraction(click_x: f32, bar_x: f32, bar_w: f32) -> f64 {
+    ((click_x - bar_x) / bar_w.max(1.0)).clamp(0.0, 1.0) as f64
 }
 
 thread_local! {
@@ -725,6 +1277,9 @@ fn scan_sibling_media(path: &Path) -> (Vec<PathBuf>, usize) {
 }
 
 fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1].eq_ignore_ascii_case("--capture") {
         let out_path = PathBuf::from(&args[2]);
@@ -802,6 +1357,9 @@ fn main() {
         loop_enabled: false,
         dragging_seek: None,
         dragging_vol: None,
+        scrub_preview_sec: None,
+        hover_seek_sec: None,
+        last_timeline_draw: Instant::now(),
         hovered_id: None,
         hits: Vec::new(),
         toast: None,
@@ -874,10 +1432,48 @@ fn find_sample_video() -> Option<PathBuf> {
 }
 
 fn grab_single_video_frame(path: &Path, info: &MediaInfo) -> Option<Vec<u8>> {
-    let ffmpeg = win32_shell::find_ffmpeg_tool("ffmpeg.exe")?;
     if !info.has_video || info.dec_w == 0 || info.dec_h == 0 {
         return None;
     }
+    if info.from_mf {
+        if let Some(_g) = MfComGuard::init() {
+            let seek = if info.duration > 3.0 { 1.5 } else { 0.1 };
+            if let Some((reader, rw, rh, stride, _d, _m)) =
+                open_mf_video_reader(path, info.dec_w, info.dec_h, seek, true)
+                    .or_else(|| open_mf_video_reader(path, info.dec_w, info.dec_h, seek, false))
+            {
+                let first_v = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+                let mut bgra = vec![255u8; (rw as usize) * (rh as usize) * 4];
+                for _ in 0..8 {
+                    let mut flags = 0u32;
+                    let mut ts = 0i64;
+                    let mut sample = None;
+                    let ok = unsafe {
+                        reader.ReadSample(first_v, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))
+                    };
+                    if ok.is_err() || (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                        break;
+                    }
+                    if let Some(samp) = sample {
+                        unsafe {
+                            if let Ok(buf) = samp.ConvertToContiguousBuffer() {
+                                let mut ptr: *mut u8 = std::ptr::null_mut();
+                                let mut cur_len = 0u32;
+                                if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() && !ptr.is_null() {
+                                    let slice = std::slice::from_raw_parts(ptr, cur_len as usize);
+                                    copy_rgb32_to_bgra(slice, rw, rh, stride, &mut bgra);
+                                    let _ = buf.Unlock();
+                                    return Some(bgra);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ffmpeg = win32_shell::find_ffmpeg_tool("ffmpeg.exe")?;
     let seek = if info.duration > 3.0 { "2.0" } else { "0.2" };
     let mut child = Command::new(&ffmpeg)
         .args(["-hide_banner", "-loglevel", "quiet", "-ss", seek, "-i"])
@@ -930,6 +1526,7 @@ fn run_capture(out_path: &Path, sample: Option<PathBuf>) {
             if bgra.is_empty() { None } else { Some((info.dec_w, info.dec_h, bgra.as_slice())) },
             &bars,
             info.duration * 0.28,
+            None,
             false,
             85,
             false,
@@ -974,7 +1571,10 @@ impl PlayerRuntime {
             false,
         );
         if self.session.is_none() {
-            self.toast = Some(("No se encontró ffmpeg.exe para decodificar el archivo".into(), Instant::now()));
+            self.toast = Some((
+                "No se pudo abrir el archivo (codec no soportado)".into(),
+                Instant::now(),
+            ));
         }
     }
 
@@ -1008,7 +1608,11 @@ impl PlayerRuntime {
                 }
                 return;
             }
-            PlayerAct::WinMin => unsafe { let _ = ShowWindow(self.hwnd, SW_MINIMIZE); },
+            PlayerAct::WinMin => {
+                if !win32_shell::request_genie_minimize(self.hwnd) {
+                    unsafe { let _ = ShowWindow(self.hwnd, SW_MINIMIZE); }
+                }
+            }
             PlayerAct::WinMax => unsafe {
                 self.maximized = !self.maximized;
                 let _ = ShowWindow(self.hwnd, if self.maximized { SW_MAXIMIZE } else { SW_RESTORE });
@@ -1033,9 +1637,9 @@ impl PlayerRuntime {
                 self.seek_to(cur + delta);
             }
             PlayerAct::SeekTrack { x, w } => {
-                let frac = ((click_x - x) / w.max(1.0)).clamp(0.0, 1.0) as f64;
+                let frac = compute_seek_fraction(click_x, x, w);
                 if self.info.duration > 0.0 {
-                    self.seek_to(frac * self.info.duration);
+                    self.scrub_preview_sec = Some(frac * self.info.duration);
                 }
                 self.dragging_seek = Some((x, w));
                 unsafe { SetCapture(self.hwnd); }
@@ -1114,7 +1718,7 @@ impl PlayerRuntime {
                     hit_eof = true;
                 }
             }
-            if !self.info.has_video && !self.paused {
+            if !self.paused && self.last_timeline_draw.elapsed() >= Duration::from_millis(160) {
                 need_redraw = true;
             }
         }
@@ -1137,13 +1741,15 @@ impl PlayerRuntime {
     }
 
     fn redraw(&mut self) {
+        self.last_timeline_draw = Instant::now();
         if let Some((_, ts)) = &self.toast {
             if ts.elapsed().as_secs_f32() > 3.2 {
                 self.toast = None;
             }
         }
 
-        let cur_sec = self.session.as_ref().map(|s| s.current_time(self.info.duration)).unwrap_or(0.0);
+        let live_sec = self.session.as_ref().map(|s| s.current_time(self.info.duration)).unwrap_or(0.0);
+        let cur_sec = self.scrub_preview_sec.unwrap_or(live_sec);
         let mut frame_copy: Option<(u32, u32, Vec<u8>)> = None;
         let mut bars = [0.08f32; 28];
         if let Some(s) = &self.session {
@@ -1169,12 +1775,13 @@ impl PlayerRuntime {
         let hov = self.hovered_id.as_deref();
         let toast_txt = self.toast.as_ref().map(|(s, _)| s.as_str());
         let phase = self.phase;
+        let hov_seek = self.hover_seek_sec;
         let hits = &mut self.hits;
 
         self.surf.draw(&mut self.gpu, |ctx| {
             let fref = frame_copy.as_ref().map(|(fw, fh, buf)| (*fw, *fh, buf.as_slice()));
             render_player_ui(
-                ctx, w, h, maxd, pl, idx, info, fref, &bars, cur_sec, paused, vol, muted, spd, lp,
+                ctx, w, h, maxd, pl, idx, info, fref, &bars, cur_sec, hov_seek, paused, vol, muted, spd, lp,
                 hov, toast_txt, phase, hits,
             );
         });
@@ -1193,6 +1800,7 @@ fn render_player_ui(
     frame: Option<(u32, u32, &[u8])>,
     audio_bars: &[f32; 28],
     cur_sec: f64,
+    hover_seek: Option<(f32, f64)>,
     paused: bool,
     vol_pct: u32,
     muted: bool,
@@ -1357,7 +1965,20 @@ fn render_player_ui(
     let frac = if info.duration > 0.0 { (cur_sec / info.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
     let fill_w = (bar_w * frac).max(6.0);
     ctx.fill_rrect(Rect::new(bar_x, cy + 14.0, fill_w, 9.0), 4.5, theme::VIOLET);
-    ctx.fill_circle(bar_x + fill_w, cy + 18.5, 6.5, theme::TEXT_PRIMARY);
+    ctx.fill_circle(bar_x + fill_w, cy + 18.5, 7.0, theme::TEXT_PRIMARY);
+    ctx.stroke_circle(bar_x + fill_w, cy + 18.5, 7.0, theme::VIOLET_LIGHT, 1.6);
+
+    if let Some((hx, hsec)) = hover_seek {
+        if info.duration > 0.0 {
+            let tip_txt = format_time(hsec);
+            let tip_w = 54.0;
+            let tip_x = (hx - tip_w * 0.5).clamp(bar_x, (bar_x + bar_w - tip_w).max(bar_x));
+            let tip_r = Rect::new(tip_x, cy - 22.0, tip_w, 20.0);
+            ctx.fill_card(tip_r, 6.0, theme::rgba(14, 14, 22, 0.96), theme::VIOLET_BORDER);
+            ctx.draw_text_center(&tip_txt, tip_r, TextStyle::Mono11Med, theme::CRISP_WHITE);
+        }
+    }
+
     hits.push(Hit {
         id: "seek_bar".into(),
         rect: Rect::new(bar_x - 4.0, cy + 6.0, bar_w + 8.0, 24.0),
@@ -1524,6 +2145,15 @@ unsafe extern "system" fn player_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             WM_MOUSEMOVE => {
                 let px = (lparam.0 & 0xFFFF) as i16 as f32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                if let Some((sx, sw)) = rt.dragging_seek {
+                    if rt.info.duration > 0.0 {
+                        let sec = compute_seek_fraction(px, sx, sw) * rt.info.duration;
+                        rt.scrub_preview_sec = Some(sec);
+                        rt.hover_seek_sec = Some((px, sec));
+                        rt.redraw();
+                    }
+                    return true;
+                }
                 if let Some((vx, vw)) = rt.dragging_vol {
                     let pct = (((px - vx) / vw.max(1.0)).clamp(0.0, 1.0) * 100.0).round() as u32;
                     rt.vol_pct = pct;
@@ -1535,9 +2165,17 @@ unsafe extern "system" fn player_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                     rt.redraw();
                     return true;
                 }
+                let mut next_hover_seek: Option<(f32, f64)> = None;
+                let bar_x = 80.0;
+                let bar_w = (rt.width - 160.0).max(120.0);
+                let cy = rt.height - CTRL_BAR_H;
+                if rt.info.duration > 0.0 && px >= bar_x - 4.0 && px <= bar_x + bar_w + 4.0 && py >= cy + 4.0 && py <= cy + 32.0 {
+                    next_hover_seek = Some((px, compute_seek_fraction(px, bar_x, bar_w) * rt.info.duration));
+                }
                 let new_hov = rt.hits.iter().rev().find(|h| h.rect.contains(px, py)).map(|h| h.id.clone());
-                if new_hov != rt.hovered_id {
+                if new_hov != rt.hovered_id || next_hover_seek != rt.hover_seek_sec {
                     rt.hovered_id = new_hov;
+                    rt.hover_seek_sec = next_hover_seek;
                     rt.redraw();
                 }
                 true
@@ -1566,6 +2204,8 @@ unsafe extern "system" fn player_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             0x0215 | 0x001F => {
                 // WM_CAPTURECHANGED / WM_CANCELMODE: release any stuck volume/seek drag capture!
                 rt.dragging_vol = None;
+                rt.dragging_seek = None;
+                rt.scrub_preview_sec = None;
                 true
             }
             WM_RBUTTONDOWN => {
@@ -1580,8 +2220,9 @@ unsafe extern "system" fn player_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             }
             WM_LBUTTONUP => {
                 if let Some((sx, sw)) = rt.dragging_seek.take() {
+                    rt.scrub_preview_sec = None;
                     let px = (lparam.0 & 0xFFFF) as i16 as f32;
-                    let frac = ((px - sx) / sw.max(1.0)).clamp(0.0, 1.0) as f64;
+                    let frac = compute_seek_fraction(px, sx, sw);
                     if rt.info.duration > 0.0 {
                         rt.seek_to(frac * rt.info.duration);
                     }
@@ -1657,5 +2298,26 @@ unsafe extern "system" fn player_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         LRESULT(0)
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_time_and_seek_fraction_are_accurate() {
+        assert_eq!(format_time(0.0), "00:00");
+        assert_eq!(format_time(65.0), "01:05");
+        assert_eq!(format_time(3661.0), "1:01:01");
+        assert_eq!(compute_seek_fraction(80.0, 80.0, 200.0), 0.0);
+        assert_eq!(compute_seek_fraction(180.0, 80.0, 200.0), 0.5);
+        assert_eq!(compute_seek_fraction(400.0, 80.0, 200.0), 1.0);
+        assert_eq!(compute_seek_fraction(-20.0, 80.0, 200.0), 0.0);
+    }
+
+    #[test]
+    fn probe_media_mf_returns_none_for_missing_file() {
+        assert!(probe_media_mf(Path::new(r"Z:\non_existent_aura_media_file.mp4")).is_none());
     }
 }

@@ -2,20 +2,35 @@ name: Build & Publish AuraOS Release
 
 on:
   push:
-    tags:
-      - "v*.*.*"
+    branches:
+      - "main"
   workflow_dispatch:
     inputs:
       version:
-        description: "Version tag (e.g. 6.1.0)"
+        description: "Version tag (e.g. 6.2.0)"
         required: true
-        default: "6.1.0"
+        default: "6.2.0"
 
 permissions:
   contents: write
 
 jobs:
+  ci-check:
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+      - name: Verify unit tests
+        shell: cmd
+        run: cargo test --lib
+
   build-windows:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -29,45 +44,20 @@ jobs:
 
       - name: Resolve version
         id: ver
-        shell: pwsh
+        shell: bash
         run: |
-          $raw = if ("${{ github.event.inputs.version }}" -ne "") { "${{ github.event.inputs.version }}" } else { "${{ github.ref_name }}" }
-          $clean = $raw.TrimStart('v', 'V')
-          echo "version=$clean" >> $env:GITHUB_OUTPUT
-          echo "tag=v$clean" >> $env:GITHUB_OUTPUT
+          raw="${{ github.event.inputs.version }}"
+          if [ -z "$raw" ]; then
+            raw="${{ github.ref_name }}"
+          fi
+          clean="${raw#v}"
+          clean="${clean#V}"
+          echo "version=$clean" >> "$GITHUB_OUTPUT"
+          echo "tag=v$clean" >> "$GITHUB_OUTPUT"
 
-      - name: Compile AuraOS Suite (11 Pure-Rust binaries + AuraShell-Setup.exe)
-        shell: pwsh
-        run: |
-          .\scripts\build.ps1 -Version "${{ steps.ver.outputs.version }}"
-
-      - name: Package Organized Release ZIP + latest.json manifest
-        shell: pwsh
-        run: |
-          $v = "${{ steps.ver.outputs.version }}"
-          $tag = "${{ steps.ver.outputs.tag }}"
-          New-Item -ItemType Directory -Force -Path dist\pkg\app | Out-Null
-
-          # Keep the extracted package spotless: ONLY AuraShell-Setup.exe at root, all payload inside app/
-          Copy-Item "AuraShell-Setup.exe" "dist\pkg\AuraShell-Setup.exe" -Force
-          Copy-Item "AuraShell-Setup.exe" "dist\AuraShell-Setup.exe" -Force
-          Copy-Item "app\*" "dist\pkg\app\" -Recurse -Force
-
-          $zipName = "AuraOS-v$v-Windows-x64.zip"
-          Compress-Archive -Path "dist\pkg\*" -DestinationPath "dist\$zipName" -Force
-
-          $hash = (Get-FileHash "dist\$zipName" -Algorithm SHA256).Hash
-          $repo = "${{ github.repository }}"
-          $manifest = [ordered]@{
-            Version = $v
-            BuildNumber = [int64](Get-Date -Format "yyyyMMddHHmm")
-            DownloadUrl = "https://github.com/$repo/releases/download/$tag/$zipName"
-            SetupUrl = "https://github.com/$repo/releases/download/$tag/AuraShell-Setup.exe"
-            Sha256 = $hash
-            Changelog = "AuraOS v$v - Bloom Dynamic Island + Dock auto-ocultable, AuraNotify movil, AuraAPK nativo con Windows Subsystem for Android (WSA) automatico, Suite Multimedia Rust y correcciones de estabilidad."
-          }
-          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-          [System.IO.File]::WriteAllText((Join-Path $PWD "dist\latest.json"), ($manifest | ConvertTo-Json -Depth 4), $utf8NoBom)
+      - name: Build & Package AuraOS Suite (100% Pure Rust)
+        shell: cmd
+        run: cargo run --release --bin AuraBuilder -- --version "${{ steps.ver.outputs.version }}" --release --repo "${{ github.repository }}"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -79,3 +69,4 @@ jobs:
             dist/AuraOS-v*-Windows-x64.zip
             dist/AuraShell-Setup.exe
             dist/latest.json
+          fail_on_unmatched_files: false

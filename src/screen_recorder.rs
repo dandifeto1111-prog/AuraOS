@@ -1,0 +1,2293 @@
+//! AuraOS Native 100% Rust Screen Recorder Engine (v6.2 Pro)
+//! - Zero-lag DXGI Desktop Duplication (`IDXGIOutputDuplication`) GPU capture with automatic GDI fallback
+//! - Hardware-accelerated MP4 (H.264 High Profile + NV12 via IMFDXGIDeviceManager + AAC-LC 192 kbps)
+//! - Variable-duration real-time frame timestamps (1.0x speed guarantee, zero slow-motion)
+//! - Native WASAPI System Loopback (eMultimedia/eConsole) + Microphone 16/24/32-bit/float resampler & mixer
+//! - Pure-Rust Animated GIF89a LZW encoder (256-color quantized streaming with Netscape loop)
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use windows::core::{GUID, Interface, PCWSTR};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    SRCCOPY,
+};
+use windows::Win32::Media::Audio::{
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, IAudioCaptureClient, IAudioClient,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+};
+use windows::Win32::Media::MediaFoundation::{
+    IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFSample, IMFSinkWriter,
+    MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video,
+    MFAudioFormat_AAC, MFAudioFormat_PCM, MFShutdown, MFStartup, MFVideoFormat_H264,
+    MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MFSTARTUP_NOSOCKET,
+    MF_LOW_LATENCY, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER,
+    MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DrawIconEx, GetCursorInfo, GetCursorPos, GetIconInfo, SetWindowDisplayAffinity, CURSORINFO,
+    CURSOR_SHOWING, DI_NORMAL, ICONINFO, WINDOW_DISPLAY_AFFINITY,
+};
+
+const WDA_EXCLUDEFROMCAPTURE: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0x0000_0011);
+const WAVE_FORMAT_PCM_TAG: u16 = 1;
+const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
+const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+const AUDIO_SAMPLE_RATE: u32 = 48_000;
+const AUDIO_CHANNELS: u32 = 2;
+const AUDIO_BITS_PER_SAMPLE: u32 = 16;
+const EAV_ENC_H264_PROFILE_HIGH: u32 = 100;
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+    GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const KSDATAFORMAT_SUBTYPE_PCM: GUID =
+    GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingFormat {
+    Mp4,
+    Gif,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingQuality {
+    Standard,
+    High,
+    Studio,
+}
+
+impl RecordingQuality {
+    pub fn from_key(k: &str) -> Self {
+        match k.to_ascii_lowercase().as_str() {
+            "standard" | "estandar" | "estándar" => Self::Standard,
+            "studio" | "pro" | "4k" => Self::Studio,
+            _ => Self::High,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::High => "High",
+            Self::Studio => "Studio",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Estándar",
+            Self::High => "Alta",
+            Self::Studio => "Studio",
+        }
+    }
+
+    pub fn bitrate_for_pixels_and_fps(self, w: u32, h: u32, fps: u32) -> u32 {
+        let base_30 = match self {
+            Self::Standard => 8_000_000u32,
+            Self::High => 16_000_000u32,
+            Self::Studio => 28_000_000u32,
+        };
+        let mut br = if fps >= 50 {
+            match self {
+                Self::Standard => 12_000_000u32,
+                Self::High => 24_000_000u32,
+                Self::Studio => 42_000_000u32,
+            }
+        } else {
+            base_30
+        };
+        let px = (w as u64).saturating_mul(h as u64);
+        if px > 2_600_000 {
+            br = ((br as u64 * 135) / 100).min(60_000_000) as u32;
+        }
+        br
+    }
+}
+
+pub fn resolution_key_to_max_height(key: &str) -> Option<u32> {
+    match key.to_ascii_lowercase().as_str() {
+        "1080p" => Some(1080),
+        "720p" => Some(720),
+        _ => None,
+    }
+}
+
+/// Computes even-aligned H.264 output dimensions preserving aspect ratio with optional max height cap.
+pub fn compute_output_dims(src_w: u32, src_h: u32, max_height: Option<u32>) -> (u32, u32) {
+    let sw = (src_w.max(64)) & !1;
+    let sh = (src_h.max(64)) & !1;
+    let Some(mh) = max_height else {
+        return (sw, sh);
+    };
+    if sh <= mh || mh < 64 {
+        return (sw, sh);
+    }
+    let scale = mh as f64 / sh as f64;
+    let ow = (((sw as f64 * scale).round() as u32) & !1).max(64);
+    let oh = (mh & !1).max(64);
+    (ow, oh)
+}
+
+/// Converts top-down BGRA (`src_w x src_h`) to packed BT.709 NV12 (`dst_w x dst_h`, even dimensions)
+/// with 1:1 fast path and clean area-averaged 2x2 chroma planes.
+pub fn bgra_to_nv12(
+    src_bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_nv12: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+) {
+    let dw = (dst_w as usize) & !1;
+    let dh = (dst_h as usize) & !1;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    if dw == 0 || dh == 0 || sw == 0 || sh == 0 {
+        return;
+    }
+    let y_size = dw * dh;
+    let uv_size = y_size / 2;
+    if src_bgra.len() < sw * sh * 4 || dst_nv12.len() < y_size + uv_size {
+        return;
+    }
+    let (y_plane, uv_plane) = dst_nv12.split_at_mut(y_size);
+
+    #[inline(always)]
+    fn rgb_to_y_bt709(b: i32, g: i32, r: i32) -> u8 {
+        (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8
+    }
+
+    #[inline(always)]
+    fn rgb_to_uv_bt709(b: i32, g: i32, r: i32) -> (u8, u8) {
+        let u = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+        let v = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+        (u, v)
+    }
+
+    if sw == dw && sh == dh {
+        let row_bytes = sw * 4;
+        for by in 0..(dh / 2) {
+            let y0 = by * 2;
+            let y1 = y0 + 1;
+            let sr0 = &src_bgra[y0 * row_bytes..(y0 + 1) * row_bytes];
+            let sr1 = &src_bgra[y1 * row_bytes..(y1 + 1) * row_bytes];
+            let (dy0, y_tail) = y_plane[y0 * dw..].split_at_mut(dw);
+            let dy1 = &mut y_tail[..dw];
+            let duv = &mut uv_plane[by * dw..(by + 1) * dw];
+
+            for bx in 0..(dw / 2) {
+                let x0 = bx * 2;
+                let x1 = x0 + 1;
+                let p00 = x0 * 4;
+                let p10 = x1 * 4;
+
+                let (b00, g00, r00) = (sr0[p00] as i32, sr0[p00 + 1] as i32, sr0[p00 + 2] as i32);
+                let (b10, g10, r10) = (sr0[p10] as i32, sr0[p10 + 1] as i32, sr0[p10 + 2] as i32);
+                let (b01, g01, r01) = (sr1[p00] as i32, sr1[p00 + 1] as i32, sr1[p00 + 2] as i32);
+                let (b11, g11, r11) = (sr1[p10] as i32, sr1[p10 + 1] as i32, sr1[p10 + 2] as i32);
+
+                dy0[x0] = rgb_to_y_bt709(b00, g00, r00);
+                dy0[x1] = rgb_to_y_bt709(b10, g10, r10);
+                dy1[x0] = rgb_to_y_bt709(b01, g01, r01);
+                dy1[x1] = rgb_to_y_bt709(b11, g11, r11);
+
+                let ab = (b00 + b10 + b01 + b11 + 2) >> 2;
+                let ag = (g00 + g10 + g01 + g11 + 2) >> 2;
+                let ar = (r00 + r10 + r01 + r11 + 2) >> 2;
+                let (u, v) = rgb_to_uv_bt709(ab, ag, ar);
+                duv[x0] = u;
+                duv[x0 + 1] = v;
+            }
+        }
+    } else {
+        for by in 0..(dh / 2) {
+            let y0 = by * 2;
+            let y1 = y0 + 1;
+            let sy0 = ((y0 * sh) / dh).min(sh - 1);
+            let sy1 = ((y1 * sh) / dh).min(sh - 1);
+            let sr0 = &src_bgra[sy0 * sw * 4..(sy0 + 1) * sw * 4];
+            let sr1 = &src_bgra[sy1 * sw * 4..(sy1 + 1) * sw * 4];
+            let (dy0, y_tail) = y_plane[y0 * dw..].split_at_mut(dw);
+            let dy1 = &mut y_tail[..dw];
+            let duv = &mut uv_plane[by * dw..(by + 1) * dw];
+
+            for bx in 0..(dw / 2) {
+                let x0 = bx * 2;
+                let x1 = x0 + 1;
+                let sx0 = ((x0 * sw) / dw).min(sw - 1) * 4;
+                let sx1 = ((x1 * sw) / dw).min(sw - 1) * 4;
+
+                let (b00, g00, r00) = (sr0[sx0] as i32, sr0[sx0 + 1] as i32, sr0[sx0 + 2] as i32);
+                let (b10, g10, r10) = (sr0[sx1] as i32, sr0[sx1 + 1] as i32, sr0[sx1 + 2] as i32);
+                let (b01, g01, r01) = (sr1[sx0] as i32, sr1[sx0 + 1] as i32, sr1[sx0 + 2] as i32);
+                let (b11, g11, r11) = (sr1[sx1] as i32, sr1[sx1 + 1] as i32, sr1[sx1 + 2] as i32);
+
+                dy0[x0] = rgb_to_y_bt709(b00, g00, r00);
+                dy0[x1] = rgb_to_y_bt709(b10, g10, r10);
+                dy1[x0] = rgb_to_y_bt709(b01, g01, r01);
+                dy1[x1] = rgb_to_y_bt709(b11, g11, r11);
+
+                let ab = (b00 + b10 + b01 + b11 + 2) >> 2;
+                let ag = (g00 + g10 + g01 + g11 + 2) >> 2;
+                let ar = (r00 + r10 + r01 + r11 + 2) >> 2;
+                let (u, v) = rgb_to_uv_bt709(ab, ag, ar);
+                duv[x0] = u;
+                duv[x0 + 1] = v;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RecordingConfig {
+    pub output_path: PathBuf,
+    pub region: (i32, i32, u32, u32),
+    pub max_height: Option<u32>,
+    pub format: RecordingFormat,
+    pub fps: u32,
+    pub quality: RecordingQuality,
+    pub record_system_audio: bool,
+    pub record_mic_audio: bool,
+    pub capture_cursor: bool,
+    pub highlight_clicks: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecordingResult {
+    pub path: PathBuf,
+    pub duration_ms: u64,
+    pub frames: u64,
+    pub size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: RecordingFormat,
+}
+
+/// Excludes an AuraShot overlay window from screen recordings (Windows 10 2004+).
+pub fn exclude_window_from_capture(hwnd: HWND) {
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
+    }
+}
+
+/// Clamps `(x, y, w, h)` within `(sw, sh)` and aligns width/height to even integers `>= 64`
+/// required by H.264 Media Foundation hardware/software encoders.
+pub fn align_even_region(x: i32, y: i32, w: u32, h: u32, sw: i32, sh: i32) -> (i32, i32, u32, u32) {
+    let max_w = (sw.max(64) as u32) & !1;
+    let max_h = (sh.max(64) as u32) & !1;
+    let mut cw = (w.clamp(64, max_w)) & !1;
+    let mut ch = (h.clamp(64, max_h)) & !1;
+    if cw < 64 {
+        cw = 64;
+    }
+    if ch < 64 {
+        ch = 64;
+    }
+    let cx = x.clamp(0, (sw - cw as i32).max(0));
+    let cy = y.clamp(0, (sh - ch as i32).max(0));
+    (cx, cy, cw, ch)
+}
+
+/// Copies a top-down BGRA DIB buffer into a bottom-up RGB32 MediaFoundation sample buffer.
+pub fn copy_topdown_to_bottomup(src_bgra: &[u8], dst_rgb32: &mut [u8], width: usize, height: usize) {
+    let row_bytes = width.saturating_mul(4);
+    if row_bytes == 0 || height == 0 {
+        return;
+    }
+    if src_bgra.len() < row_bytes * height || dst_rgb32.len() < row_bytes * height {
+        return;
+    }
+    for y in 0..height {
+        let src_row = &src_bgra[(height - 1 - y) * row_bytes..(height - y) * row_bytes];
+        let dst_row = &mut dst_rgb32[y * row_bytes..(y + 1) * row_bytes];
+        dst_row.copy_from_slice(src_row);
+    }
+}
+
+/// Mixes optional system loopback + microphone stereo S16 samples cleanly with i32 saturation
+/// and clear voice presence (+25% mic boost).
+pub fn mix_pcm_s16_saturated(sys_pcm: &[i16], mic_pcm: &[i16], out: &mut [i16]) -> f32 {
+    let mut peak = 0i32;
+    for (i, dst) in out.iter_mut().enumerate() {
+        let a = sys_pcm.get(i).copied().unwrap_or(0) as i32;
+        let b = (mic_pcm.get(i).copied().unwrap_or(0) as i32 * 5) / 4;
+        let mixed = (a + b).clamp(i16::MIN as i32, i16::MAX as i32);
+        *dst = mixed as i16;
+        let abs = mixed.abs();
+        if abs > peak {
+            peak = abs;
+        }
+    }
+    (peak as f32 / 32767.0).clamp(0.0, 1.0)
+}
+
+struct PauseClock {
+    start: Instant,
+    paused_at: Mutex<Option<Instant>>,
+    paused: AtomicBool,
+    accum_pause_ns: AtomicU64,
+}
+
+impl PauseClock {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            paused_at: Mutex::new(None),
+            paused: AtomicBool::new(false),
+            accum_pause_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn set_paused(&self, pause: bool) {
+        let was = self.paused.swap(pause, Ordering::SeqCst);
+        if was == pause {
+            return;
+        }
+        if let Ok(mut g) = self.paused_at.lock() {
+            if pause {
+                *g = Some(Instant::now());
+            } else if let Some(t0) = g.take() {
+                let d = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                self.accum_pause_ns.fetch_add(d, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    fn active_ns(&self) -> u64 {
+        let total = self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let mut paused = self.accum_pause_ns.load(Ordering::Acquire);
+        if self.paused.load(Ordering::Acquire) {
+            if let Ok(g) = self.paused_at.lock() {
+                if let Some(t0) = *g {
+                    paused = paused.saturating_add(t0.elapsed().as_nanos() as u64);
+                }
+            }
+        }
+        total.saturating_sub(paused)
+    }
+
+    fn active_100ns(&self) -> i64 {
+        (self.active_ns() / 100) as i64
+    }
+
+    fn active_ms(&self) -> u64 {
+        self.active_ns() / 1_000_000
+    }
+}
+
+struct SendWriter(IMFSinkWriter);
+unsafe impl Send for SendWriter {}
+
+struct DxgiSinkDevice {
+    _dev: ID3D11Device,
+    _mgr: IMFDXGIDeviceManager,
+}
+unsafe impl Send for DxgiSinkDevice {}
+
+pub struct ScreenRecorderHandle {
+    cfg: RecordingConfig,
+    width: u32,
+    height: u32,
+    stop: Arc<AtomicBool>,
+    clock: Arc<PauseClock>,
+    frames_written: Arc<AtomicU64>,
+    audio_peak_bits: Arc<AtomicU32>,
+    error: Arc<Mutex<Option<String>>>,
+    video_thread: Option<JoinHandle<()>>,
+    audio_thread: Option<JoinHandle<()>>,
+    writer_shared: Option<Arc<Mutex<SendWriter>>>,
+    dxgi_sink_dev: Option<DxgiSinkDevice>,
+    mf_started: bool,
+}
+
+impl ScreenRecorderHandle {
+    pub fn start(mut cfg: RecordingConfig) -> Result<Self, String> {
+        let (sw, sh) = crate::win32_shell::screen_size();
+        let (rx, ry, rw, rh) = align_even_region(cfg.region.0, cfg.region.1, cfg.region.2, cfg.region.3, sw, sh);
+        cfg.region = (rx, ry, rw, rh);
+        cfg.fps = match cfg.format {
+            RecordingFormat::Gif => cfg.fps.clamp(10, 24),
+            RecordingFormat::Mp4 => cfg.fps.clamp(24, 60),
+        };
+
+        if let Some(parent) = cfg.output_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {}", e))?;
+        }
+
+        let (out_w, out_h) = match cfg.format {
+            RecordingFormat::Gif => (rw, rh),
+            RecordingFormat::Mp4 => compute_output_dims(rw, rh, cfg.max_height),
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let clock = Arc::new(PauseClock::new());
+        let frames_written = Arc::new(AtomicU64::new(0));
+        let audio_peak_bits = Arc::new(AtomicU32::new(0));
+        let error = Arc::new(Mutex::new(None));
+
+        match cfg.format {
+            RecordingFormat::Gif => {
+                let stop_c = Arc::clone(&stop);
+                let clock_c = Arc::clone(&clock);
+                let frames_c = Arc::clone(&frames_written);
+                let err_c = Arc::clone(&error);
+                let cfg_c = cfg.clone();
+                let vt = std::thread::Builder::new()
+                    .name("AuraShot-GifRec".into())
+                    .spawn(move || {
+                        if let Err(e) = run_gif_capture_loop(&cfg_c, &stop_c, &clock_c, &frames_c) {
+                            if let Ok(mut g) = err_c.lock() {
+                                *g = Some(e);
+                            }
+                        }
+                    })
+                    .map_err(|e| format!("spawn gif thread: {}", e))?;
+
+                Ok(Self {
+                    cfg,
+                    width: rw,
+                    height: rh,
+                    stop,
+                    clock,
+                    frames_written,
+                    audio_peak_bits,
+                    error,
+                    video_thread: Some(vt),
+                    audio_thread: None,
+                    writer_shared: None,
+                    dxgi_sink_dev: None,
+                    mf_started: false,
+                })
+            }
+            RecordingFormat::Mp4 => {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
+                        .map_err(|e| format!("MFStartup falló: 0x{:08x}", e.code().0 as u32))?;
+                }
+
+                let init_res = setup_mf_sink_writer(&cfg, out_w, out_h);
+                let (writer, video_stream, audio_stream, video_is_nv12, dxgi_sink_dev) = match init_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        unsafe {
+                            let _ = MFShutdown();
+                        }
+                        return Err(e);
+                    }
+                };
+
+                let writer_shared = Arc::new(Mutex::new(SendWriter(writer)));
+
+                let audio_thread = if let Some(aud_idx) = audio_stream {
+                    let stop_a = Arc::clone(&stop);
+                    let clock_a = Arc::clone(&clock);
+                    let peak_a = Arc::clone(&audio_peak_bits);
+                    let writer_a = Arc::clone(&writer_shared);
+                    let cap_sys = cfg.record_system_audio;
+                    let cap_mic = cfg.record_mic_audio;
+                    Some(
+                        std::thread::Builder::new()
+                            .name("AuraShot-AudioRec".into())
+                            .spawn(move || {
+                                run_wasapi_audio_loop(
+                                    writer_a, aud_idx, cap_sys, cap_mic, &stop_a, &clock_a, &peak_a,
+                                );
+                            })
+                            .map_err(|e| format!("spawn audio thread: {}", e))?,
+                    )
+                } else {
+                    None
+                };
+
+                let stop_v = Arc::clone(&stop);
+                let clock_v = Arc::clone(&clock);
+                let frames_v = Arc::clone(&frames_written);
+                let err_v = Arc::clone(&error);
+                let writer_v = Arc::clone(&writer_shared);
+                let cfg_v = cfg.clone();
+                let vt = std::thread::Builder::new()
+                    .name("AuraShot-Mp4Rec".into())
+                    .spawn(move || {
+                        if let Err(e) = run_mp4_video_loop(
+                            &cfg_v,
+                            out_w,
+                            out_h,
+                            video_is_nv12,
+                            writer_v,
+                            video_stream,
+                            &stop_v,
+                            &clock_v,
+                            &frames_v,
+                        ) {
+                            if let Ok(mut g) = err_v.lock() {
+                                *g = Some(e);
+                            }
+                        }
+                    })
+                    .map_err(|e| format!("spawn video thread: {}", e))?;
+
+                Ok(Self {
+                    cfg,
+                    width: out_w,
+                    height: out_h,
+                    stop,
+                    clock,
+                    frames_written,
+                    audio_peak_bits,
+                    error,
+                    video_thread: Some(vt),
+                    audio_thread,
+                    writer_shared: Some(writer_shared),
+                    dxgi_sink_dev,
+                    mf_started: true,
+                })
+            }
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.clock.set_paused(paused);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.clock.is_paused()
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        self.clock.active_ms()
+    }
+
+    pub fn frames_written(&self) -> u64 {
+        self.frames_written.load(Ordering::Acquire)
+    }
+
+    pub fn audio_peak(&self) -> f32 {
+        f32::from_bits(self.audio_peak_bits.load(Ordering::Acquire))
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn stop_and_finalize(mut self) -> Result<RecordingResult, String> {
+        let duration_ms = self.clock.active_ms();
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.audio_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.video_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(w_arc) = self.writer_shared.take() {
+            if let Ok(guard) = w_arc.lock() {
+                unsafe {
+                    let _ = guard.0.Finalize();
+                }
+            }
+            drop(w_arc);
+        }
+        self.dxgi_sink_dev = None;
+        if self.mf_started {
+            unsafe {
+                let _ = MFShutdown();
+            }
+            self.mf_started = false;
+        }
+        if let Some(err) = self.last_error() {
+            return Err(err);
+        }
+        let size_bytes = std::fs::metadata(&self.cfg.output_path).map(|m| m.len()).unwrap_or(0);
+        Ok(RecordingResult {
+            path: self.cfg.output_path.clone(),
+            duration_ms,
+            frames: self.frames_written(),
+            size_bytes,
+            width: self.width,
+            height: self.height,
+            format: self.cfg.format,
+        })
+    }
+
+    pub fn cancel_and_delete(self) {
+        let out = self.cfg.output_path.clone();
+        let _ = self.stop_and_finalize();
+        let _ = std::fs::remove_file(out);
+    }
+}
+
+impl Drop for ScreenRecorderHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.audio_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.video_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(w_arc) = self.writer_shared.take() {
+            if let Ok(guard) = w_arc.lock() {
+                unsafe {
+                    let _ = guard.0.Finalize();
+                }
+            }
+            drop(w_arc);
+        }
+        self.dxgi_sink_dev = None;
+        if self.mf_started {
+            unsafe {
+                let _ = MFShutdown();
+            }
+            self.mf_started = false;
+        }
+    }
+}
+
+fn try_create_dxgi_sink_device() -> Option<(ID3D11Device, IMFDXGIDeviceManager)> {
+    unsafe {
+        let mut dev: Option<ID3D11Device> = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            None,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut dev),
+            None,
+            None,
+        )
+        .ok()?;
+        let dev = dev?;
+        if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+        let mut reset_token = 0u32;
+        let mut mgr: Option<IMFDXGIDeviceManager> = None;
+        MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr).ok()?;
+        let mgr = mgr?;
+        mgr.ResetDevice(&dev, reset_token).ok()?;
+        Some((dev, mgr))
+    }
+}
+
+fn setup_mf_sink_writer(
+    cfg: &RecordingConfig,
+    out_w: u32,
+    out_h: u32,
+) -> Result<(IMFSinkWriter, u32, Option<u32>, bool, Option<DxgiSinkDevice>), String> {
+    let fps = cfg.fps;
+    let wpath = crate::win32_shell::to_wide(&cfg.output_path.to_string_lossy());
+
+    let mut dxgi_dev_bundle = try_create_dxgi_sink_device();
+    let writer = unsafe {
+        let mut attrs: Option<IMFAttributes> = None;
+        let _ = MFCreateAttributes(&mut attrs, 6);
+        if let Some(ref a) = attrs {
+            let _ = a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            let _ = a.SetUINT32(&MF_LOW_LATENCY, 1);
+            let _ = a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
+            if let Some((_, ref mgr)) = dxgi_dev_bundle {
+                let _ = a.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, mgr);
+            }
+        }
+        match MFCreateSinkWriterFromURL(PCWSTR(wpath.as_ptr()), None, attrs.as_ref()) {
+            Ok(w_hw) => w_hw,
+            Err(_) => {
+                dxgi_dev_bundle = None;
+                let mut sw_attrs: Option<IMFAttributes> = None;
+                let _ = MFCreateAttributes(&mut sw_attrs, 3);
+                if let Some(ref a) = sw_attrs {
+                    let _ = a.SetUINT32(&MF_LOW_LATENCY, 1);
+                    let _ = a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
+                }
+                match MFCreateSinkWriterFromURL(PCWSTR(wpath.as_ptr()), None, sw_attrs.as_ref()) {
+                    Ok(w_sw) => w_sw,
+                    Err(_) => MFCreateSinkWriterFromURL(PCWSTR(wpath.as_ptr()), None, None)
+                        .map_err(|e| format!("MFCreateSinkWriterFromURL falló: 0x{:08x}", e.code().0 as u32))?,
+                }
+            }
+        }
+    };
+
+    let (vid_idx, is_nv12) = unsafe {
+        let mt_out = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType out: {}", e))?;
+        let _ = mt_out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+        let _ = mt_out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264);
+        let _ = mt_out.SetUINT32(
+            &MF_MT_AVG_BITRATE,
+            cfg.quality.bitrate_for_pixels_and_fps(out_w, out_h, fps),
+        );
+        let _ = mt_out.SetUINT32(&MF_MT_MPEG2_PROFILE, EAV_ENC_H264_PROFILE_HIGH);
+        let _ = mt_out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+        let _ = mt_out.SetUINT64(&MF_MT_FRAME_SIZE, ((out_w as u64) << 32) | (out_h as u64));
+        let _ = mt_out.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1);
+        let _ = mt_out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1);
+        let _ = mt_out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = mt_out.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+        let _ = mt_out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let idx = writer
+            .AddStream(&mt_out)
+            .map_err(|e| format!("AddStream H264 falló: 0x{:08x}", e.code().0 as u32))?;
+
+        let mt_nv12 = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType nv12: {}", e))?;
+        let _ = mt_nv12.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+        let _ = mt_nv12.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+        let _ = mt_nv12.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+        let _ = mt_nv12.SetUINT32(&MF_MT_DEFAULT_STRIDE, out_w);
+        let _ = mt_nv12.SetUINT64(&MF_MT_FRAME_SIZE, ((out_w as u64) << 32) | (out_h as u64));
+        let _ = mt_nv12.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1);
+        let _ = mt_nv12.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1);
+        let _ = mt_nv12.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = mt_nv12.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+        let _ = mt_nv12.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+
+        if writer.SetInputMediaType(idx, &mt_nv12, None).is_ok() {
+            (idx, true)
+        } else {
+            let mt_in = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType rgb32: {}", e))?;
+            let _ = mt_in.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+            let _ = mt_in.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+            let _ = mt_in.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+            let _ = mt_in.SetUINT64(&MF_MT_FRAME_SIZE, ((out_w as u64) << 32) | (out_h as u64));
+            let _ = mt_in.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1);
+            let _ = mt_in.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1);
+            writer
+                .SetInputMediaType(idx, &mt_in, None)
+                .map_err(|e| format!("SetInputMediaType NV12/RGB32 falló: 0x{:08x}", e.code().0 as u32))?;
+            (idx, false)
+        }
+    };
+
+    let aud_idx = if cfg.record_system_audio || cfg.record_mic_audio {
+        unsafe {
+            let setup_aac = |with_aac_attrs: bool| -> Option<u32> {
+                let mt_out = MFCreateMediaType().ok()?;
+                mt_out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok()?;
+                mt_out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC).ok()?;
+                mt_out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, AUDIO_BITS_PER_SAMPLE).ok()?;
+                mt_out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE).ok()?;
+                mt_out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS).ok()?;
+                mt_out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000).ok()?;
+                if with_aac_attrs {
+                    let _ = mt_out.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0);
+                    let _ = mt_out.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
+                }
+                let idx = writer.AddStream(&mt_out).ok()?;
+
+                let mt_in = MFCreateMediaType().ok()?;
+                mt_in.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok()?;
+                mt_in.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).ok()?;
+                mt_in.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, AUDIO_BITS_PER_SAMPLE).ok()?;
+                mt_in.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE).ok()?;
+                mt_in.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS).ok()?;
+                let block_align = AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8);
+                mt_in.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align).ok()?;
+                mt_in
+                    .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_SAMPLE_RATE * block_align)
+                    .ok()?;
+                writer.SetInputMediaType(idx, &mt_in, None).ok()?;
+                Some(idx)
+            };
+            setup_aac(true).or_else(|| setup_aac(false))
+        }
+    } else {
+        None
+    };
+
+    unsafe {
+        writer
+            .BeginWriting()
+            .map_err(|e| format!("BeginWriting falló: 0x{:08x}", e.code().0 as u32))?;
+    }
+
+    let dxgi_sink_dev = dxgi_dev_bundle.map(|(dev, mgr)| DxgiSinkDevice { _dev: dev, _mgr: mgr });
+    Ok((writer, vid_idx, aud_idx, is_nv12, dxgi_sink_dev))
+}
+
+struct ClickRipple {
+    x: f32,
+    y: f32,
+    born: Instant,
+    right: bool,
+}
+
+#[derive(Default)]
+struct ClickRippleState {
+    prev_lbtn: bool,
+    prev_rbtn: bool,
+    ripples: Vec<ClickRipple>,
+}
+
+impl ClickRippleState {
+    fn update_and_draw(&mut self, buf: &mut [u8], width: u32, height: u32, rx: i32, ry: i32) {
+        unsafe {
+            let lbtn = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+            let rbtn = (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
+            if (lbtn && !self.prev_lbtn) || (rbtn && !self.prev_rbtn) {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() {
+                    let px = (pt.x - rx) as f32;
+                    let py = (pt.y - ry) as f32;
+                    if px >= -24.0
+                        && py >= -24.0
+                        && px <= width as f32 + 24.0
+                        && py <= height as f32 + 24.0
+                    {
+                        self.ripples.push(ClickRipple {
+                            x: px,
+                            y: py,
+                            born: Instant::now(),
+                            right: rbtn && !self.prev_rbtn,
+                        });
+                    }
+                }
+            }
+            self.prev_lbtn = lbtn;
+            self.prev_rbtn = rbtn;
+        }
+
+        if self.ripples.is_empty() {
+            return;
+        }
+        self.ripples.retain(|r| r.born.elapsed().as_millis() < 340);
+        let fw = width as i32;
+        let fh = height as i32;
+        for rip in &self.ripples {
+            let t = (rip.born.elapsed().as_secs_f32() / 0.34).clamp(0.0, 1.0);
+            let radius = 8.0 + t * 26.0;
+            let alpha = (1.0 - t) * (1.0 - t) * 0.85;
+            let col: [f32; 3] = if rip.right { [255.0, 92.0, 124.0] } else { [124.0, 92.0, 255.0] };
+            let x0 = ((rip.x - radius - 3.0).floor() as i32).max(0);
+            let x1 = ((rip.x + radius + 3.0).ceil() as i32).min(fw - 1);
+            let y0 = ((rip.y - radius - 3.0).floor() as i32).max(0);
+            let y1 = ((rip.y + radius + 3.0).ceil() as i32).min(fh - 1);
+            for py in y0..=y1 {
+                let dy = py as f32 - rip.y;
+                for px in x0..=x1 {
+                    let dx = px as f32 - rip.x;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let ring_cov = (1.0 - (dist - radius).abs() / 2.2).clamp(0.0, 1.0);
+                    if ring_cov > 0.01 {
+                        let a = alpha * ring_cov;
+                        let inv = 1.0 - a;
+                        let off = ((py * fw + px) * 4) as usize;
+                        buf[off] = (col[0] * a + buf[off] as f32 * inv) as u8;
+                        buf[off + 1] = (col[1] * a + buf[off + 1] as f32 * inv) as u8;
+                        buf[off + 2] = (col[2] * a + buf[off + 2] as f32 * inv) as u8;
+                        buf[off + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Offscreen 96x96 DIB helper so cursor compositing over DXGI frames locks ZERO screen DCs!
+struct CursorOverlayDrawer {
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u8,
+    size: i32,
+}
+
+impl CursorOverlayDrawer {
+    fn new() -> Option<Self> {
+        const SZ: i32 = 96;
+        unsafe {
+            let mem_dc = CreateCompatibleDC(HDC::default());
+            if mem_dc.is_invalid() {
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: SZ,
+                    biHeight: -SZ,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(mem_dc);
+                return None;
+            };
+            if hbmp.is_invalid() || bits.is_null() {
+                let _ = DeleteDC(mem_dc);
+                return None;
+            }
+            let old_obj = SelectObject(mem_dc, hbmp);
+            Some(Self {
+                mem_dc,
+                hbmp,
+                old_obj,
+                bits: bits as *mut u8,
+                size: SZ,
+            })
+        }
+    }
+
+    fn draw_on_bgra(&self, bgra: &mut [u8], fw: u32, fh: u32, rx: i32, ry: i32) {
+        unsafe {
+            let mut ci = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetCursorInfo(&mut ci).is_err()
+                || (ci.flags.0 & CURSOR_SHOWING.0) == 0
+                || ci.hCursor.is_invalid()
+            {
+                return;
+            }
+            let mut ii = ICONINFO::default();
+            let (hx, hy) = if GetIconInfo(ci.hCursor, &mut ii).is_ok() {
+                if !ii.hbmMask.is_invalid() {
+                    let _ = DeleteObject(ii.hbmMask);
+                }
+                if !ii.hbmColor.is_invalid() {
+                    let _ = DeleteObject(ii.hbmColor);
+                }
+                (ii.xHotspot as i32, ii.yHotspot as i32)
+            } else {
+                (0, 0)
+            };
+
+            let cx = ci.ptScreenPos.x - rx - hx;
+            let cy = ci.ptScreenPos.y - ry - hy;
+            let sz = self.size;
+            if cx + sz <= 0 || cy + sz <= 0 || cx >= fw as i32 || cy >= fh as i32 {
+                return;
+            }
+
+            let patch_x0 = cx.max(0);
+            let patch_y0 = cy.max(0);
+            let patch_x1 = (cx + sz).min(fw as i32);
+            let patch_y1 = (cy + sz).min(fh as i32);
+            let pw = (patch_x1 - patch_x0) as usize;
+            let ph = (patch_y1 - patch_y0) as usize;
+            if pw == 0 || ph == 0 {
+                return;
+            }
+
+            let dib_stride = (sz as usize) * 4;
+            let dib_slice = std::slice::from_raw_parts_mut(self.bits, dib_stride * sz as usize);
+            let off_x_in_dib = (patch_x0 - cx) as usize;
+            let off_y_in_dib = (patch_y0 - cy) as usize;
+
+            for row in 0..ph {
+                let src_y = patch_y0 as usize + row;
+                let s_off = (src_y * fw as usize + patch_x0 as usize) * 4;
+                let d_off = ((off_y_in_dib + row) * sz as usize + off_x_in_dib) * 4;
+                dib_slice[d_off..d_off + pw * 4].copy_from_slice(&bgra[s_off..s_off + pw * 4]);
+            }
+
+            let _ = DrawIconEx(self.mem_dc, 0, 0, ci.hCursor, 0, 0, 0, None, DI_NORMAL);
+
+            for row in 0..ph {
+                let src_y = patch_y0 as usize + row;
+                let s_off = ((off_y_in_dib + row) * sz as usize + off_x_in_dib) * 4;
+                let d_off = (src_y * fw as usize + patch_x0 as usize) * 4;
+                bgra[d_off..d_off + pw * 4].copy_from_slice(&dib_slice[s_off..s_off + pw * 4]);
+            }
+        }
+    }
+}
+
+impl Drop for CursorOverlayDrawer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.mem_dc, self.old_obj);
+            let _ = DeleteObject(self.hbmp);
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
+}
+
+enum DxgiGrabOutcome {
+    FrameUpdated,
+    TimeoutNoChange,
+    ReinitNeeded,
+}
+
+/// Zero-stall GPU Desktop Duplication capturer for high-FPS gaming & desktop capture.
+struct DxgiDesktopCapturer {
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    dupl: Option<IDXGIOutputDuplication>,
+    staging: ID3D11Texture2D,
+    src_box: D3D11_BOX,
+    rx: i32,
+    ry: i32,
+    rw: u32,
+    rh: u32,
+    last_good_reinit: Instant,
+    has_first_frame: bool,
+    bgra: Vec<u8>,
+}
+
+impl DxgiDesktopCapturer {
+    fn new(rx: i32, ry: i32, rw: u32, rh: u32) -> Result<Self, String> {
+        unsafe {
+            let mut dev: Option<ID3D11Device> = None;
+            let mut ctx: Option<ID3D11DeviceContext> = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+            .map_err(|e| format!("DXGI D3D11CreateDevice: {}", e))?;
+            let dev = dev.ok_or_else(|| "D3D11 device nulo".to_string())?;
+            let ctx = ctx.ok_or_else(|| "D3D11 context nulo".to_string())?;
+
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: rw,
+                Height: rh,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging: Option<ID3D11Texture2D> = None;
+            dev.CreateTexture2D(&desc, None, Some(&mut staging))
+                .map_err(|e| format!("CreateTexture2D staging: {}", e))?;
+            let staging = staging.ok_or_else(|| "staging nula".to_string())?;
+
+            let mut cap = Self {
+                dev,
+                ctx,
+                dupl: None,
+                staging,
+                src_box: D3D11_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: rw,
+                    bottom: rh,
+                    back: 1,
+                },
+                rx,
+                ry,
+                rw,
+                rh,
+                last_good_reinit: Instant::now() - Duration::from_secs(5),
+                has_first_frame: false,
+                bgra: vec![0u8; (rw as usize) * (rh as usize) * 4],
+            };
+            cap.init_duplication()?;
+            Ok(cap)
+        }
+    }
+
+    fn init_duplication(&mut self) -> Result<(), String> {
+        unsafe {
+            self.dupl = None;
+            let dxgi_dev: IDXGIDevice = self.dev.cast().map_err(|e| format!("IDXGIDevice: {}", e))?;
+            let adapter: IDXGIAdapter = dxgi_dev.GetAdapter().map_err(|e| format!("GetAdapter: {}", e))?;
+            let mut idx = 0u32;
+            while let Ok(out) = adapter.EnumOutputs(idx) {
+                idx += 1;
+                if let Ok(od) = out.GetDesc() {
+                    let rc = od.DesktopCoordinates;
+                    if self.rx >= rc.left
+                        && self.ry >= rc.top
+                        && self.rx + self.rw as i32 <= rc.right
+                        && self.ry + self.rh as i32 <= rc.bottom
+                    {
+                        let out1: IDXGIOutput1 = out.cast().map_err(|e| format!("IDXGIOutput1: {}", e))?;
+                        let dupl = out1
+                            .DuplicateOutput(&self.dev)
+                            .map_err(|e| format!("DuplicateOutput: 0x{:08x}", e.code().0 as u32))?;
+                        self.src_box = D3D11_BOX {
+                            left: (self.rx - rc.left) as u32,
+                            top: (self.ry - rc.top) as u32,
+                            front: 0,
+                            right: (self.rx - rc.left) as u32 + self.rw,
+                            bottom: (self.ry - rc.top) as u32 + self.rh,
+                            back: 1,
+                        };
+                        self.dupl = Some(dupl);
+                        self.has_first_frame = false;
+                        self.last_good_reinit = Instant::now();
+                        return Ok(());
+                    }
+                }
+            }
+            Err("Ningún monitor DXGI contiene la región completa".into())
+        }
+    }
+
+    fn acquire_bgra(
+        &mut self,
+        timeout_ms: u32,
+        cursor_drawer: Option<&CursorOverlayDrawer>,
+        ripples: &mut ClickRippleState,
+        highlight_clicks: bool,
+    ) -> DxgiGrabOutcome {
+        if self.dupl.is_none() {
+            if self.last_good_reinit.elapsed() >= Duration::from_millis(500) {
+                let _ = self.init_duplication();
+            }
+            if self.dupl.is_none() {
+                return DxgiGrabOutcome::ReinitNeeded;
+            }
+        }
+        let Some(ref dupl) = self.dupl else {
+            return DxgiGrabOutcome::ReinitNeeded;
+        };
+
+        unsafe {
+            let mut fi = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res: Option<IDXGIResource> = None;
+            match dupl.AcquireNextFrame(timeout_ms, &mut fi, &mut res) {
+                Ok(()) => {
+                    let tex_res: Result<ID3D11Texture2D, _> = res
+                        .ok_or_else(|| ())
+                        .and_then(|r| r.cast::<ID3D11Texture2D>().map_err(|_| ()));
+                    let Ok(src_tex) = tex_res else {
+                        let _ = dupl.ReleaseFrame();
+                        return DxgiGrabOutcome::ReinitNeeded;
+                    };
+                    self.ctx.CopySubresourceRegion(
+                        &self.staging,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &src_tex,
+                        0,
+                        Some(&self.src_box),
+                    );
+                    let _ = dupl.ReleaseFrame();
+
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    if self
+                        .ctx
+                        .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .is_err()
+                        || mapped.pData.is_null()
+                    {
+                        return DxgiGrabOutcome::ReinitNeeded;
+                    }
+
+                    let src_pitch = mapped.RowPitch as usize;
+                    let dst_pitch = (self.rw as usize) * 4;
+                    let src_base = mapped.pData as *const u8;
+                    if src_pitch == dst_pitch {
+                        std::ptr::copy_nonoverlapping(
+                            src_base,
+                            self.bgra.as_mut_ptr(),
+                            dst_pitch * self.rh as usize,
+                        );
+                    } else {
+                        for row in 0..self.rh as usize {
+                            std::ptr::copy_nonoverlapping(
+                                src_base.add(row * src_pitch),
+                                self.bgra.as_mut_ptr().add(row * dst_pitch),
+                                dst_pitch,
+                            );
+                        }
+                    }
+                    self.ctx.Unmap(&self.staging, 0);
+                    self.has_first_frame = true;
+
+                    if let Some(cd) = cursor_drawer {
+                        cd.draw_on_bgra(&mut self.bgra, self.rw, self.rh, self.rx, self.ry);
+                    }
+                    if highlight_clicks {
+                        ripples.update_and_draw(&mut self.bgra, self.rw, self.rh, self.rx, self.ry);
+                    }
+                    DxgiGrabOutcome::FrameUpdated
+                }
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    if self.has_first_frame {
+                        DxgiGrabOutcome::TimeoutNoChange
+                    } else {
+                        DxgiGrabOutcome::ReinitNeeded
+                    }
+                }
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                    self.dupl = None;
+                    DxgiGrabOutcome::ReinitNeeded
+                }
+                Err(_) => {
+                    self.dupl = None;
+                    DxgiGrabOutcome::ReinitNeeded
+                }
+            }
+        }
+    }
+}
+
+struct PersistentCaptureSurface {
+    scr_dc: HDC,
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u8,
+    width: u32,
+    height: u32,
+    ripples: ClickRippleState,
+}
+
+impl PersistentCaptureSurface {
+    fn new(width: u32, height: u32) -> Result<Self, String> {
+        unsafe {
+            let scr_dc = GetDC(HWND::default());
+            if scr_dc.is_invalid() {
+                return Err("GetDC falló".into());
+            }
+            let mem_dc = CreateCompatibleDC(scr_dc);
+            if mem_dc.is_invalid() {
+                ReleaseDC(HWND::default(), scr_dc);
+                return Err("CreateCompatibleDC falló".into());
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32), // top-down BGRA
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hbmp = CreateDIBSection(scr_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .map_err(|e| format!("CreateDIBSection: {}", e))?;
+            if hbmp.is_invalid() || bits.is_null() {
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(HWND::default(), scr_dc);
+                return Err("CreateDIBSection nulo".into());
+            }
+            let old_obj = SelectObject(mem_dc, hbmp);
+            Ok(Self {
+                scr_dc,
+                mem_dc,
+                hbmp,
+                old_obj,
+                bits: bits as *mut u8,
+                width,
+                height,
+                ripples: ClickRippleState::default(),
+            })
+        }
+    }
+
+    fn capture(&mut self, rx: i32, ry: i32, draw_cursor: bool, highlight_clicks: bool) -> &[u8] {
+        let byte_len = (self.width as usize) * (self.height as usize) * 4;
+        unsafe {
+            let _ = BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                self.width as i32,
+                self.height as i32,
+                self.scr_dc,
+                rx,
+                ry,
+                SRCCOPY,
+            );
+
+            if draw_cursor {
+                let mut ci = CURSORINFO {
+                    cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetCursorInfo(&mut ci).is_ok()
+                    && (ci.flags.0 & CURSOR_SHOWING.0) != 0
+                    && !ci.hCursor.is_invalid()
+                {
+                    let mut ii = ICONINFO::default();
+                    let (hx, hy) = if GetIconInfo(ci.hCursor, &mut ii).is_ok() {
+                        if !ii.hbmMask.is_invalid() {
+                            let _ = DeleteObject(ii.hbmMask);
+                        }
+                        if !ii.hbmColor.is_invalid() {
+                            let _ = DeleteObject(ii.hbmColor);
+                        }
+                        (ii.xHotspot as i32, ii.yHotspot as i32)
+                    } else {
+                        (0, 0)
+                    };
+                    let _ = DrawIconEx(
+                        self.mem_dc,
+                        ci.ptScreenPos.x - rx - hx,
+                        ci.ptScreenPos.y - ry - hy,
+                        ci.hCursor,
+                        0,
+                        0,
+                        0,
+                        None,
+                        DI_NORMAL,
+                    );
+                }
+            }
+
+            let slice = std::slice::from_raw_parts_mut(self.bits, byte_len);
+            if highlight_clicks {
+                self.ripples.update_and_draw(slice, self.width, self.height, rx, ry);
+            }
+            slice
+        }
+    }
+}
+
+impl Drop for PersistentCaptureSurface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.mem_dc, self.old_obj);
+            let _ = DeleteObject(self.hbmp);
+            let _ = DeleteDC(self.mem_dc);
+            ReleaseDC(HWND::default(), self.scr_dc);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mp4_video_loop(
+    cfg: &RecordingConfig,
+    out_w: u32,
+    out_h: u32,
+    use_nv12: bool,
+    writer: Arc<Mutex<SendWriter>>,
+    stream_idx: u32,
+    stop: &AtomicBool,
+    clock: &PauseClock,
+    frames_written: &AtomicU64,
+) -> Result<(), String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let (rx, ry, rw, rh) = cfg.region;
+    let mut dxgi_cap = DxgiDesktopCapturer::new(rx, ry, rw, rh).ok();
+    let mut gdi_fallback: Option<PersistentCaptureSurface> = if dxgi_cap.is_none() {
+        Some(PersistentCaptureSurface::new(rw, rh)?)
+    } else {
+        None
+    };
+    let cursor_drawer = if cfg.capture_cursor { CursorOverlayDrawer::new() } else { None };
+    let mut ripples = ClickRippleState::default();
+
+    let frame_dur_ns = 1_000_000_000u64 / cfg.fps.max(1) as u64;
+    let frame_dur_100ns = (frame_dur_ns / 100) as i64;
+    let nv12_bytes = (out_w * out_h * 3) / 2;
+    let rgb32_bytes = out_w * out_h * 4;
+    let sample_bytes = if use_nv12 { nv12_bytes } else { rgb32_bytes };
+
+    let mut cached_encoded_frame = vec![0u8; sample_bytes as usize];
+    let mut has_cached_frame = false;
+    let mut next_target_ns = 0u64;
+    let mut pending_sample: Option<(IMFSample, i64)> = None;
+
+    let write_pending = |prev: &IMFSample, dur_100ns: i64| -> Result<(), String> {
+        unsafe {
+            let _ = prev.SetSampleDuration(dur_100ns);
+            if let Ok(guard) = writer.lock() {
+                if let Err(e) = guard.0.WriteSample(stream_idx, prev) {
+                    return Err(format!("WriteSample video falló: 0x{:08x}", e.code().0 as u32));
+                }
+            }
+        }
+        frames_written.fetch_add(1, Ordering::Release);
+        Ok(())
+    };
+
+    while !stop.load(Ordering::Acquire) {
+        if clock.is_paused() {
+            std::thread::sleep(Duration::from_millis(16));
+            continue;
+        }
+        let active_now = clock.active_ns();
+        if active_now + 1_000_000 < next_target_ns {
+            let wait = (next_target_ns - active_now).min(16_000_000);
+            std::thread::sleep(Duration::from_nanos(wait));
+            continue;
+        }
+
+        let ts_100ns = (active_now / 100) as i64;
+        next_target_ns = active_now.saturating_add(frame_dur_ns);
+
+        let mut need_convert = true;
+        let bgra_opt: Option<*const u8> = if let Some(ref mut dxgi) = dxgi_cap {
+            match dxgi.acquire_bgra(8, cursor_drawer.as_ref(), &mut ripples, cfg.highlight_clicks) {
+                DxgiGrabOutcome::FrameUpdated => Some(dxgi.bgra.as_ptr()),
+                DxgiGrabOutcome::TimeoutNoChange => {
+                    if has_cached_frame {
+                        need_convert = false;
+                        None
+                    } else {
+                        Some(dxgi.bgra.as_ptr())
+                    }
+                }
+                DxgiGrabOutcome::ReinitNeeded => {
+                    if gdi_fallback.is_none() {
+                        gdi_fallback = PersistentCaptureSurface::new(rw, rh).ok();
+                    }
+                    gdi_fallback
+                        .as_mut()
+                        .map(|g| g.capture(rx, ry, cfg.capture_cursor, cfg.highlight_clicks).as_ptr())
+                }
+            }
+        } else {
+            gdi_fallback
+                .as_mut()
+                .map(|g| g.capture(rx, ry, cfg.capture_cursor, cfg.highlight_clicks).as_ptr())
+        };
+
+        if need_convert {
+            let Some(bgra_ptr) = bgra_opt else {
+                std::thread::sleep(Duration::from_millis(4));
+                continue;
+            };
+            let bgra_slice = unsafe {
+                std::slice::from_raw_parts(bgra_ptr, (rw as usize) * (rh as usize) * 4)
+            };
+            if use_nv12 {
+                bgra_to_nv12(bgra_slice, rw, rh, &mut cached_encoded_frame, out_w, out_h);
+            } else {
+                copy_topdown_to_bottomup(bgra_slice, &mut cached_encoded_frame, out_w as usize, out_h as usize);
+            }
+            has_cached_frame = true;
+        }
+
+        unsafe {
+            let Ok(mbuf): Result<IMFMediaBuffer, _> = MFCreateMemoryBuffer(sample_bytes) else {
+                continue;
+            };
+            let mut ptr = std::ptr::null_mut();
+            if mbuf.Lock(&mut ptr, None, None).is_ok() && !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(
+                    cached_encoded_frame.as_ptr(),
+                    ptr,
+                    sample_bytes as usize,
+                );
+                let _ = mbuf.Unlock();
+                let _ = mbuf.SetCurrentLength(sample_bytes);
+            } else {
+                continue;
+            }
+            let Ok(sample): Result<IMFSample, _> = MFCreateSample() else {
+                continue;
+            };
+            let _ = sample.AddBuffer(&mbuf);
+            let _ = sample.SetSampleTime(ts_100ns);
+
+            if let Some((prev, prev_ts)) = pending_sample.take() {
+                let real_dur = (ts_100ns - prev_ts).clamp((frame_dur_100ns / 2).max(10_000), 5_000_000);
+                write_pending(&prev, real_dur)?;
+            }
+            pending_sample = Some((sample, ts_100ns));
+        }
+    }
+
+    if let Some((last_sample, last_ts)) = pending_sample.take() {
+        let final_dur = (clock.active_100ns() - last_ts).clamp(frame_dur_100ns, 2_000_000);
+        let _ = write_pending(&last_sample, final_dur);
+    }
+
+    unsafe {
+        CoUninitialize();
+    }
+    Ok(())
+}
+
+struct WasapiCaptureStream {
+    client: IAudioClient,
+    cap: IAudioCaptureClient,
+    channels: u32,
+    src_rate: u32,
+    is_float: bool,
+    bits: u16,
+    valid_bits: u16,
+    mix_fmt_ptr: *mut WAVEFORMATEX,
+}
+
+impl WasapiCaptureStream {
+    fn open(loopback: bool) -> Option<Self> {
+        unsafe {
+            let en: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let flow = if loopback { eRender } else { eCapture };
+            let roles = if loopback {
+                [eMultimedia, eConsole, eCommunications]
+            } else {
+                [eConsole, eCommunications, eMultimedia]
+            };
+
+            let req_fmt = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM_TAG,
+                nChannels: AUDIO_CHANNELS as u16,
+                nSamplesPerSec: AUDIO_SAMPLE_RATE,
+                nAvgBytesPerSec: AUDIO_SAMPLE_RATE * 4,
+                nBlockAlign: 4,
+                wBitsPerSample: AUDIO_BITS_PER_SAMPLE as u16,
+                cbSize: 0,
+            };
+            let base_flags = if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
+            let autoconv_flags =
+                base_flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+            for role in roles {
+                let Ok(dev) = en.GetDefaultAudioEndpoint(flow, role) else { continue };
+
+                // Attempt 1: OS shared-mode autoconvert directly to 48kHz stereo S16 PCM
+                if let Ok(client1) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                    if client1
+                        .Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            autoconv_flags,
+                            1_000_000,
+                            0,
+                            &req_fmt,
+                            None,
+                        )
+                        .is_ok()
+                    {
+                        if let Ok(cap) = client1.GetService::<IAudioCaptureClient>() {
+                            if client1.Start().is_ok() {
+                                return Some(Self {
+                                    client: client1,
+                                    cap,
+                                    channels: AUDIO_CHANNELS,
+                                    src_rate: AUDIO_SAMPLE_RATE,
+                                    is_float: false,
+                                    bits: 16,
+                                    valid_bits: 16,
+                                    mix_fmt_ptr: std::ptr::null_mut(),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // Attempt 2: FRESH IAudioClient with native endpoint MixFormat (supports 16/24/32-bit int & float!)
+                let Ok(client2) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None) else { continue };
+                let Ok(mix) = client2.GetMixFormat() else { continue };
+                let wf = &*mix;
+                let channels = wf.nChannels.max(1) as u32;
+                let src_rate = wf.nSamplesPerSec.max(8000);
+                let bits = wf.wBitsPerSample;
+                let (is_float, valid_bits) = if wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT_TAG {
+                    (true, bits)
+                } else if wf.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG {
+                    let ext = &*(mix as *const WAVEFORMATEXTENSIBLE);
+                    let sub = ext.SubFormat;
+                    let float_fmt = sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT || sub.data1 == 3;
+                    let vbits = ext.Samples.wValidBitsPerSample;
+                    (float_fmt, if vbits > 0 && vbits <= bits { vbits } else { bits })
+                } else {
+                    (false, bits)
+                };
+
+                if client2
+                    .Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags, 1_000_000, 0, mix, None)
+                    .is_ok()
+                {
+                    if let Ok(cap) = client2.GetService::<IAudioCaptureClient>() {
+                        if client2.Start().is_ok() {
+                            let _ = KSDATAFORMAT_SUBTYPE_PCM; // kept for clarity
+                            return Some(Self {
+                                client: client2,
+                                cap,
+                                channels,
+                                src_rate,
+                                is_float,
+                                bits,
+                                valid_bits,
+                                mix_fmt_ptr: mix,
+                            });
+                        }
+                    }
+                }
+                CoTaskMemFree(Some(mix as *const _));
+            }
+            None
+        }
+    }
+
+    fn drain_into_stereo_48k(&self, out: &mut VecDeque<i16>) {
+        unsafe {
+            loop {
+                let Ok(pkt_frames) = self.cap.GetNextPacketSize() else { break };
+                if pkt_frames == 0 {
+                    break;
+                }
+                let mut data = std::ptr::null_mut();
+                let mut num_frames = 0u32;
+                let mut flags = 0u32;
+                if self
+                    .cap
+                    .GetBuffer(&mut data, &mut num_frames, &mut flags, None, None)
+                    .is_err()
+                {
+                    break;
+                }
+                if num_frames > 0 {
+                    let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null();
+                    if silent {
+                        let out_frames = if self.src_rate == AUDIO_SAMPLE_RATE {
+                            num_frames as usize
+                        } else {
+                            ((num_frames as u64 * AUDIO_SAMPLE_RATE as u64) / self.src_rate as u64).max(1)
+                                as usize
+                        };
+                        for _ in 0..out_frames * 2 {
+                            out.push_back(0);
+                        }
+                    } else {
+                        append_converted_frames(
+                            data,
+                            num_frames as usize,
+                            self.channels as usize,
+                            self.is_float,
+                            self.bits,
+                            self.valid_bits,
+                            self.src_rate,
+                            out,
+                        );
+                    }
+                }
+                let _ = self.cap.ReleaseBuffer(num_frames);
+            }
+        }
+    }
+}
+
+impl Drop for WasapiCaptureStream {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+            if !self.mix_fmt_ptr.is_null() {
+                CoTaskMemFree(Some(self.mix_fmt_ptr as *const _));
+                self.mix_fmt_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+pub unsafe fn append_converted_frames(
+    raw: *const u8,
+    frames: usize,
+    ch: usize,
+    is_float: bool,
+    bits: u16,
+    _valid_bits: u16,
+    src_rate: u32,
+    out: &mut VecDeque<i16>,
+) {
+    if frames == 0 || ch == 0 || raw.is_null() {
+        return;
+    }
+    let read_f32 = |frame_i: usize, chan: usize| -> f32 {
+        let c = chan.min(ch - 1);
+        let idx = frame_i * ch + c;
+        if is_float && bits == 32 {
+            *(raw as *const f32).add(idx)
+        } else if !is_float && bits == 32 {
+            (*(raw as *const i32).add(idx) as f32) / 2_147_483_648.0
+        } else if !is_float && bits == 24 {
+            let p = raw.add(idx * 3);
+            let b0 = *p as i32;
+            let b1 = *p.add(1) as i32;
+            let b2 = (*p.add(2) as i8) as i32;
+            let val = (b2 << 16) | (b1 << 8) | b0;
+            (val as f32) / 8_388_608.0
+        } else if !is_float && bits == 16 {
+            (*(raw as *const i16).add(idx) as f32) / 32768.0
+        } else {
+            0.0
+        }
+    };
+
+    if src_rate == AUDIO_SAMPLE_RATE {
+        for sf in 0..frames {
+            let l = (read_f32(sf, 0).clamp(-1.0, 1.0) * 32767.0) as i16;
+            let r = if ch >= 2 {
+                (read_f32(sf, 1).clamp(-1.0, 1.0) * 32767.0) as i16
+            } else {
+                l
+            };
+            out.push_back(l);
+            out.push_back(r);
+        }
+        return;
+    }
+
+    let dst_frames = ((frames as u64 * AUDIO_SAMPLE_RATE as u64) / src_rate.max(8000) as u64).max(1) as usize;
+    let max_sf = frames - 1;
+    for df in 0..dst_frames {
+        let pos = (df as f64) * (src_rate as f64 / AUDIO_SAMPLE_RATE as f64);
+        let s0 = (pos.floor() as usize).min(max_sf);
+        let s1 = (s0 + 1).min(max_sf);
+        let frac = (pos - s0 as f64) as f32;
+        let l = read_f32(s0, 0) * (1.0 - frac) + read_f32(s1, 0) * frac;
+        let r = if ch >= 2 {
+            read_f32(s0, 1) * (1.0 - frac) + read_f32(s1, 1) * frac
+        } else {
+            l
+        };
+        out.push_back((l.clamp(-1.0, 1.0) * 32767.0) as i16);
+        out.push_back((r.clamp(-1.0, 1.0) * 32767.0) as i16);
+    }
+}
+
+fn run_wasapi_audio_loop(
+    writer: Arc<Mutex<SendWriter>>,
+    stream_idx: u32,
+    cap_sys: bool,
+    cap_mic: bool,
+    stop: &AtomicBool,
+    clock: &PauseClock,
+    audio_peak_bits: &AtomicU32,
+) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let sys_cap = if cap_sys { WasapiCaptureStream::open(true) } else { None };
+    let mic_cap = if cap_mic { WasapiCaptureStream::open(false) } else { None };
+    let mut sys_q: VecDeque<i16> = VecDeque::with_capacity(AUDIO_SAMPLE_RATE as usize);
+    let mut mic_q: VecDeque<i16> = VecDeque::with_capacity(AUDIO_SAMPLE_RATE as usize);
+
+    // 20 ms chunk = 960 stereo frames = 1920 i16 samples = 3840 bytes
+    const CHUNK_SAMPLES: usize = 960 * 2;
+    const CHUNK_100NS: i64 = 200_000;
+    let mut next_ts_100ns = 0i64;
+    let mut sys_buf = vec![0i16; CHUNK_SAMPLES];
+    let mut mic_buf = vec![0i16; CHUNK_SAMPLES];
+    let mut mixed_buf = vec![0i16; CHUNK_SAMPLES];
+
+    while !stop.load(Ordering::Acquire) {
+        if let Some(ref s) = sys_cap {
+            s.drain_into_stereo_48k(&mut sys_q);
+        }
+        if let Some(ref m) = mic_cap {
+            m.drain_into_stereo_48k(&mut mic_q);
+        }
+        if clock.is_paused() {
+            sys_q.clear();
+            mic_q.clear();
+            audio_peak_bits.store(0.0f32.to_bits(), Ordering::Release);
+            std::thread::sleep(Duration::from_millis(15));
+            continue;
+        }
+
+        let active_100ns = clock.active_100ns();
+        let mut wrote_any = false;
+        while active_100ns >= next_ts_100ns + CHUNK_100NS && !stop.load(Ordering::Acquire) {
+            wrote_any = true;
+            for dst in &mut sys_buf {
+                *dst = sys_q.pop_front().unwrap_or(0);
+            }
+            for dst in &mut mic_buf {
+                *dst = mic_q.pop_front().unwrap_or(0);
+            }
+            let peak = mix_pcm_s16_saturated(&sys_buf, &mic_buf, &mut mixed_buf);
+            let prev = f32::from_bits(audio_peak_bits.load(Ordering::Acquire));
+            let smooth = (prev * 0.65).max(peak);
+            audio_peak_bits.store(smooth.to_bits(), Ordering::Release);
+
+            let byte_len = (CHUNK_SAMPLES * 2) as u32;
+            unsafe {
+                if let Ok(mbuf) = MFCreateMemoryBuffer(byte_len) {
+                    let mut ptr = std::ptr::null_mut();
+                    if mbuf.Lock(&mut ptr, None, None).is_ok() && !ptr.is_null() {
+                        std::ptr::copy_nonoverlapping(
+                            mixed_buf.as_ptr() as *const u8,
+                            ptr,
+                            byte_len as usize,
+                        );
+                        let _ = mbuf.Unlock();
+                        let _ = mbuf.SetCurrentLength(byte_len);
+                        if let Ok(sample) = MFCreateSample() {
+                            let _ = sample.AddBuffer(&mbuf);
+                            let _ = sample.SetSampleTime(next_ts_100ns);
+                            let _ = sample.SetSampleDuration(CHUNK_100NS);
+                            if let Ok(guard) = writer.lock() {
+                                let _ = guard.0.WriteSample(stream_idx, &sample);
+                            }
+                        }
+                    }
+                }
+            }
+            next_ts_100ns += CHUNK_100NS;
+        }
+        if !wrote_any {
+            // Trim runaway audio queue latency (> 250ms)
+            while sys_q.len() > AUDIO_SAMPLE_RATE as usize / 2 {
+                let _ = sys_q.pop_front();
+            }
+            while mic_q.len() > AUDIO_SAMPLE_RATE as usize / 2 {
+                let _ = mic_q.pop_front();
+            }
+            std::thread::sleep(Duration::from_millis(6));
+        }
+    }
+
+    drop(sys_cap);
+    drop(mic_cap);
+    unsafe {
+        CoUninitialize();
+    }
+}
+
+// ==================== PURE-RUST ANIMATED GIF89a LZW ENCODER ====================
+
+fn build_gif_palette() -> [u8; 256 * 3] {
+    let mut pal = [0u8; 256 * 3];
+    let levels = [0u8, 51, 102, 153, 204, 255];
+    let mut idx = 0usize;
+    for &r in &levels {
+        for &g in &levels {
+            for &b in &levels {
+                pal[idx * 3] = r;
+                pal[idx * 3 + 1] = g;
+                pal[idx * 3 + 2] = b;
+                idx += 1;
+            }
+        }
+    }
+    // 40 fine grayscale steps in indices 216..256
+    for gi in 0..40usize {
+        let v = ((gi * 255) / 39) as u8;
+        pal[idx * 3] = v;
+        pal[idx * 3 + 1] = v;
+        pal[idx * 3 + 2] = v;
+        idx += 1;
+    }
+    pal
+}
+
+#[inline]
+fn quantize_bgr_to_palette(b: u8, g: u8, r: u8) -> u8 {
+    let min_c = r.min(g).min(b);
+    let max_c = r.max(g).max(b);
+    if max_c - min_c <= 6 {
+        let luma = (r as u16 * 30 + g as u16 * 59 + b as u16 * 11) / 100;
+        let gi = ((luma * 39 + 127) / 255).min(39) as u8;
+        return 216 + gi;
+    }
+    let ri = ((r as u16 * 5 + 127) / 255).min(5) as u8;
+    let gi = ((g as u16 * 5 + 127) / 255).min(5) as u8;
+    let bi = ((b as u16 * 5 + 127) / 255).min(5) as u8;
+    ri * 36 + gi * 6 + bi
+}
+
+pub fn quantize_bgra_downsampled(bgra: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let mut indices = vec![0u8; (dst_w * dst_h) as usize];
+    for dy in 0..dst_h {
+        let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min((src_h - 1) as u64) as usize;
+        for dx in 0..dst_w {
+            let sx = ((dx as u64 * src_w as u64) / dst_w as u64).min((src_w - 1) as u64) as usize;
+            let off = (sy * src_w as usize + sx) * 4;
+            indices[(dy * dst_w + dx) as usize] =
+                quantize_bgr_to_palette(bgra[off], bgra[off + 1], bgra[off + 2]);
+        }
+    }
+    indices
+}
+
+/// Pure-Rust variable-width GIF LZW encoder returning concatenated data sub-blocks terminated by `0x00`.
+pub fn lzw_encode_gif_subblocks(indices: &[u8]) -> Vec<u8> {
+    const CLEAR_CODE: u16 = 256;
+    const EOI_CODE: u16 = 257;
+    const MAX_CODE: u16 = 4096;
+
+    struct BitPacker {
+        sub_blocks: Vec<u8>,
+        cur_block: Vec<u8>,
+        acc: u32,
+        bits: u8,
+    }
+    impl BitPacker {
+        fn new() -> Self {
+            Self {
+                sub_blocks: Vec::with_capacity(4096),
+                cur_block: Vec::with_capacity(255),
+                acc: 0,
+                bits: 0,
+            }
+        }
+        fn push_byte(&mut self, b: u8) {
+            self.cur_block.push(b);
+            if self.cur_block.len() == 255 {
+                self.sub_blocks.push(255);
+                self.sub_blocks.extend_from_slice(&self.cur_block);
+                self.cur_block.clear();
+            }
+        }
+        fn write_code(&mut self, code: u16, width: u8) {
+            self.acc |= (code as u32) << self.bits;
+            self.bits += width;
+            while self.bits >= 8 {
+                self.push_byte((self.acc & 0xFF) as u8);
+                self.acc >>= 8;
+                self.bits -= 8;
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits > 0 {
+                self.push_byte((self.acc & 0xFF) as u8);
+            }
+            if !self.cur_block.is_empty() {
+                self.sub_blocks.push(self.cur_block.len() as u8);
+                self.sub_blocks.extend_from_slice(&self.cur_block);
+            }
+            self.sub_blocks.push(0); // block terminator
+            self.sub_blocks
+        }
+    }
+
+    let mut bp = BitPacker::new();
+    // Open-addressed hash table for (prefix_code << 8 | suffix_byte) -> next_code
+    const HT_SIZE: usize = 8192;
+    let mut keys = vec![u32::MAX; HT_SIZE];
+    let mut vals = vec![0u16; HT_SIZE];
+
+    let mut code_size = 9u8;
+    let mut next_code = 258u16;
+    bp.write_code(CLEAR_CODE, code_size);
+
+    if indices.is_empty() {
+        bp.write_code(EOI_CODE, code_size);
+        return bp.finish();
+    }
+
+    let mut prefix = indices[0] as u16;
+    for &byte in &indices[1..] {
+        let key = ((prefix as u32) << 8) | (byte as u32);
+        let mut slot = ((key.wrapping_mul(2654435761)) >> 19) as usize & (HT_SIZE - 1);
+        let mut found = None;
+        while keys[slot] != u32::MAX {
+            if keys[slot] == key {
+                found = Some(vals[slot]);
+                break;
+            }
+            slot = (slot + 1) & (HT_SIZE - 1);
+        }
+        if let Some(hit) = found {
+            prefix = hit;
+        } else {
+            bp.write_code(prefix, code_size);
+            if next_code < MAX_CODE {
+                keys[slot] = key;
+                vals[slot] = next_code;
+                next_code += 1;
+                if next_code > (1u16 << code_size) && code_size < 12 {
+                    code_size += 1;
+                }
+            } else {
+                bp.write_code(CLEAR_CODE, code_size);
+                keys.fill(u32::MAX);
+                next_code = 258;
+                code_size = 9;
+            }
+            prefix = byte as u16;
+        }
+    }
+    bp.write_code(prefix, code_size);
+    bp.write_code(EOI_CODE, code_size);
+    bp.finish()
+}
+
+pub fn write_gif_header<W: Write>(w: &mut W, width: u16, height: u16) -> Result<(), String> {
+    let pal = build_gif_palette();
+    let mut hdr = Vec::with_capacity(13 + pal.len() + 19);
+    hdr.extend_from_slice(b"GIF89a");
+    hdr.extend_from_slice(&width.to_le_bytes());
+    hdr.extend_from_slice(&height.to_le_bytes());
+    // GCT flag=1, color res=7 (8-bit), sort=0, GCT size=7 (2^(7+1)=256 entries)
+    hdr.push(0xF7);
+    hdr.push(0); // bg color index
+    hdr.push(0); // pixel aspect ratio
+    hdr.extend_from_slice(&pal);
+    // Netscape 2.0 Application Extension (infinite loop)
+    hdr.extend_from_slice(&[
+        0x21, 0xFF, 0x0B, b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0', 0x03,
+        0x01, 0x00, 0x00, 0x00,
+    ]);
+    w.write_all(&hdr).map_err(|e| format!("write gif header: {}", e))
+}
+
+pub fn write_gif_frame<W: Write>(
+    w: &mut W,
+    width: u16,
+    height: u16,
+    delay_cs: u16,
+    indices: &[u8],
+) -> Result<(), String> {
+    let mut pkt = Vec::with_capacity(20);
+    // Graphic Control Extension
+    pkt.extend_from_slice(&[0x21, 0xF9, 0x04, 0x04]);
+    pkt.extend_from_slice(&delay_cs.to_le_bytes());
+    pkt.extend_from_slice(&[0x00, 0x00]);
+    // Image Descriptor
+    pkt.push(0x2C);
+    pkt.extend_from_slice(&0u16.to_le_bytes());
+    pkt.extend_from_slice(&0u16.to_le_bytes());
+    pkt.extend_from_slice(&width.to_le_bytes());
+    pkt.extend_from_slice(&height.to_le_bytes());
+    pkt.push(0x00); // no local color table
+    pkt.push(8); // LZW minimum code size = 8
+    w.write_all(&pkt).map_err(|e| format!("write gif frame desc: {}", e))?;
+    let sub_blocks = lzw_encode_gif_subblocks(indices);
+    w.write_all(&sub_blocks).map_err(|e| format!("write gif frame lzw: {}", e))
+}
+
+fn run_gif_capture_loop(
+    cfg: &RecordingConfig,
+    stop: &AtomicBool,
+    clock: &PauseClock,
+    frames_written: &AtomicU64,
+) -> Result<(), String> {
+    let (rx, ry, rw, rh) = cfg.region;
+    let (gw, gh) = if rw > 960 {
+        let nh = ((rh as u64 * 960) / rw as u64).max(48) as u32;
+        (960u32, (nh & !1).max(48))
+    } else {
+        (rw, rh)
+    };
+    let gw16 = gw.min(u16::MAX as u32) as u16;
+    let gh16 = gh.min(u16::MAX as u32) as u16;
+    let delay_cs = (100u32 / cfg.fps.max(1)).clamp(2, 50) as u16;
+    let frame_dur_ns = 1_000_000_000u64 / cfg.fps.max(1) as u64;
+
+    let file = File::create(&cfg.output_path).map_err(|e| format!("create gif: {}", e))?;
+    let mut writer = BufWriter::new(file);
+    write_gif_header(&mut writer, gw16, gh16)?;
+
+    let mut cap = PersistentCaptureSurface::new(rw, rh)?;
+    let mut next_target_ns = 0u64;
+
+    while !stop.load(Ordering::Acquire) {
+        if clock.is_paused() {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        let active_now = clock.active_ns();
+        if active_now + 1_000_000 < next_target_ns {
+            let wait = (next_target_ns - active_now).min(20_000_000);
+            std::thread::sleep(Duration::from_nanos(wait));
+            continue;
+        }
+        next_target_ns = active_now.saturating_add(frame_dur_ns);
+        let bgra = cap.capture(rx, ry, cfg.capture_cursor, cfg.highlight_clicks);
+        let indices = quantize_bgra_downsampled(bgra, rw, rh, gw, gh);
+        write_gif_frame(&mut writer, gw16, gh16, delay_cs, &indices)?;
+        frames_written.fetch_add(1, Ordering::Release);
+    }
+
+    writer.write_all(&[0x3B]).map_err(|e| format!("write gif trailer: {}", e))?;
+    writer.flush().map_err(|e| format!("flush gif: {}", e))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_even_region_clamps_and_enforces_even_dims() {
+        assert_eq!(align_even_region(-10, -5, 1919, 1079, 1920, 1080), (0, 0, 1918, 1078));
+        assert_eq!(align_even_region(1890, 1050, 200, 200, 1920, 1080), (1720, 880, 200, 200));
+        assert_eq!(align_even_region(100, 100, 11, 21, 1920, 1080), (100, 100, 64, 64));
+    }
+
+    #[test]
+    fn copy_topdown_to_bottomup_reverses_rows_accurately() {
+        // 2x2 image: row 0 = blue/green, row 1 = red/white
+        let src = vec![
+            10, 20, 30, 255, 40, 50, 60, 255,
+            70, 80, 90, 255, 255, 255, 255, 255,
+        ];
+        let mut dst = vec![0u8; 16];
+        copy_topdown_to_bottomup(&src, &mut dst, 2, 2);
+        assert_eq!(&dst[..8], &src[8..16]);
+        assert_eq!(&dst[8..16], &src[..8]);
+    }
+
+    #[test]
+    fn mix_pcm_s16_saturated_clamps_without_overflow() {
+        let sys = [20000i16, -25000, 1000, 0];
+        let mic = [20000i16, -20000, -500, 0];
+        let mut out = [0i16; 4];
+        let peak = mix_pcm_s16_saturated(&sys, &mic, &mut out);
+        assert_eq!(out, [32767, -32768, 375, 0]);
+        assert!(peak > 0.99);
+    }
+
+    #[test]
+    fn gif_encoder_produces_valid_gif89a_with_netscape_loop_and_trailer() {
+        let mut buf = Vec::new();
+        write_gif_header(&mut buf, 4, 4).unwrap();
+        let bgra = vec![255u8; 4 * 4 * 4];
+        let idx = quantize_bgra_downsampled(&bgra, 4, 4, 4, 4);
+        assert_eq!(idx.len(), 16);
+        write_gif_frame(&mut buf, 4, 4, 6, &idx).unwrap();
+        buf.push(0x3B);
+        assert!(buf.starts_with(b"GIF89a"));
+        assert!(buf.windows(11).any(|w| w == b"NETSCAPE2.0"));
+        assert_eq!(*buf.last().unwrap(), 0x3B);
+    }
+
+    #[test]
+    fn compute_output_dims_caps_height_and_aligns_even() {
+        assert_eq!(compute_output_dims(2560, 1440, None), (2560, 1440));
+        assert_eq!(compute_output_dims(2560, 1440, Some(1080)), (1920, 1080));
+        assert_eq!(compute_output_dims(1920, 1080, Some(720)), (1280, 720));
+        assert_eq!(compute_output_dims(1280, 720, Some(1080)), (1280, 720));
+    }
+
+    #[test]
+    fn bgra_to_nv12_encodes_bt709_planes_1to1_and_scaled() {
+        // Pure white BGRA -> Y near 235, U/V near 128
+        let src = vec![255u8; 4 * 4 * 4];
+        let mut nv12 = vec![0u8; 4 * 4 * 3 / 2];
+        bgra_to_nv12(&src, 4, 4, &mut nv12, 4, 4);
+        assert!(nv12[..16].iter().all(|&y| (233..=236).contains(&y)));
+        assert!(nv12[16..].iter().all(|&uv| (126..=130).contains(&uv)));
+
+        let mut nv12_scaled = vec![0u8; 2 * 2 * 3 / 2];
+        bgra_to_nv12(&src, 4, 4, &mut nv12_scaled, 2, 2);
+        assert!(nv12_scaled[..4].iter().all(|&y| (233..=236).contains(&y)));
+    }
+
+    #[test]
+    fn append_converted_frames_handles_float_24bit_32bit_and_resampling() {
+        let mut q = VecDeque::new();
+        // 24-bit signed stereo max positive & half negative at 48kHz
+        let raw24: [u8; 6] = [0xFF, 0xFF, 0x7F, 0x00, 0x00, 0xC0];
+        unsafe {
+            append_converted_frames(raw24.as_ptr(), 1, 2, false, 24, 24, 48_000, &mut q);
+        }
+        assert_eq!(q.len(), 2);
+        assert!(q[0] > 32000);
+        assert!(q[1] < -16000 && q[1] > -17000);
+
+        // 32-bit int stereo at 44.1kHz -> 48kHz interpolation
+        q.clear();
+        let raw32: Vec<i32> = (0..441).flat_map(|_| [i32::MAX / 2, i32::MIN / 2]).collect();
+        unsafe {
+            append_converted_frames(raw32.as_ptr() as *const u8, 441, 2, false, 32, 32, 44_100, &mut q);
+        }
+        assert_eq!(q.len(), 480 * 2);
+        assert!(q[0] > 16000);
+        assert!(q[1] < -16000);
+    }
+
+    #[test]
+    fn test_live_mp4_recording_duration_and_audio_stream() {
+        use windows::Win32::Media::MediaFoundation::{
+            MFCreateSourceReaderFromURL, MF_PD_DURATION, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+        };
+        let tmp = std::env::temp_dir().join(format!("aura_live_rec_test_{}.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+
+        let cfg = RecordingConfig {
+            output_path: tmp.clone(),
+            region: (0, 0, 320, 240),
+            max_height: None,
+            format: RecordingFormat::Mp4,
+            fps: 30,
+            quality: RecordingQuality::High,
+            record_system_audio: true,
+            record_mic_audio: true,
+            capture_cursor: true,
+            highlight_clicks: false,
+        };
+        let handle = ScreenRecorderHandle::start(cfg).expect("start ScreenRecorderHandle");
+        std::thread::sleep(Duration::from_millis(1200));
+        let res = handle.stop_and_finalize().expect("stop_and_finalize");
+        assert!(res.frames >= 12, "expected >= 12 frames, got {}", res.frames);
+        assert!(res.size_bytes > 2048, "MP4 too small: {}", res.size_bytes);
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).expect("MFStartup");
+            let wpath = crate::win32_shell::to_wide(&tmp.to_string_lossy());
+            let reader = MFCreateSourceReaderFromURL(PCWSTR(wpath.as_ptr()), None)
+                .expect("MFCreateSourceReaderFromURL on recorded MP4");
+
+            let dur_100ns = reader
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+                .expect("MF_PD_DURATION");
+            let dur_u64 = u64::try_from(&dur_100ns).unwrap_or(0);
+            let dur_sec = dur_u64 as f64 / 10_000_000.0;
+            assert!(
+                (0.6..=2.5).contains(&dur_sec),
+                "Expected real-time ~1.2s duration (no slow-motion), got {:.3}s",
+                dur_sec
+            );
+
+            assert!(
+                reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0).is_ok(),
+                "Recorded MP4 missing video stream"
+            );
+            assert!(
+                reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, 0).is_ok(),
+                "Recorded MP4 missing AAC audio stream"
+            );
+            let _ = MFShutdown();
+            CoUninitialize();
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

@@ -33,11 +33,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellLinkW, SHAppBarMessage,
-    SHQueryUserNotificationState, ShellExecuteW, ShellLink, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS,
-    ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, ABS_AUTOHIDE, ABE_TOP, APPBARDATA, FOS_FILEMUSTEXIST,
-    FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-    SIGDN_FILESYSPATH,
+    ApplicationActivationManager, FileOpenDialog, FileSaveDialog, IApplicationActivationManager,
+    IFileOpenDialog, IFileSaveDialog, IShellLinkW, SHAppBarMessage, SHQueryUserNotificationState,
+    ShellExecuteW, ShellLink, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
+    ABM_SETSTATE, ABS_AUTOHIDE, ABE_TOP, AO_NONE, APPBARDATA, FOS_FILEMUSTEXIST, FOS_NOCHANGEDIR,
+    FOS_OVERWRITEPROMPT, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SIGDN_FILESYSPATH,
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -45,8 +45,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     IsZoomed, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
-    HWND_BOTTOM, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SPIF_SENDCHANGE, SPI_SETWORKAREA,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT,
+    GW_OWNER, HWND_BOTTOM, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SPIF_SENDCHANGE, SPI_SETWORKAREA,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
     SW_SHOW, SW_SHOWNORMAL, WM_INPUTLANGCHANGEREQUEST, WS_CAPTION, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_THICKFRAME,
@@ -709,12 +709,42 @@ fn query_process_info_uncached(pid: u32) -> (String, String) {
     (String::new(), String::new())
 }
 
+/// Returns true if a Win32 window class belongs to an Aura overlay/recorder/notification window
+/// that must never break fullscreen game detection or auto-hide logic.
+pub fn is_aura_overlay_class_name(cls: &str) -> bool {
+    matches!(
+        cls,
+        "AuraShot_Studio_v62_Main" | "AuraShot_Studio_v62_Border"
+    ) || cls.starts_with("AuraNotify_")
+        || cls.starts_with("AuraShell_")
+}
+
+unsafe fn is_aura_overlay_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let mut cls_buf = [0u16; 128];
+    let clen = GetClassNameW(hwnd, &mut cls_buf);
+    if clen > 0 {
+        let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
+        if is_aura_overlay_class_name(&cls) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn is_desktop_or_shell_window(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return true;
     }
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return true;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && pid == std::process::id() {
             return true;
         }
         let mut cls_buf = [0u16; 128];
@@ -736,10 +766,9 @@ pub fn is_desktop_or_shell_window(hwnd: HWND) -> bool {
             return true;
         }
 
-        let tlen = GetWindowTextLengthW(hwnd);
-        if tlen > 0 {
-            let mut tbuf = vec![0u16; (tlen + 1) as usize];
-            let got = GetWindowTextW(hwnd, &mut tbuf);
+        let mut tbuf = [0u16; 128];
+        let got = GetWindowTextW(hwnd, &mut tbuf);
+        if got > 0 {
             let title = String::from_utf16_lossy(&tbuf[..got as usize]);
             if title.contains("AURA_WEB_WP_HOST")
                 || matches!(
@@ -768,18 +797,19 @@ pub fn is_desktop_or_shell_window(hwnd: HWND) -> bool {
                         | "AuraDockMenu"
                         | "AuraModeWheel"
                         | "AuraOSD"
+                        | "AuraBloomNotch"
+                        | "AuraBloomVolHud"
+                        | "AuraBloomBriHud"
+                        | "AuraBloomCornerL"
+                        | "AuraBloomCornerR"
+                        | "AuraNotifyPanel"
                 )
             {
                 return true;
             }
         }
 
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid != 0 {
-            if pid == std::process::id() {
-                return true;
-            }
             let (pn, _) = get_process_info(pid);
             let low = pn.to_lowercase();
             if matches!(
@@ -812,15 +842,32 @@ pub fn is_maximized_desktop_window_style(is_zoomed: bool, style: u32) -> bool {
     is_zoomed && ((style & WS_CAPTION.0) == WS_CAPTION.0 || (style & WS_THICKFRAME.0) != 0)
 }
 
+#[inline]
+pub fn should_exclude_maximized_desktop_window(
+    is_zoomed: bool,
+    style: u32,
+    work_area_is_full_monitor: bool,
+    has_maximized_overhang: bool,
+) -> bool {
+    if !work_area_is_full_monitor {
+        // When a top AppBar or taskbar reserves work-area margin (Classic AuraOS),
+        // normal maximized windows are constrained to rcWork and never cover rcMonitor.
+        return false;
+    }
+    if !is_maximized_desktop_window_style(is_zoomed, style) {
+        return false;
+    }
+    // In Bloom mode (rcWork == rcMonitor), allow borderless fullscreen games that lack WS_CAPTION
+    // and fit rcMonitor cleanly without Windows' maximized resize-border overhang.
+    let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+    has_caption || has_maximized_overhang
+}
+
 unsafe fn window_covers_primary_monitor(hwnd: HWND) -> bool {
     if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
         return false;
     }
-    if is_desktop_or_shell_window(hwnd) {
-        return false;
-    }
-    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-    if is_maximized_desktop_window_style(IsZoomed(hwnd).as_bool(), style) {
+    if is_desktop_or_shell_window(hwnd) || is_aura_overlay_window(hwnd) {
         return false;
     }
     let mut cloaked: i32 = 0;
@@ -846,52 +893,103 @@ unsafe fn window_covers_primary_monitor(hwnd: HWND) -> bool {
         return false;
     }
     let m = mi.rcMonitor;
-    let covers = |r: &RECT| {
-        r.left <= m.left + 4
-            && r.top <= m.top + 4
-            && r.right >= m.right - 4
-            && r.bottom >= m.bottom - 4
-    };
+    let w = mi.rcWork;
+    let work_area_is_full_monitor =
+        w.left <= m.left + 4 && w.top <= m.top + 4 && w.right >= m.right - 4 && w.bottom >= m.bottom - 4;
 
     let mut r = RECT::default();
-    if GetWindowRect(hwnd, &mut r).is_ok() && covers(&r) {
-        return true;
-    }
+    let r_ok = GetWindowRect(hwnd, &mut r).is_ok();
     let mut ext = RECT::default();
-    if DwmGetWindowAttribute(
+    let ext_ok = DwmGetWindowAttribute(
         hwnd,
         DWMWA_EXTENDED_FRAME_BOUNDS,
         &mut ext as *mut RECT as *mut _,
         std::mem::size_of::<RECT>() as u32,
     )
-    .is_ok()
-        && covers(&ext)
-    {
-        return true;
+    .is_ok();
+
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    let has_maximized_overhang =
+        r_ok && r.left <= m.left - 4 && r.right >= m.right + 4 && r.top <= m.top - 4 && r.bottom >= m.bottom + 4;
+    if should_exclude_maximized_desktop_window(
+        IsZoomed(hwnd).as_bool(),
+        style,
+        work_area_is_full_monitor,
+        has_maximized_overhang,
+    ) {
+        return false;
     }
-    false
+
+    let covers = |rc: &RECT| {
+        rc.left <= m.left + 4
+            && rc.top <= m.top + 4
+            && rc.right >= m.right - 4
+            && rc.bottom >= m.bottom - 4
+    };
+
+    if !work_area_is_full_monitor {
+        return if ext_ok { covers(&ext) } else { r_ok && covers(&r) };
+    }
+    (r_ok && covers(&r)) || (ext_ok && covers(&ext))
 }
 
 pub fn is_fullscreen_app_active() -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
+            if let Ok(quns) = SHQueryUserNotificationState() {
+                if quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE {
+                    return true;
+                }
+            }
             return false;
         }
         let root = GetAncestor(fg, GA_ROOT);
         let root = if root.is_invalid() { fg } else { root };
-        if is_desktop_or_shell_window(fg) || is_desktop_or_shell_window(root) {
+        let is_aura_ov = is_aura_overlay_window(fg) || is_aura_overlay_window(root);
+        if !is_aura_ov && (is_desktop_or_shell_window(fg) || is_desktop_or_shell_window(root)) {
             return false;
         }
 
-        if window_covers_primary_monitor(root) || (root != fg && window_covers_primary_monitor(fg)) {
+        if !is_aura_ov
+            && (window_covers_primary_monitor(root)
+                || (root != fg && window_covers_primary_monitor(fg)))
+        {
             return true;
         }
 
         // Handle HTML5 / player popups owned by a fullscreen primary-monitor parent window
-        if let Ok(owner) = GetWindow(root, GW_OWNER) {
-            if !owner.is_invalid() && window_covers_primary_monitor(owner) {
+        let owner = GetWindow(root, GW_OWNER).ok().filter(|hw| !hw.is_invalid());
+        if let Some(ow) = owner {
+            if window_covers_primary_monitor(ow) {
                 return true;
+            }
+        }
+
+        // Handle in-game overlays/tooltips (AuraShot toast, Discord, Riot, NVIDIA, Steam) sitting above a fullscreen game
+        let root_is_tool = (GetWindowLongW(root, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as i32) != 0;
+        if root_is_tool || owner.is_some() || is_aura_ov {
+            let mut cur = root;
+            for _ in 0..64 {
+                let Ok(next) = GetWindow(cur, GW_HWNDNEXT) else { break };
+                if next.is_invalid() {
+                    break;
+                }
+                cur = next;
+                if !IsWindowVisible(cur).as_bool()
+                    || IsIconic(cur).as_bool()
+                    || is_desktop_or_shell_window(cur)
+                    || is_aura_overlay_window(cur)
+                {
+                    continue;
+                }
+                let next_ex = GetWindowLongW(cur, GWL_EXSTYLE);
+                if (next_ex & WS_EX_TOOLWINDOW.0 as i32) != 0 {
+                    continue;
+                }
+                if window_covers_primary_monitor(cur) {
+                    return true;
+                }
             }
         }
 
@@ -1259,6 +1357,48 @@ pub fn launch_target(target: &str, args: &str) {
                 launch_target(&apk_exe.to_string_lossy(), &format!("--launch \"{}\"", pkg));
             }
         }
+        return;
+    }
+    if target_s.len() > 17 && target_s[..17].eq_ignore_ascii_case("shell:AppsFolder\\") {
+        let aumid = target_s[17..].to_string();
+        let full_shell_path = target_s;
+        std::thread::spawn(move || {
+            use windows::Win32::UI::Shell::{
+                ShellExecuteExW, SEE_MASK_ASYNCOK, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW,
+            };
+            unsafe {
+                let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                let mut launched = false;
+                if let Ok(mgr) =
+                    CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL)
+                {
+                    let w_aumid = to_wide(&aumid);
+                    if mgr.ActivateApplication(PCWSTR(w_aumid.as_ptr()), PCWSTR::null(), AO_NONE).is_ok() {
+                        launched = true;
+                    }
+                }
+                if !launched {
+                    let op = to_wide("open");
+                    let file = to_wide("explorer.exe");
+                    let params = to_wide(&full_shell_path);
+                    let mut sei = SHELLEXECUTEINFOW {
+                        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_ASYNCOK,
+                        hwnd: HWND::default(),
+                        lpVerb: PCWSTR(op.as_ptr()),
+                        lpFile: PCWSTR(file.as_ptr()),
+                        lpParameters: PCWSTR(params.as_ptr()),
+                        lpDirectory: PCWSTR::null(),
+                        nShow: SW_SHOWNORMAL.0,
+                        ..Default::default()
+                    };
+                    let _ = ShellExecuteExW(&mut sei);
+                }
+                if com_ok {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
+        });
         return;
     }
     let args_s = args.to_string();
@@ -1672,8 +1812,7 @@ pub fn save_file_dialog(
     }
 }
 
-/// Copies UTF-8 text into the native Win32 Clipboard (`CF_UNICODETEXT`).
-pub fn copy_text_to_clipboard(text: &str) -> bool {
+fn set_clipboard_global(format: u32, total_bytes: usize, fill: impl FnOnce(*mut u8)) -> bool {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -1685,30 +1824,133 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
         fn GlobalUnlock(hMem: *mut core::ffi::c_void) -> i32;
     }
     const GMEM_MOVEABLE: u32 = 0x0002;
-    const CF_UNICODETEXT: u32 = 13;
-
-    let wide = to_wide(text);
-    let byte_len = wide.len() * 2;
+    if total_bytes == 0 {
+        return false;
+    }
     unsafe {
         if OpenClipboard(HWND::default()).is_err() {
             return false;
         }
         let _ = EmptyClipboard();
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, total_bytes);
         if hmem.is_null() {
             let _ = CloseClipboard();
             return false;
         }
-        let dst = GlobalLock(hmem);
+        let dst = GlobalLock(hmem) as *mut u8;
         if dst.is_null() {
             let _ = CloseClipboard();
             return false;
         }
-        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, dst as *mut u8, byte_len);
+        fill(dst);
         GlobalUnlock(hmem);
-        let ok = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem)).is_ok();
+        let ok = SetClipboardData(format, HANDLE(hmem)).is_ok();
         let _ = CloseClipboard();
         ok
+    }
+}
+
+/// Copies UTF-8 text into the native Win32 Clipboard (`CF_UNICODETEXT`).
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide = to_wide(text);
+    let byte_len = wide.len() * 2;
+    set_clipboard_global(CF_UNICODETEXT, byte_len, |dst| unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, dst, byte_len);
+    })
+}
+
+/// Copies a local file path onto the Win32 Clipboard (`CF_HDROP`) for 1-click paste in Explorer/Discord/Slack.
+pub fn copy_file_to_clipboard(path: &std::path::Path) -> bool {
+    use windows::Win32::UI::Shell::DROPFILES;
+    const CF_HDROP: u32 = 15;
+    let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+    wide.push(0);
+    wide.push(0); // double null-terminated wide list required by DROPFILES
+    let hdr_sz = std::mem::size_of::<DROPFILES>();
+    let total = hdr_sz + wide.len() * 2;
+    let df = DROPFILES {
+        pFiles: hdr_sz as u32,
+        pt: windows::Win32::Foundation::POINT { x: 0, y: 0 },
+        fNC: BOOL(0),
+        fWide: BOOL(1),
+    };
+    set_clipboard_global(CF_HDROP, total, |dst| unsafe {
+        std::ptr::copy_nonoverlapping(&df as *const _ as *const u8, dst, hdr_sz);
+        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, dst.add(hdr_sz), wide.len() * 2);
+    })
+}
+
+/// Opens Windows File Explorer with `path` selected.
+pub fn open_folder_select_file(path: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("explorer.exe");
+    cmd.raw_arg(format!("/select,\"{}\"", path.display()));
+    let _ = cmd.spawn();
+}
+
+/// Enumerates visible non-minimized desktop user window bounds in Z-order `(title, x, y, w, h)`
+/// using DWM extended frame bounds so AuraShot Window Snap highlights the exact window shape.
+pub fn enumerate_visible_window_rects() -> Vec<(String, i32, i32, i32, i32)> {
+    struct WinSnapState {
+        my_pid: u32,
+        out: Vec<(String, i32, i32, i32, i32)>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let st = &mut *(lparam.0 as *mut WinSnapState);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if (ex & WS_EX_TOOLWINDOW.0 as i32) != 0 {
+            return BOOL(1);
+        }
+        let mut cloaked: i32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut i32 as *mut _,
+            std::mem::size_of::<i32>() as u32,
+        );
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == st.my_pid {
+            return BOOL(1);
+        }
+        let tlen = GetWindowTextLengthW(hwnd);
+        if tlen <= 0 {
+            return BOOL(1);
+        }
+        let mut tbuf = vec![0u16; (tlen + 1) as usize];
+        let got = GetWindowTextW(hwnd, &mut tbuf);
+        let title = String::from_utf16_lossy(&tbuf[..got as usize]).trim().to_string();
+        if title.is_empty() || title == "Program Manager" || title.contains("AURA_WEB_WP_HOST") {
+            return BOOL(1);
+        }
+        let mut rc = RECT::default();
+        let got_rect = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rc as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            || GetWindowRect(hwnd, &mut rc).is_ok();
+        if got_rect && (rc.right - rc.left) >= 80 && (rc.bottom - rc.top) >= 60 {
+            st.out.push((title, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top));
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let mut state = WinSnapState {
+            my_pid: std::process::id(),
+            out: Vec::with_capacity(24),
+        };
+        let _ = EnumWindows(Some(cb), LPARAM(&mut state as *mut WinSnapState as isize));
+        state.out
     }
 }
 
@@ -1753,18 +1995,7 @@ pub fn read_clipboard_text() -> Option<String> {
 
 /// Copies a 32-bit BGRA image buffer directly into the Win32 Clipboard (`CF_DIB`) for 1-click paste!
 pub fn copy_bgra_to_clipboard(width: u32, height: u32, bgra: &[u8]) -> bool {
-    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut core::ffi::c_void;
-        fn GlobalLock(hMem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-        fn GlobalUnlock(hMem: *mut core::ffi::c_void) -> i32;
-    }
-    const GMEM_MOVEABLE: u32 = 0x0002;
     const CF_DIB: u32 = 8;
 
     if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
@@ -1785,32 +2016,14 @@ pub fn copy_bgra_to_clipboard(width: u32, height: u32, bgra: &[u8]) -> bool {
         ..Default::default()
     };
 
-    unsafe {
-        if OpenClipboard(HWND::default()).is_err() {
-            return false;
-        }
-        let _ = EmptyClipboard();
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, total);
-        if hmem.is_null() {
-            let _ = CloseClipboard();
-            return false;
-        }
-        let dst = GlobalLock(hmem) as *mut u8;
-        if dst.is_null() {
-            let _ = CloseClipboard();
-            return false;
-        }
+    set_clipboard_global(CF_DIB, total, |dst| unsafe {
         std::ptr::copy_nonoverlapping(&hdr as *const _ as *const u8, dst, hdr_sz);
         let row_bytes = width as usize * 4;
         for y in 0..height as usize {
             let src_row = &bgra[(height as usize - 1 - y) * row_bytes..(height as usize - y) * row_bytes];
             std::ptr::copy_nonoverlapping(src_row.as_ptr(), dst.add(hdr_sz + y * row_bytes), row_bytes);
         }
-        GlobalUnlock(hmem);
-        let ok = SetClipboardData(CF_DIB, HANDLE(hmem)).is_ok();
-        let _ = CloseClipboard();
-        ok
-    }
+    })
 }
 
 pub fn is_pdf_ext(ext: &str) -> bool {
@@ -1827,6 +2040,31 @@ pub fn launch_aura_pdf(file: Option<&str>) {
 
 pub fn launch_aura_shot() {
     let _ = launch_aura_app("AuraShot.exe", None);
+}
+
+pub fn launch_aura_recorder() {
+    let _ = launch_aura_app("AuraShot.exe", Some("--record"));
+}
+
+pub fn launch_aura_recorder_direct() {
+    let _ = launch_aura_app("AuraShot.exe", Some("--record-now"));
+}
+
+/// Posts a registered window message to a running `AuraShot_Studio_v62_Main` window if active.
+pub fn send_aurashot_ipc(msg_name: &str) -> bool {
+    unsafe {
+        let cls = to_wide("AuraShot_Studio_v62_Main");
+        if let Ok(hw) = FindWindowW(PCWSTR(cls.as_ptr()), None) {
+            if !hw.is_invalid() {
+                let m = to_wide(msg_name);
+                let msg = RegisterWindowMessageW(PCWSTR(m.as_ptr()));
+                if msg != 0 && PostMessageW(hw, msg, WPARAM(0), LPARAM(0)).is_ok() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 // ==================== AURAOS v4.0 NATIVE SUITE ROUTER ====================
@@ -2589,5 +2827,27 @@ mod tests {
         assert!(is_maximized_desktop_window_style(true, WS_POPUP.0 | WS_THICKFRAME.0));
         assert!(!is_maximized_desktop_window_style(true, WS_POPUP.0));
         assert!(!is_maximized_desktop_window_style(false, WS_OVERLAPPEDWINDOW.0));
+
+        // Classic AuraOS (work_area_is_full_monitor = false): never exclude zoomed windows covering rcMonitor
+        assert!(!should_exclude_maximized_desktop_window(true, WS_OVERLAPPEDWINDOW.0, false, true));
+        assert!(!should_exclude_maximized_desktop_window(true, WS_OVERLAPPEDWINDOW.0, false, false));
+
+        // Bloom (work_area_is_full_monitor = true): exclude normal maximized desktop windows
+        assert!(should_exclude_maximized_desktop_window(true, WS_OVERLAPPEDWINDOW.0, true, false));
+        assert!(should_exclude_maximized_desktop_window(true, WS_OVERLAPPEDWINDOW.0, true, true));
+
+        // Bloom: allow borderless fullscreen games (WS_POPUP or WS_POPUP|WS_THICKFRAME without caption and without overhang)
+        assert!(!should_exclude_maximized_desktop_window(true, WS_POPUP.0, true, false));
+        assert!(!should_exclude_maximized_desktop_window(true, WS_POPUP.0 | WS_THICKFRAME.0, true, false));
+    }
+
+    #[test]
+    fn aura_overlay_classes_are_ignored_in_fullscreen_checks() {
+        assert!(is_aura_overlay_class_name("AuraShot_Studio_v62_Main"));
+        assert!(is_aura_overlay_class_name("AuraShot_Studio_v62_Border"));
+        assert!(is_aura_overlay_class_name("AuraNotify_ToastWindow"));
+        assert!(is_aura_overlay_class_name("AuraShell_TopBar"));
+        assert!(!is_aura_overlay_class_name("UnrealWindow"));
+        assert!(!is_aura_overlay_class_name("CabinetWClass"));
     }
 }

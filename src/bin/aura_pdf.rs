@@ -552,9 +552,11 @@ impl PdfRuntime {
                 PostQuitMessage(0);
                 return;
             },
-            PdfAct::WinMin => unsafe {
-                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
-            },
+            PdfAct::WinMin => {
+                if !win32_shell::request_genie_minimize(self.hwnd) {
+                    unsafe { let _ = ShowWindow(self.hwnd, SW_MINIMIZE); }
+                }
+            }
             PdfAct::WinMax => unsafe {
                 self.maximized = !self.maximized;
                 let _ = ShowWindow(

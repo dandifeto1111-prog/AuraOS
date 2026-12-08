@@ -108,10 +108,21 @@ pub fn target_notch_dims(state: &AppState) -> (f32, f32, f32) {
 }
 
 pub fn notch_window_rect(state: &AppState, sw: i32) -> (i32, i32, i32, i32) {
+    notch_window_rect_with_reveal(state, sw, 1.0)
+}
+
+/// Computes the stable Direct2D/DXGI envelope for the Bloom Dynamic Island.
+/// When `reveal <= 0.02`, returns a minimal `2x2` size for zero GPU RAM while tucked.
+/// Otherwise keeps `win_h` fixed at the full pill envelope so reveal slides NEVER thrash `ResizeBuffers`.
+pub fn notch_window_rect_with_reveal(state: &AppState, sw: i32, reveal: f32) -> (i32, i32, i32, i32) {
+    let r = if reveal.is_finite() { reveal.clamp(0.0, 1.0) } else { 1.0 };
+    if r <= 0.02 {
+        return (((sw / 2) - 1).max(0), 0, 2, 2);
+    }
     let scale = state.settings.bloom_scale.clamp(0.80, 1.30);
     let (tw, th, _) = target_notch_dims(state);
-    let pw = state.bloom_notch_w.value.max(tw.min(180.0));
-    let ph = state.bloom_notch_h.value.max(th.min(30.0));
+    let pw = state.bloom_notch_w.value.max(tw);
+    let ph = state.bloom_notch_h.value.max(th);
     let win_w = ((pw + FLARE_W * 2.0 + 12.0) * scale).ceil() as i32;
     let win_h = ((ph + 12.0) * scale).ceil() as i32;
     let x = ((sw - win_w) / 2).max(0);
@@ -125,7 +136,18 @@ pub fn render_bloom_notch(
     win_h: f32,
     hits: &mut Vec<HitRegion>,
 ) {
-    render_bloom_notch_at(ctx, state, win_w, win_h, 0.0, 0.0, hits);
+    render_bloom_notch_inner(ctx, state, win_w, win_h, 0.0, 0.0, 1.0, hits);
+}
+
+pub fn render_bloom_notch_with_reveal(
+    ctx: &mut DrawCtx<'_>,
+    state: &AppState,
+    win_w: f32,
+    win_h: f32,
+    reveal: f32,
+    hits: &mut Vec<HitRegion>,
+) {
+    render_bloom_notch_inner(ctx, state, win_w, win_h, 0.0, 0.0, reveal, hits);
 }
 
 pub fn render_bloom_notch_at(
@@ -135,6 +157,20 @@ pub fn render_bloom_notch_at(
     win_h: f32,
     off_x: f32,
     off_y: f32,
+    hits: &mut Vec<HitRegion>,
+) {
+    render_bloom_notch_inner(ctx, state, win_w, win_h, off_x, off_y, 1.0, hits);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bloom_notch_inner(
+    ctx: &mut DrawCtx<'_>,
+    state: &AppState,
+    win_w: f32,
+    win_h: f32,
+    off_x: f32,
+    off_y: f32,
+    reveal: f32,
     hits: &mut Vec<HitRegion>,
 ) {
     hits.clear();
@@ -152,11 +188,12 @@ pub fn render_bloom_notch_at(
     let pill_h = if raw_ph.is_finite() { raw_ph.max(24.0) } else { 32.0 };
     let raw_pr = state.bloom_notch_r.value;
     let radius = if raw_pr.is_finite() { raw_pr.clamp(12.0, 30.0) } else { 18.0 };
-    let raw_ny = state.bloom_notch_y.value;
-    let ny_val = if raw_ny.is_finite() { raw_ny } else { 0.0 };
+
+    let opacity = if reveal.is_finite() { reveal.clamp(0.0, 1.0) } else { 1.0 };
+    let ny_val = -(1.0 - opacity) * (pill_h + 8.0);
     let y_shift = ny_val * scale;
 
-    if pill_h + ny_val <= 2.0 {
+    if opacity <= 0.01 || pill_h + ny_val <= 2.0 {
         return;
     }
 
@@ -164,6 +201,15 @@ pub fn render_bloom_notch_at(
     let bp = bloom_theme::resolve(&state.settings);
     let pill_x = (logical_win_w - pill_w) * 0.5;
     let pill = Rect::new(pill_x, 0.0, pill_w, pill_h);
+
+    let _op_layer = if opacity < 0.99 {
+        ctx.push_opacity_layer(
+            Rect::new(pill.x - FLARE_W - 4.0, -2.0, pill.w + FLARE_W * 2.0 + 8.0, pill.h + 6.0),
+            opacity,
+        )
+    } else {
+        None
+    };
 
     let shine = if state.settings.bloom_edge_shine {
         Some((bp.edge_line, bp.edge_side_light, bp.edge_highlight))
@@ -194,8 +240,11 @@ pub fn render_bloom_notch_at(
     if _clip.is_some() {
         ctx.pop_layer();
     }
+    if _op_layer.is_some() {
+        ctx.pop_layer();
+    }
     ctx.reset_transform();
-    scale_hits(hits, scale, 0.0, y_shift);
+    scale_hits(hits, scale, off_x, off_y + y_shift);
 }
 
 fn render_collapsed(
@@ -1223,4 +1272,25 @@ fn render_panel_aura_hub(
         tooltip: Some("Activar/desactivar Edge Shine en Isla y Dock".into()),
         slider: None,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notch_window_rect_with_reveal_is_size_stable_across_reveal() {
+        let state = AppState::new(1920, 1080);
+        let hidden = notch_window_rect_with_reveal(&state, 1920, 0.0);
+        assert_eq!(hidden.2, 2);
+        assert_eq!(hidden.3, 2);
+
+        let full = notch_window_rect_with_reveal(&state, 1920, 1.0);
+        assert!(full.2 >= 180 && full.3 >= 34);
+        for step in 1..=9 {
+            let rev = step as f32 * 0.1;
+            let cur = notch_window_rect_with_reveal(&state, 1920, rev);
+            assert_eq!(cur, full, "notch envelope resized mid-reveal at rev={rev}");
+        }
+    }
 }

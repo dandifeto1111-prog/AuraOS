@@ -851,9 +851,11 @@ impl PhotoRuntime {
                 PostQuitMessage(0);
                 return;
             },
-            PhotoAct::WinMin => unsafe {
-                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
-            },
+            PhotoAct::WinMin => {
+                if !win32_shell::request_genie_minimize(self.hwnd) {
+                    unsafe { let _ = ShowWindow(self.hwnd, SW_MINIMIZE); }
+                }
+            }
             PhotoAct::WinMax => unsafe {
                 self.maximized = !self.maximized;
                 let _ = ShowWindow(

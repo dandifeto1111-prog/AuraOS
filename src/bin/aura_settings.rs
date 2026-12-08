@@ -10,13 +10,14 @@
 //!   4. Red y Bluetooth (Ethernet/Wi-Fi señal, Radios WinRT ON/OFF, DNS Cloudflare/Google/DHCP, Flush DNS)
 //!   5. Personalización AuraOS (Dock, Widgets, Opacidad Glass, Barra Windows — aplica en vivo sin reiniciar!)
 //!   6. Fondos y AuraLock (Galería de fondos para Escritorio y AuraLock, PIN SHA-256 o contraseña Windows)
-//!   7. Apps e Inicio (Gestor real de apps en HKCU\Run, Suite AuraOS, APBOptimizer)
+//!   7. Apps e Inicio (Gestor real de apps en HKCU\Run, Suite AuraOS, Optimizador Nativo)
 //!   8. Actualizaciones y GitHub (Auto-actualización, URL repo GitHub, Emergencia restaurar Windows)
 //! - Unified macOS Traffic Lights (× − +), Re-entrant safe fullscreen (`deferred_max`), Clean `WM_CLOSE`!
 
 use aura_os::audio;
 use aura_os::gradient_waves;
 use aura_os::holo_mosaic;
+use aura_os::hotkey_hook::{self, KeybindCaptureGuard};
 use aura_os::aura_window::{self, SnapZone};
 use aura_os::models::{
     app_data_dir, hash_lock_pin, load_custom_items, load_settings, load_widgets, now_unix_ms,
@@ -45,7 +46,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -190,6 +191,7 @@ enum SetAct {
     SetBloomThemeMode(&'static str),
     SetBloomThemeColor(&'static str),
     SetBloomNotchMode(&'static str),
+    SetTopEdgeTriggerPx(i32),
     SetBloomDockMode(&'static str),
     SetBloomDockExtras(&'static str),
     SetBloomStartIcon(&'static str),
@@ -200,6 +202,13 @@ enum SetAct {
     FocusCityInput,
     SaveWeatherCity,
     ClearWeatherCity,
+    ListenRecStartHotkey,
+    ListenRecPauseHotkey,
+    ResetRecHotkeys,
+    SetRecQuality(&'static str),
+    SetRecFps(u32),
+    SetRecResolution(&'static str),
+    ToggleRecSetting(&'static str),
     // Wallpapers & AuraLock
     SetDesktopWallpaper(String),
     SetLockWallpaper(String),
@@ -213,6 +222,8 @@ enum SetAct {
     SaveLockPin,
     ClearLockPin,
     TestAuraLock,
+    ApplyLockPolicy,
+    RemoveLockPolicy,
     // Startup & Apps
     RemoveStartupEntry(String),
     UninstallProgram(String),
@@ -278,6 +289,17 @@ enum BgUpdate {
 
 // ==================== REAL WINDOWS SYSTEM QUERIES & CONTROLS ====================
 
+fn run_aura_setup_flag(flag: &str) -> bool {
+    let setup = win32_shell::resolve_aura_app_path("AuraShell-Setup.exe")
+        .unwrap_or_else(|| app_data_dir().join("AuraShell-Setup.exe"));
+    if setup.exists() {
+        win32_shell::launch_target(&setup.to_string_lossy(), flag);
+        true
+    } else {
+        false
+    }
+}
+
 fn get_display_info() -> (u32, u32, u32, Vec<u32>) {
     let mut cur = DEVMODEW {
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
@@ -332,12 +354,12 @@ fn apply_refresh_hz(hz: u32) -> bool {
     }
 }
 
-fn read_hkcu_dword(subkey: &str, name: &str, default: u32) -> u32 {
+fn read_reg_dword(root: HKEY, subkey: &str, name: &str, default: u32) -> u32 {
     let sk = win32_shell::to_wide(subkey);
     let vn = win32_shell::to_wide(name);
     let mut hk = HKEY::default();
     unsafe {
-        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sk.as_ptr()), 0, KEY_READ, &mut hk).is_ok() {
+        if RegOpenKeyExW(root, PCWSTR(sk.as_ptr()), 0, KEY_READ, &mut hk).is_ok() {
             let mut val = 0u32;
             let mut sz = 4u32;
             let ok = RegQueryValueExW(
@@ -356,6 +378,27 @@ fn read_hkcu_dword(subkey: &str, name: &str, default: u32) -> u32 {
         }
     }
     default
+}
+
+fn read_hkcu_dword(subkey: &str, name: &str, default: u32) -> u32 {
+    read_reg_dword(HKEY_CURRENT_USER, subkey, name, default)
+}
+
+/// Returns `(hklm_no_lock_screen, hkcu_disable_win_lock)` from live Windows policy registry keys.
+fn is_windows_lock_policy_active() -> (bool, bool) {
+    let no_lock = read_reg_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Policies\Microsoft\Windows\Personalization",
+        "NoLockScreen",
+        0,
+    ) == 1;
+    let disable_win_lock = read_reg_dword(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Policies\System",
+        "DisableLockWorkstation",
+        0,
+    ) == 1;
+    (no_lock, disable_win_lock)
 }
 
 fn write_hkcu_dword(subkey: &str, name: &str, val: u32) -> bool {
@@ -612,6 +655,8 @@ struct SettingsRuntime {
     cpu_cores: usize,
     wm_palette_changed: u32,
     last_broadcast: Instant,
+    listening_rec_hotkey: Option<u8>,
+    keybind_guard: Option<KeybindCaptureGuard>,
 }
 
 thread_local! {
@@ -721,6 +766,8 @@ impl SettingsRuntime {
         self.hs_ssid_focused = false;
         self.hs_pass_focused = false;
         self.wifi_pwd_focused = false;
+        self.listening_rec_hotkey = None;
+        self.keybind_guard = None;
     }
 
     fn poll_bg(&mut self) {
@@ -1280,14 +1327,34 @@ impl SettingsRuntime {
                 });
             }
             SetAct::SetDnsPreset(preset) => {
-                let script = match preset {
-                    "cf" => "Get-NetAdapter | Where-Object Status -eq 'Up' | Set-DnsClientServerAddress -ServerAddresses ('1.1.1.1','1.0.0.1')",
-                    "google" => "Get-NetAdapter | Where-Object Status -eq 'Up' | Set-DnsClientServerAddress -ServerAddresses ('8.8.8.8','8.8.4.4')",
-                    "quad9" => "Get-NetAdapter | Where-Object Status -eq 'Up' | Set-DnsClientServerAddress -ServerAddresses ('9.9.9.9','149.112.112.112')",
-                    _ => "Get-NetAdapter | Where-Object Status -eq 'Up' | Set-DnsClientServerAddress -ResetServerAddresses",
-                };
-                win32_shell::run_as_admin("powershell.exe", &format!("-NoProfile -WindowStyle Hidden -Command \"{}\"", script));
-                self.show_toast("Aplicando DNS (acepta UAC si aparece)...", true);
+                let ifaces = radios::active_interface_names();
+                if ifaces.is_empty() {
+                    self.show_toast("No se detectaron adaptadores de red activos", false);
+                } else {
+                    let mut cmds = Vec::new();
+                    for iface in &ifaces {
+                        let q = format!("\"{}\"", iface);
+                        match preset {
+                            "cf" => {
+                                cmds.push(format!("netsh interface ipv4 set dnsservers name={} static 1.1.1.1 primary validate=no", q));
+                                cmds.push(format!("netsh interface ipv4 add dnsservers name={} 1.0.0.1 index=2 validate=no", q));
+                            }
+                            "google" => {
+                                cmds.push(format!("netsh interface ipv4 set dnsservers name={} static 8.8.8.8 primary validate=no", q));
+                                cmds.push(format!("netsh interface ipv4 add dnsservers name={} 8.8.4.4 index=2 validate=no", q));
+                            }
+                            "quad9" => {
+                                cmds.push(format!("netsh interface ipv4 set dnsservers name={} static 9.9.9.9 primary validate=no", q));
+                                cmds.push(format!("netsh interface ipv4 add dnsservers name={} 149.112.112.112 index=2 validate=no", q));
+                            }
+                            _ => {
+                                cmds.push(format!("netsh interface ipv4 set dnsservers name={} dhcp", q));
+                            }
+                        }
+                    }
+                    win32_shell::run_as_admin("cmd.exe", &format!("/C {}", cmds.join(" & ")));
+                    self.show_toast("Aplicando DNS (acepta UAC si aparece)...", true);
+                }
             }
             SetAct::OpenWinNetworkSettings => {
                 win32_shell::launch_target("ms-settings:network", "");
@@ -1295,6 +1362,7 @@ impl SettingsRuntime {
             SetAct::ToggleShellSetting(k) => {
                 match k {
                     "hide_taskbar" => self.settings.hide_windows_taskbar = !self.settings.hide_windows_taskbar,
+                    "topbar_auto_hide" => self.settings.topbar_auto_hide = !self.settings.topbar_auto_hide,
                     "dock_auto_hide" => self.settings.dock_auto_hide = !self.settings.dock_auto_hide,
                     "dock_left" => {
                         self.settings.dock_position = if self.settings.dock_position.eq_ignore_ascii_case("Bottom") {
@@ -1311,6 +1379,16 @@ impl SettingsRuntime {
                     "lock_win_pwd" => self.settings.lock_use_windows_pwd = !self.settings.lock_use_windows_pwd,
                     "lock_startup" => self.settings.lock_on_startup = !self.settings.lock_on_startup,
                     "lock_media" => self.settings.lock_show_media = !self.settings.lock_show_media,
+                    "replace_win_lock" => self.settings.replace_windows_lock_screen = !self.settings.replace_windows_lock_screen,
+                    "instant_boot" => {
+                        self.settings.instant_boot_enabled = !self.settings.instant_boot_enabled;
+                        let flag = if self.settings.instant_boot_enabled {
+                            "--configure-boot"
+                        } else {
+                            "--remove-boot"
+                        };
+                        let _ = run_aura_setup_flag(flag);
+                    }
                     "perf_mode" => self.settings.performance_mode = !self.settings.performance_mode,
                     "win_hotkeys" => self.settings.intercept_win_hotkeys = !self.settings.intercept_win_hotkeys,
                     _ => {}
@@ -1361,6 +1439,11 @@ impl SettingsRuntime {
                 self.settings.bloom_notch_mode = m.to_string();
                 self.save_and_broadcast();
                 self.show_toast(format!("Modo de Isla Bloom: {}", m), true);
+            }
+            SetAct::SetTopEdgeTriggerPx(px) => {
+                self.settings.top_edge_trigger_px = px.clamp(1, 2);
+                self.save_and_broadcast();
+                self.show_toast(format!("Sensibilidad borde superior: {} px", self.settings.top_edge_trigger_px), true);
             }
             SetAct::SetBloomDockMode(m) => {
                 self.settings.bloom_dock_mode = m.to_string();
@@ -1622,6 +1705,20 @@ impl SettingsRuntime {
             SetAct::TestAuraLock => {
                 win32_shell::launch_aura_lock();
             }
+            SetAct::ApplyLockPolicy => {
+                if run_aura_setup_flag("--apply-lock-policy") {
+                    self.show_toast("Aplicando política NoLockScreen en Windows...", true);
+                } else {
+                    self.show_toast("No se encontró AuraShell-Setup.exe", false);
+                }
+            }
+            SetAct::RemoveLockPolicy => {
+                if run_aura_setup_flag("--remove-lock-policy") {
+                    self.show_toast("Restaurando pantalla de bloqueo nativa de Windows...", true);
+                } else {
+                    self.show_toast("No se encontró AuraShell-Setup.exe", false);
+                }
+            }
             SetAct::RemoveStartupEntry(name) => {
                 if name.eq_ignore_ascii_case("AuraShell") {
                     self.show_toast("Desactiva inicio de AuraOS desde el instalador", false);
@@ -1645,14 +1742,10 @@ impl SettingsRuntime {
                 }
             }
             SetAct::LaunchApbOptimizer => {
-                let p = app_data_dir().join("APBOptimizer.ps1");
-                if p.exists() {
-                    win32_shell::launch_target(
-                        "powershell.exe",
-                        &format!("-ExecutionPolicy Bypass -NoProfile -File \"{}\"", p.to_string_lossy()),
-                    );
+                if run_aura_setup_flag("--with-optimizer") {
+                    self.show_toast("Abriendo optimizador nativo AuraOS...", true);
                 } else {
-                    self.show_toast("APBOptimizer no está copiado aún", false);
+                    self.show_toast("Usa AuraShell-Setup.exe para optimizar Windows", false);
                 }
             }
             SetAct::FocusGithubUrl => {
@@ -1678,6 +1771,49 @@ impl SettingsRuntime {
             SetAct::RestoreWindowsTaskbar => {
                 win32_shell::perform_complete_uninstall_and_restore();
                 unsafe { PostQuitMessage(0); }
+            }
+            SetAct::ListenRecStartHotkey => {
+                self.unfocus_all_inputs();
+                self.listening_rec_hotkey = Some(1);
+                self.keybind_guard = KeybindCaptureGuard::acquire();
+                self.redraw();
+            }
+            SetAct::ListenRecPauseHotkey => {
+                self.unfocus_all_inputs();
+                self.listening_rec_hotkey = Some(2);
+                self.keybind_guard = KeybindCaptureGuard::acquire();
+                self.redraw();
+            }
+            SetAct::ResetRecHotkeys => {
+                self.listening_rec_hotkey = None;
+                self.keybind_guard = None;
+                self.settings.rec_start_hotkey = "F9".into();
+                self.settings.rec_pause_hotkey = "F10".into();
+                self.save_and_broadcast();
+                self.show_toast("Atajos del grabador restaurados: F9 / F10", true);
+            }
+            SetAct::SetRecQuality(q) => {
+                self.settings.rec_quality = q.to_string();
+                self.save_and_broadcast();
+            }
+            SetAct::SetRecFps(fps) => {
+                self.settings.rec_fps = fps;
+                self.save_and_broadcast();
+            }
+            SetAct::SetRecResolution(res) => {
+                self.settings.rec_resolution = res.to_string();
+                self.save_and_broadcast();
+            }
+            SetAct::ToggleRecSetting(key) => {
+                match key {
+                    "sys_audio" => self.settings.rec_sys_audio = !self.settings.rec_sys_audio,
+                    "mic_audio" => self.settings.rec_mic_audio = !self.settings.rec_mic_audio,
+                    "cursor" => self.settings.rec_cursor = !self.settings.rec_cursor,
+                    "clicks" => self.settings.rec_clicks = !self.settings.rec_clicks,
+                    "game_toast" => self.settings.rec_subtle_game_toast = !self.settings.rec_subtle_game_toast,
+                    _ => {}
+                }
+                self.save_and_broadcast();
             }
         }
     }
@@ -1731,6 +1867,7 @@ impl SettingsRuntime {
             city_focused: self.city_focused,
             github_draft: &self.github_draft,
             github_focused: self.github_focused,
+            listening_rec_hotkey: self.listening_rec_hotkey,
             toast: self.toast.as_ref().map(|(s, ok, _)| (s.as_str(), *ok)),
             hovered: self.hovered_id.as_deref(),
             ram_used: self.ram_used,
@@ -1798,6 +1935,7 @@ struct SettingsSnap<'a> {
     city_focused: bool,
     github_draft: &'a str,
     github_focused: bool,
+    listening_rec_hotkey: Option<u8>,
     toast: Option<(&'a str, bool)>,
     hovered: Option<&'a str>,
     ram_used: f64,
@@ -2580,6 +2718,19 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
                 y += 49.0;
             }
 
+            // Ultra-top-edge trigger sensitivity for TopBar / Bloom Notch
+            ctx.draw_text("SENSIBILIDAD BORDE SUPERIOR PARA REVELAR BARRA / ISLA", Rect::new(cx, y, cw, 15.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
+            y += 19.0;
+            for (i, (id, lbl, px)) in [("tpx_1", "1 px (Ultra-preciso · No estorba pestañas)", 1), ("tpx_2", "2 px (Suave)", 2)].into_iter().enumerate() {
+                let w_opt = (cw - 10.0) * 0.5;
+                let r = Rect::new(cx + i as f32 * (w_opt + 10.0), y, w_opt, 32.0);
+                let act = s.settings.top_edge_trigger_px.clamp(1, 2) == px;
+                ctx.fill_card(r, 10.0, if act { theme::accent() } else { theme::CARD_BG }, if act { theme::accent_light() } else { theme::BORDER });
+                ctx.draw_text_center(lbl, r, TextStyle::Small10Bold, theme::TEXT_PRIMARY);
+                hits.push(Hit { id: id.into(), rect: r, act: SetAct::SetTopEdgeTriggerPx(px), slider: None });
+            }
+            y += 42.0;
+
             let demo_r = Rect::new(cx, y, 250.0, 34.0);
             ctx.fill_card(demo_r, 10.0, theme::accent_tint(), theme::accent_light());
             ctx.draw_text_center("Probar Live Activity de Agente IA", demo_r, TextStyle::Small10Bold, theme::TEXT_PRIMARY);
@@ -2643,6 +2794,7 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
 
             let rows = [
                 ("p_tb", "Ocultar barra clásica de Windows", "Reemplaza la barra inferior por AuraOS (Ctrl+Alt+W restaura)", s.settings.hide_windows_taskbar, "hide_taskbar"),
+                ("p_tb_hide", "Auto-ocultar Barra Superior clásica (opcional)", "Desactivado por defecto: siempre visible y las apps se adaptan debajo sin taparla", s.settings.topbar_auto_hide, "topbar_auto_hide"),
                 ("p_hotkeys", "Atajos de Windows integrados con AuraOS", "Tecla Win → Launchpad · Ctrl+Shift+Esc → AuraTasks · Win+E/I/S", s.settings.intercept_win_hotkeys, "win_hotkeys"),
                 ("p_perf", "Modo Rendimiento (PC Modesto / Ultra Ligero)", "Reduce animaciones GPU continuas para máxima fluidez en equipos ligeros", s.settings.performance_mode, "perf_mode"),
                 ("p_dock_pos", "Dock a la izquierda estilo Ubuntu", "OFF = Dock inferior centrado estilo macOS", !s.settings.dock_position.eq_ignore_ascii_case("Bottom"), "dock_left"),
@@ -2657,6 +2809,98 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
                 y += 54.0;
             }
             y += 8.0;
+
+            // Screen Recorder Full Configuration Card (Quality, FPS, Resolution, Audio/Mic, Hotkeys)
+            let rec_card = Rect::new(cx, y, cw, 194.0);
+            ctx.fill_card(rec_card, 14.0, theme::SURFACE, theme::BORDER);
+            ctx.draw_text("GRABADOR DE PANTALLA PRO · CALIDAD, AUDIO Y ATAJOS", Rect::new(rec_card.x + 14.0, rec_card.y + 10.0, cw - 28.0, 14.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
+
+            // Row 1: Quality (Estándar / Alta / Studio) + FPS (30 / 60) + Resolution (Nativa / 1080p / 720p)
+            let mut rx_opt = rec_card.x + 14.0;
+            let ry_opt1 = rec_card.y + 32.0;
+            for (id, lbl, val) in [
+                ("p_rq_std", "Estándar", "Standard"),
+                ("p_rq_hi", "Alta", "High"),
+                ("p_rq_stu", "Studio", "Studio"),
+            ] {
+                let on = s.settings.rec_quality.eq_ignore_ascii_case(val);
+                let cr = Rect::new(rx_opt, ry_opt1, 74.0, 30.0);
+                ctx.fill_card(cr, 8.0, if on { theme::accent_tint() } else { theme::CARD_BG }, if on { theme::accent_light() } else { theme::BORDER });
+                ctx.draw_text_center(lbl, cr, TextStyle::Small10Bold, if on { theme::accent_light() } else { theme::TEXT_PRIMARY });
+                hits.push(Hit { id: id.into(), rect: cr, act: SetAct::SetRecQuality(val), slider: None });
+                rx_opt += 80.0;
+            }
+            rx_opt += 8.0;
+            for (id, lbl, fps_v) in [("p_rf_30", "30 FPS", 30u32), ("p_rf_60", "60 FPS", 60u32)] {
+                let on = if fps_v == 30 { s.settings.rec_fps <= 35 } else { s.settings.rec_fps > 35 };
+                let cr = Rect::new(rx_opt, ry_opt1, 66.0, 30.0);
+                ctx.fill_card(cr, 8.0, if on { theme::accent_tint() } else { theme::CARD_BG }, if on { theme::accent_light() } else { theme::BORDER });
+                ctx.draw_text_center(lbl, cr, TextStyle::Small10Bold, if on { theme::accent_light() } else { theme::TEXT_PRIMARY });
+                hits.push(Hit { id: id.into(), rect: cr, act: SetAct::SetRecFps(fps_v), slider: None });
+                rx_opt += 72.0;
+            }
+            rx_opt += 8.0;
+            for (id, lbl, res_k) in [
+                ("p_rr_nat", "Nativa", "Native"),
+                ("p_rr_1080", "1080p", "1080p"),
+                ("p_rr_720", "720p", "720p"),
+            ] {
+                let on = s.settings.rec_resolution.eq_ignore_ascii_case(res_k);
+                let cr = Rect::new(rx_opt, ry_opt1, 68.0, 30.0);
+                ctx.fill_card(cr, 8.0, if on { theme::accent_tint() } else { theme::CARD_BG }, if on { theme::accent_light() } else { theme::BORDER });
+                ctx.draw_text_center(lbl, cr, TextStyle::Small10Bold, if on { theme::accent_light() } else { theme::TEXT_PRIMARY });
+                hits.push(Hit { id: id.into(), rect: cr, act: SetAct::SetRecResolution(res_k), slider: None });
+                rx_opt += 74.0;
+            }
+
+            // Row 2: Toggles (Audio sistema, Micrófono, Cursor, Clics, Toast sutil juegos)
+            let ry_opt2 = rec_card.y + 70.0;
+            let rec_toggles: [(&str, &str, bool, &str, f32); 5] = [
+                ("p_rt_sys", "Audio sistema", s.settings.rec_sys_audio, "sys_audio", 118.0),
+                ("p_rt_mic", "Micrófono", s.settings.rec_mic_audio, "mic_audio", 104.0),
+                ("p_rt_cur", "Cursor", s.settings.rec_cursor, "cursor", 84.0),
+                ("p_rt_clk", "Clics", s.settings.rec_clicks, "clicks", 76.0),
+                ("p_rt_gst", "Toast sutil en juegos", s.settings.rec_subtle_game_toast, "game_toast", 164.0),
+            ];
+            let mut rx_t = rec_card.x + 14.0;
+            for (id, lbl, on, key, tw) in rec_toggles {
+                let tr = Rect::new(rx_t, ry_opt2, tw, 30.0);
+                ctx.fill_card(tr, 8.0, if on { theme::accent_tint() } else { theme::CARD_BG }, if on { theme::accent_light() } else { theme::BORDER });
+                ctx.draw_text_center(&format!("{} {}", if on { "✓" } else { "○" }, lbl), tr, TextStyle::Small10Med, if on { theme::accent_light() } else { theme::TEXT_SECONDARY });
+                hits.push(Hit { id: id.into(), rect: tr, act: SetAct::ToggleRecSetting(key), slider: None });
+                rx_t += tw + 8.0;
+            }
+
+            // Row 3: Direct Hotkeys
+            ctx.draw_text("Atajos directos (pulsa y presiona tu tecla · Esc cancela):", Rect::new(rec_card.x + 14.0, rec_card.y + 112.0, cw - 28.0, 14.0), TextStyle::Small9Reg, theme::TEXT_SECONDARY);
+            let ls = s.listening_rec_hotkey == Some(1);
+            let lp = s.listening_rec_hotkey == Some(2);
+            let b_w = ((rec_card.w - 140.0) / 2.0).max(160.0);
+            let b1 = Rect::new(rec_card.x + 14.0, rec_card.y + 134.0, b_w, 38.0);
+            let b1_txt = if ls {
+                "Pulsa tecla para Grabar/Detener...".to_string()
+            } else {
+                format!("Grabar / Detener: {}", s.settings.rec_start_hotkey)
+            };
+            ctx.fill_card(b1, 10.0, if ls { theme::CORAL_BG } else { theme::CARD_BG }, if ls { theme::CORAL } else { theme::accent_border() });
+            ctx.draw_text_center(&b1_txt, b1, TextStyle::Body11Med, if ls { theme::CORAL } else { theme::TEXT_PRIMARY });
+            hits.push(Hit { id: "p_rec_hk1".into(), rect: b1, act: SetAct::ListenRecStartHotkey, slider: None });
+
+            let b2 = Rect::new(b1.x + b1.w + 10.0, rec_card.y + 134.0, b_w, 38.0);
+            let b2_txt = if lp {
+                "Pulsa tecla para Pausar/Reanudar...".to_string()
+            } else {
+                format!("Pausar / Reanudar: {}", s.settings.rec_pause_hotkey)
+            };
+            ctx.fill_card(b2, 10.0, if lp { theme::CORAL_BG } else { theme::CARD_BG }, if lp { theme::CORAL } else { theme::accent_border() });
+            ctx.draw_text_center(&b2_txt, b2, TextStyle::Body11Med, if lp { theme::CORAL } else { theme::TEXT_PRIMARY });
+            hits.push(Hit { id: "p_rec_hk2".into(), rect: b2, act: SetAct::ListenRecPauseHotkey, slider: None });
+
+            let b_rst = Rect::new(b2.x + b2.w + 10.0, rec_card.y + 134.0, rec_card.w - (b_w * 2.0 + 48.0), 38.0);
+            ctx.fill_card(b_rst, 10.0, theme::ELEVATED, theme::BORDER);
+            ctx.draw_text_center("Restaurar", b_rst, TextStyle::Small10Bold, theme::TEXT_PRIMARY);
+            hits.push(Hit { id: "p_rec_rst".into(), rect: b_rst, act: SetAct::ResetRecHotkeys, slider: None });
+            y += 204.0;
 
             // Weather City Auto-Geolocation / Manual Override Card
             let wc = Rect::new(cx, y, cw, 82.0);
@@ -2967,8 +3211,40 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
             y += 55.0;
             draw_toggle_row(ctx, Rect::new(cx, y, cw, 48.0), "lk_boot", "Mostrar AuraLock automáticamente al iniciar AuraShell", "Abre la pantalla de bloqueo GPU justo al cargar AuraOS", s.settings.lock_on_startup, s.hovered, SetAct::ToggleShellSetting("lock_startup"), hits);
             y += 55.0;
+            draw_toggle_row(ctx, Rect::new(cx, y, cw, 48.0), "lk_rep_win", "Reemplazar pantalla de bloqueo de Windows con AuraLock", "Intercepta Win+L y bloquea al despertar de suspensión o iniciar sesión", s.settings.replace_windows_lock_screen, s.hovered, SetAct::ToggleShellSetting("replace_win_lock"), hits);
+            y += 55.0;
             draw_toggle_row(ctx, Rect::new(cx, y, cw, 48.0), "lk_med", "Mostrar controles de música en pantalla de bloqueo", "Mini reproductor flotante con Spotify/YouTube", s.settings.lock_show_media, s.hovered, SetAct::ToggleShellSetting("lock_media"), hits);
             y += 56.0;
+
+            let (no_lock_ok, win_lock_ok) = is_windows_lock_policy_active();
+            let pol_card = Rect::new(cx, y, cw, 54.0);
+            ctx.fill_card(
+                pol_card,
+                12.0,
+                theme::CARD_BG,
+                if no_lock_ok && win_lock_ok { theme::EMERALD } else { theme::BORDER },
+            );
+            ctx.draw_text("Política Windows (NoLockScreen · DisableLockWorkstation)", Rect::new(pol_card.x + 14.0, pol_card.y + 8.0, cw - 398.0, 18.0), TextStyle::Body11Med, theme::TEXT_PRIMARY);
+            ctx.draw_text("Reversible al 100%: desactiva la pantalla previa de Windows para entrar directo a AuraLock", Rect::new(pol_card.x + 14.0, pol_card.y + 28.0, cw - 398.0, 16.0), TextStyle::Small9Reg, theme::TEXT_TERTIARY);
+            let pol_badge = Rect::new(pol_card.x + cw - 376.0, pol_card.y + 15.0, 102.0, 24.0);
+            let (badge_bg, badge_fg, badge_txt) = if no_lock_ok && win_lock_ok {
+                (theme::EMERALD, theme::DARK_INK, "Activa ✓")
+            } else if win_lock_ok {
+                (theme::ELEVATED, theme::AMBER, "Parcial UAC")
+            } else {
+                (theme::ELEVATED, theme::TEXT_TERTIARY, "Pendiente UAC")
+            };
+            ctx.fill_rrect(pol_badge, 8.0, badge_bg);
+            ctx.draw_text_center(badge_txt, pol_badge, TextStyle::Small9Reg, badge_fg);
+            let pol_apply = Rect::new(pol_card.x + cw - 266.0, pol_card.y + 11.0, 134.0, 32.0);
+            ctx.fill_rrect(pol_apply, 9.0, theme::accent());
+            ctx.draw_text_center("Aplicar política", pol_apply, TextStyle::Small10Bold, theme::TEXT_PRIMARY);
+            hits.push(Hit { id: "lk_pol_apply".into(), rect: pol_apply, act: SetAct::ApplyLockPolicy, slider: None });
+            let pol_rem = Rect::new(pol_apply.x + 142.0, pol_card.y + 11.0, 110.0, 32.0);
+            ctx.fill_card(pol_rem, 9.0, theme::CORAL_BG, theme::CORAL);
+            ctx.draw_text_center("Restaurar", pol_rem, TextStyle::Small10Bold, theme::CORAL);
+            hits.push(Hit { id: "lk_pol_rem".into(), rect: pol_rem, act: SetAct::RemoveLockPolicy, slider: None });
+            y += 62.0;
 
             let nw_card = Rect::new(cx, y, cw, 54.0);
             ctx.fill_card(nw_card, 12.0, theme::CARD_BG, theme::BORDER);
@@ -3030,7 +3306,7 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
             }
         }
         Tab::StartupAndApps => {
-            ctx.draw_text("SUITE NATIVA AURAOS v6.1 (100% RUST + GPU)", Rect::new(cx, y, cw, 16.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
+            ctx.draw_text("SUITE NATIVA AURAOS v6.2 (100% RUST + GPU)", Rect::new(cx, y, cw, 16.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
             y += 22.0;
             let suite = [
                 ("st_af", "AuraFiles", "AuraFiles.exe"),
@@ -3040,7 +3316,7 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
                 ("st_apk", "AuraAPK (WSA)", "AuraAPK.exe"),
                 ("st_pdf", "AuraPDF Studio", "AuraPDF.exe"),
                 ("st_ap", "AuraPhotos Studio", "AuraPhotos.exe"),
-                ("st_sh", "AuraShot Capturas", "AuraShot.exe"),
+                ("st_sh", "AuraShot Studio", "AuraShot.exe"),
                 ("st_at", "AuraTasks Monitor", "AuraTasks.exe"),
                 ("st_an", "AuraNotes", "AuraNotes.exe"),
                 ("st_al", "AuraLock", "AuraLock.exe"),
@@ -3061,11 +3337,14 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
 
             let apb_r = Rect::new(cx, y, cw, 46.0);
             ctx.fill_card(apb_r, 13.0, theme::accent_tint(), theme::accent_light());
-            ctx.draw_text("Optimizador de Windows (APBOptimizer · OptiJuegos)", Rect::new(apb_r.x + 14.0, apb_r.y + 6.0, apb_r.w - 130.0, 18.0), TextStyle::Body12Semi, theme::TEXT_PRIMARY);
-            ctx.draw_text("Reduce servicios innecesarios y mejora latencia en juegos", Rect::new(apb_r.x + 14.0, apb_r.y + 24.0, apb_r.w - 130.0, 15.0), TextStyle::Small9Reg, theme::TEXT_SECONDARY);
+            ctx.draw_text("Optimizador Nativo de Windows (Pure-Rust · AuraSetup)", Rect::new(apb_r.x + 14.0, apb_r.y + 6.0, apb_r.w - 130.0, 18.0), TextStyle::Body12Semi, theme::TEXT_PRIMARY);
+            ctx.draw_text("Ejecuta optimización del sistema desde AuraShell-Setup sin scripts externos", Rect::new(apb_r.x + 14.0, apb_r.y + 24.0, apb_r.w - 130.0, 15.0), TextStyle::Small9Reg, theme::TEXT_SECONDARY);
             ctx.draw_text_right("Ejecutar →", Rect::new(apb_r.x + apb_r.w - 108.0, apb_r.y, 92.0, 46.0), TextStyle::Body11Med, theme::accent_light());
             hits.push(Hit { id: "st_apb".into(), rect: apb_r, act: SetAct::LaunchApbOptimizer, slider: None });
-            y += 60.0;
+            y += 56.0;
+
+            draw_toggle_row(ctx, Rect::new(cx, y, cw, 48.0), "st_inst_boot", "Inicio instantáneo nativo con Windows (--boot)", "Registra tarea AuraOS_InstantBoot + StartupDelayInMSec=0 para arranque sin espera", s.settings.instant_boot_enabled, s.hovered, SetAct::ToggleShellSetting("instant_boot"), hits);
+            y += 58.0;
 
             ctx.draw_text("APLICACIONES AL INICIO DE WINDOWS (HKCU\\Run)", Rect::new(cx, y, cw, 16.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
             y += 22.0;
@@ -3365,8 +3644,33 @@ unsafe fn settings_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 rt.redraw();
                 true
             }
-            WM_KEYDOWN => {
+            WM_KEYDOWN | 0x0104 => {
                 let vk = wparam.0 as u16;
+                if let Some(slot) = rt.listening_rec_hotkey {
+                    if vk == VK_ESCAPE.0 {
+                        rt.listening_rec_hotkey = None;
+                        rt.keybind_guard = None;
+                        rt.redraw();
+                        return true;
+                    }
+                    if hotkey_hook::is_modifier_vk(vk) {
+                        return true;
+                    }
+                    if let Some(fmt) =
+                        hotkey_hook::format_hotkey(hotkey_hook::current_modifiers_mask(), vk)
+                    {
+                        if slot == 1 {
+                            rt.settings.rec_start_hotkey = fmt.clone();
+                        } else {
+                            rt.settings.rec_pause_hotkey = fmt.clone();
+                        }
+                        rt.listening_rec_hotkey = None;
+                        rt.keybind_guard = None;
+                        rt.save_and_broadcast();
+                        rt.show_toast(format!("Atajo guardado en vivo: {}", fmt), true);
+                    }
+                    return true;
+                }
                 if vk == VK_ESCAPE.0 {
                     rt.unfocus_all_inputs();
                     rt.wifi_pwd_target = None;
@@ -3526,6 +3830,7 @@ fn capture_settings_png(out_png: &Path, tab: Tab) {
         city_focused: false,
         github_draft: &settings.update_manifest_url,
         github_focused: false,
+        listening_rec_hotkey: None,
         toast: None,
         hovered: None,
         ram_used: ru,
@@ -3694,6 +3999,8 @@ fn main() {
         cpu_cores: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8),
         wm_palette_changed: win32_shell::register_palette_changed_msg(),
         last_broadcast: Instant::now() - std::time::Duration::from_secs(1),
+        listening_rec_hotkey: None,
+        keybind_guard: None,
     };
     rt.spawn_audio_refresh();
     rt.spawn_radios_refresh();

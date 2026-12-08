@@ -17,6 +17,9 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
 };
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -24,6 +27,10 @@ use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
     GetSystemTimes, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
+};
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHGetKnownFolderItem,
+    KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 
 // ==================== LIVE CPU, RAM & STORAGE ====================
@@ -402,16 +409,73 @@ fn wmo_condition(code: i32) -> &'static str {
 
 // ==================== ALL PC APPS + DESKTOP + GAMES + DEV AI SCANNERS ====================
 
+pub fn normalize_app_name(raw: &str) -> String {
+    raw.replace('\u{00A0}', " ").trim().to_string()
+}
+
+pub fn is_excluded_app_name(low: &str) -> bool {
+    low.is_empty()
+        || low.contains("uninstall")
+        || low.contains("desinstalar")
+        || low.contains("readme")
+        || low.contains("help")
+        || low.contains("ayuda ")
+        || low.contains("manual")
+        || low.contains("documentation")
+        || low.contains("release notes")
+        || low.contains("install additional")
+        || low.contains("activate or trial")
+        || low.contains("aurashell")
+        || low.contains("actualizar o configurar")
+        || low.contains("restaurar barra")
+        || low.starts_with("ms-resource:")
+        || low == "administrative tools"
+        || low == "component services"
+        || low == "computer management"
+        || low == "dfrgui"
+        || low == "disk cleanup"
+        || low == "event viewer"
+        || low == "character map"
+}
+
+fn categorize_app_name(low: &str, default_cat: &str) -> &'static str {
+    if low.contains("code")
+        || low.contains("antigravity")
+        || low.contains("terminal")
+        || low.contains("powershell")
+        || low.contains("símbolo del sistema")
+        || low.contains("command prompt")
+        || low.contains("visual studio")
+        || low.contains("git")
+        || low.contains("python")
+        || low.contains("node")
+        || low.contains("docker")
+        || low.contains("postman")
+        || low.contains("wsl")
+    {
+        "Dev"
+    } else if low.contains("gemini") || low.contains("chatgpt") || low.contains("claude") || low.contains("copilot") {
+        "AI"
+    } else {
+        match default_cat {
+            "Desktop" => "Desktop",
+            "Sistema" => "Sistema",
+            _ => "App",
+        }
+    }
+}
+
 pub fn scan_all_apps(custom: &CustomItemsStore) -> Vec<AppEntry> {
     let mut seen = HashSet::new();
+    let mut seen_targets = HashSet::new();
     let mut apps = Vec::new();
 
     let mut dirs = Vec::new();
     if let Ok(pd) = std::env::var("ProgramData") {
-        dirs.push((PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"), false));
+        dirs.push((PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu"), false));
     }
     if let Ok(ad) = std::env::var("APPDATA") {
-        dirs.push((PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"), false));
+        dirs.push((PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu"), false));
     }
     if let Ok(up) = std::env::var("USERPROFILE") {
         dirs.push((PathBuf::from(&up).join("Desktop"), true));
@@ -422,9 +486,12 @@ pub fn scan_all_apps(custom: &CustomItemsStore) -> Vec<AppEntry> {
 
     for (dir, is_desktop) in dirs {
         if dir.exists() {
-            walk_shortcuts(&dir, is_desktop, 0, &mut seen, &mut apps);
+            walk_shortcuts(&dir, is_desktop, 0, &mut seen, &mut seen_targets, &mut apps);
         }
     }
+
+    // Enumerate ALL Windows AppsFolder items (UWP/MSIX, Windows Settings, Calculator, Store, Quick Share, etc.)
+    scan_shell_apps_folder(&mut seen, &mut seen_targets, &mut apps);
 
     // Always register ALL native AuraOS v5.0 Rust Suite apps with crisp 256px icons!
     for (display, exe, cat) in [
@@ -444,6 +511,7 @@ pub fn scan_all_apps(custom: &CustomItemsStore) -> Vec<AppEntry> {
     ] {
         if let Some(p) = crate::win32_shell::resolve_aura_app_path(exe) {
             let p_str = p.to_string_lossy().to_string();
+            seen_targets.insert(p_str.to_lowercase());
             if seen.insert(display.to_lowercase()) {
                 apps.push(AppEntry {
                     name: display.to_string(),
@@ -484,6 +552,7 @@ pub fn scan_all_apps(custom: &CustomItemsStore) -> Vec<AppEntry> {
     // Always register AuraBeats DAW & ArtCraft Suite (Aura Studio) when installed!
     if let Some(p) = crate::win32_shell::resolve_aurabeats_path() {
         let p_str = p.to_string_lossy().to_string();
+        seen_targets.insert(p_str.to_lowercase());
         if seen.insert("aurabeats daw".to_string()) {
             apps.push(AppEntry {
                 name: "AuraBeats DAW".to_string(),
@@ -500,6 +569,7 @@ pub fn scan_all_apps(custom: &CustomItemsStore) -> Vec<AppEntry> {
     }
     if let Some(p) = crate::win32_shell::resolve_artcraft_path() {
         let p_str = p.to_string_lossy().to_string();
+        seen_targets.insert(p_str.to_lowercase());
         if seen.insert("artcraft suite".to_string()) {
             apps.push(AppEntry {
                 name: "ArtCraft Suite".to_string(),
@@ -517,7 +587,7 @@ pub fn scan_all_apps(custom: &CustomItemsStore) -> Vec<AppEntry> {
 
     // Include custom Dev/AI apps
     for c in &custom.dev_ai_items {
-        let key = c.name.to_lowercase();
+        let key = normalize_app_name(&c.name).to_lowercase();
         if seen.insert(key) {
             apps.push(AppEntry {
                 name: c.name.clone(),
@@ -535,53 +605,136 @@ pub fn scan_all_apps(custom: &CustomItemsStore) -> Vec<AppEntry> {
     apps
 }
 
+fn scan_shell_apps_folder(
+    seen: &mut HashSet<String>,
+    seen_targets: &mut HashSet<String>,
+    out: &mut Vec<AppEntry>,
+) {
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let folder: Option<IShellItem> =
+            SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None).ok();
+        if let Some(folder_item) = folder {
+            if let Ok(enum_items) = folder_item.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) {
+                loop {
+                    let mut arr: [Option<IShellItem>; 1] = [None];
+                    let mut fetched = 0u32;
+                    let hr = enum_items.Next(&mut arr, Some(&mut fetched));
+                    if hr.is_err() || fetched == 0 {
+                        break;
+                    }
+                    let Some(item) = arr[0].take() else { break };
+
+                    let raw_name = item
+                        .GetDisplayName(SIGDN_NORMALDISPLAY)
+                        .ok()
+                        .map(|pw| {
+                            let s = pw.to_string().unwrap_or_default();
+                            CoTaskMemFree(Some(pw.0 as *const std::ffi::c_void));
+                            s
+                        })
+                        .unwrap_or_default();
+                    let raw_appid = item
+                        .GetDisplayName(SIGDN_PARENTRELATIVEPARSING)
+                        .ok()
+                        .map(|pw| {
+                            let s = pw.to_string().unwrap_or_default();
+                            CoTaskMemFree(Some(pw.0 as *const std::ffi::c_void));
+                            s
+                        })
+                        .unwrap_or_default();
+
+                    let mut name = normalize_app_name(&raw_name);
+                    let appid = raw_appid.trim().to_string();
+                    if name.is_empty() || appid.is_empty() {
+                        continue;
+                    }
+                    let mut low = name.to_lowercase();
+                    let appid_low = appid.to_lowercase();
+                    if is_excluded_app_name(&low)
+                        || appid_low.starts_with("http://")
+                        || appid_low.starts_with("https://")
+                        || appid_low.ends_with(".url")
+                        || appid_low.ends_with("aurashell.exe")
+                        || appid_low.ends_with("aurashell-setup.exe")
+                        || seen_targets.contains(&appid_low)
+                    {
+                        continue;
+                    }
+
+                    if seen.contains(&low) {
+                        if low == "quick share"
+                            && appid_low.contains("samsung")
+                            && seen.insert("quick share (samsung)".to_string())
+                        {
+                            name = "Quick Share (Samsung)".to_string();
+                            low = "quick share (samsung)".to_string();
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        seen.insert(low.clone());
+                    }
+                    seen_targets.insert(appid_low.clone());
+
+                    let shell_target = format!("shell:AppsFolder\\{}", appid);
+                    let default_cat = if appid.contains('!')
+                        || appid_low.starts_with("microsoft.windows.")
+                        || appid_low.starts_with("{1ac14e77-")
+                    {
+                        "Sistema"
+                    } else {
+                        "App"
+                    };
+                    let cat = categorize_app_name(&low, default_cat);
+
+                    out.push(AppEntry {
+                        name,
+                        target: shell_target.clone(),
+                        icon_path: shell_target,
+                        category: cat.to_string(),
+                        is_web: false,
+                        is_custom: false,
+                        custom_id: None,
+                    });
+                }
+            }
+        }
+        if com_ok {
+            CoUninitialize();
+        }
+    }
+}
+
 fn walk_shortcuts(
     dir: &Path,
     is_desktop: bool,
     depth: usize,
     seen: &mut HashSet<String>,
+    seen_targets: &mut HashSet<String>,
     out: &mut Vec<AppEntry>,
 ) {
-    if depth > 3 {
+    if depth > 4 {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            walk_shortcuts(&path, is_desktop, depth + 1, seen, out);
+            walk_shortcuts(&path, is_desktop, depth + 1, seen, seen_targets, out);
             continue;
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
         if ext != "lnk" && !(is_desktop && ext == "exe") {
             continue;
         }
-        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").trim().to_string();
+        let raw_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let name = normalize_app_name(raw_name);
         if name.is_empty() {
             continue;
         }
         let low = name.to_lowercase();
-        if low.contains("uninstall")
-            || low.contains("desinstalar")
-            || low.contains("readme")
-            || low.contains("help")
-            || low.contains("ayuda ")
-            || low.contains("manual")
-            || low.contains("documentation")
-            || low.contains("release notes")
-            || low.contains("install additional")
-            || low.contains("activate or trial")
-            || low.contains("aurashell")
-            || low.contains("actualizar o configurar")
-            || low.contains("restaurar barra")
-            || low == "administrative tools"
-            || low == "component services"
-            || low == "computer management"
-            || low == "dfrgui"
-            || low == "disk cleanup"
-            || low == "event viewer"
-            || low == "character map"
-        {
+        if is_excluded_app_name(&low) {
             continue;
         }
         if !seen.insert(low.clone()) {
@@ -593,24 +746,10 @@ fn walk_shortcuts(
         } else {
             p_str.clone()
         };
+        seen_targets.insert(resolved.to_lowercase());
 
-        let cat = if low.contains("code")
-            || low.contains("antigravity")
-            || low.contains("terminal")
-            || low.contains("git")
-            || low.contains("python")
-            || low.contains("node")
-            || low.contains("docker")
-            || low.contains("postman")
-        {
-            "Dev"
-        } else if low.contains("gemini") || low.contains("chatgpt") || low.contains("claude") || low.contains("copilot") {
-            "AI"
-        } else if is_desktop {
-            "Desktop"
-        } else {
-            "App"
-        };
+        let default_cat = if is_desktop { "Desktop" } else { "App" };
+        let cat = categorize_app_name(&low, default_cat);
 
         out.push(AppEntry {
             name,
@@ -1341,4 +1480,43 @@ pub fn scan_installed_programs() -> Vec<InstalledProgramEntry> {
 
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_name_normalization_and_exclusions_work() {
+        assert_eq!(normalize_app_name("  Play\u{00A0}Store  "), "Play Store");
+        assert!(is_excluded_app_name("ms-resource:wsasettingsdisplayname"));
+        assert!(is_excluded_app_name("uninstall app"));
+        assert!(!is_excluded_app_name("quick share"));
+        assert!(!is_excluded_app_name("calculadora"));
+        assert!(!is_excluded_app_name("configuración"));
+        assert!(!is_excluded_app_name("microsoft store"));
+    }
+
+    #[test]
+    fn scan_all_apps_discovers_system_apps_folder_entries() {
+        let apps = scan_all_apps(&CustomItemsStore::default());
+        assert!(!apps.is_empty());
+        let apps_folder_entries: Vec<&AppEntry> = apps
+            .iter()
+            .filter(|a| a.target.starts_with("shell:AppsFolder\\"))
+            .collect();
+        println!(
+            "scan_all_apps total={} shell_apps_folder={}",
+            apps.len(),
+            apps_folder_entries.len()
+        );
+        assert!(
+            apps_folder_entries.len() > 1,
+            "Expected multiple Windows shell:AppsFolder system apps to be discovered"
+        );
+        assert!(
+            apps_folder_entries.iter().all(|a| !a.name.trim().is_empty()),
+            "Expected discovered shell:AppsFolder entries to have non-empty names"
+        );
+    }
 }

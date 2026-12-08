@@ -11,15 +11,20 @@
 use aura_os::audio;
 use aura_os::aura_window;
 use aura_os::gradient_waves;
+use aura_os::holo_mosaic;
+use aura_os::holo_mosaic_gpu::GpuHoloRenderer;
 use aura_os::models::{
     load_custom_items, load_settings, save_settings, verify_lock_pin, NowPlaying, ShellSettings,
     WallpaperItem, WallpaperKind, WeatherInfo,
 };
+use aura_os::reactbits_gpu::GpuReactBitsRenderer;
+use aura_os::reactbits_shaders;
 use aura_os::renderer::{GpuEngine, Rect, TextStyle, WindowSurface};
 use aura_os::system;
 use aura_os::theme::{self, VectorIcon};
 use aura_os::video_decoder::{self, NativeVideoStream};
 use aura_os::wallpaper;
+use aura_os::waves_gpu::GpuWavesRenderer;
 use aura_os::win32_shell;
 use std::cell::RefCell;
 use std::path::Path;
@@ -29,6 +34,8 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, HIGH_PRIORITY_CLASS};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -41,10 +48,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
     HHOOK, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, WA_INACTIVE,
-    WH_KEYBOARD_LL, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_POPUP,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, WA_INACTIVE, WH_KEYBOARD_LL, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 static LOCK_HOOK: AtomicIsize = AtomicIsize::new(0);
@@ -162,12 +170,77 @@ struct Hit {
     act: LockAct,
 }
 
+fn lock_video_target_dims(pri_w: i32, pri_h: i32) -> (u32, u32, u32) {
+    let w = (pri_w.max(0) as u32).clamp(1280, 2560);
+    let h = (pri_h.max(0) as u32).clamp(720, 1440);
+    (w, h, 30)
+}
+
+fn resolve_lock_image_path_with<F>(item: &WallpaperItem, exists: F) -> Option<String>
+where
+    F: Fn(&str) -> bool,
+{
+    if item.kind == WallpaperKind::Image && !item.file_path.is_empty() && exists(&item.file_path) {
+        return Some(item.file_path.clone());
+    }
+    if let Some(prev) = &item.preview_path {
+        if !prev.is_empty() && exists(prev) {
+            return Some(prev.clone());
+        }
+    }
+    None
+}
+
+/// Resolves the active lock screen wallpaper ID, syncing cleanly with desktop wallpaper when unset or "external".
+fn effective_lock_wallpaper_id(wp_id: &str, desktop_wp_id: &str) -> String {
+    let trimmed = wp_id.trim();
+    if trimmed.is_empty() || trimmed == "external" {
+        let desk = desktop_wp_id.trim();
+        if desk.is_empty() || desk == "external" {
+            "preset:waves_ocean".to_string()
+        } else {
+            desk.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+enum LockGpuBackdrop {
+    Waves(GpuWavesRenderer),
+    Holo(GpuHoloRenderer),
+    ReactBits(GpuReactBitsRenderer),
+}
+
+impl LockGpuBackdrop {
+    fn render_frame(&mut self, dt: f32) {
+        match self {
+            Self::Waves(r) => r.render_frame(dt, 0),
+            Self::Holo(r) => r.render_frame(dt, 0),
+            Self::ReactBits(r) => r.render_frame(dt, 0),
+        }
+    }
+}
+
+fn hide_and_destroy_window(hwnd: HWND) {
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
 struct LockRuntime {
     hwnd: HWND,
+    hwnd_bg: HWND,
     gpu: GpuEngine,
     surf: WindowSurface,
+    gpu_backdrop: Option<LockGpuBackdrop>,
     width: f32,
     height: f32,
+    pri_w: i32,
+    pri_h: i32,
     pri_rect: (f32, f32, f32, f32),
     settings: ShellSettings,
     wallpapers: Vec<WallpaperItem>,
@@ -191,6 +264,7 @@ struct LockRuntime {
     hits: Vec<Hit>,
     hovered_id: Option<String>,
     last_frame: Instant,
+    last_clock_sec: u16,
     confirm_pwr: Option<&'static str>,
     failed_attempts: u32,
     locked_until: Option<Instant>,
@@ -218,39 +292,104 @@ impl LockRuntime {
         self.video_dims = (0, 0);
         self.video_buf.clear();
         self.active_img_path = None;
-        self.active_wp_id = wp_id.to_string();
+        self.gpu_backdrop = None;
+        if !self.hwnd_bg.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd_bg, SW_HIDE);
+            }
+        }
 
-        let effective = if wp_id.trim().is_empty() || wp_id == "external" {
-            self.settings.wallpaper_id.as_str()
-        } else {
-            wp_id
-        };
+        let effective = effective_lock_wallpaper_id(wp_id, &self.settings.wallpaper_id);
+        self.active_wp_id = effective.clone();
+
+        let hd_max_w = (self.width.max(self.height).round() as u32).clamp(1920, 4096);
+        let (vid_w, vid_h, vid_fps) = lock_video_target_dims(self.pri_w, self.pri_h);
 
         if let Some(p) = effective.strip_prefix("image:") {
             if Path::new(p).exists() {
+                self.gpu.request_image_async(p, hd_max_w);
                 self.active_img_path = Some(p.to_string());
                 return;
             }
         }
         if let Some(p) = effective.strip_prefix("video:") {
             if Path::new(p).exists() {
-                self.video = NativeVideoStream::spawn(p, 1280, 720, 24);
+                self.video = NativeVideoStream::spawn(p, vid_w, vid_h, vid_fps);
                 if let Some(item) = self.wallpapers.iter().find(|w| w.id == effective) {
                     self.active_img_path = item.preview_path.clone();
                 }
                 return;
             }
         }
-        if let Some(item) = self.wallpapers.iter().find(|w| w.id == effective) {
-            if item.kind == WallpaperKind::Video && !item.file_path.is_empty() && Path::new(&item.file_path).exists() {
-                self.video = NativeVideoStream::spawn(&item.file_path, 1280, 720, 24);
-            }
-            if let Some(prev) = &item.preview_path {
-                if Path::new(prev).exists() {
-                    self.active_img_path = Some(prev.clone());
-                }
+        if let Some(key) = effective.strip_prefix("preset:") {
+            if self.try_activate_gpu_preset(key) {
+                return;
             }
         }
+        if let Some(item) = self.wallpapers.iter().find(|w| w.id == effective).cloned() {
+            if item.kind == WallpaperKind::Preset {
+                let key = item.id.strip_prefix("preset:").unwrap_or(&item.file_path);
+                if self.try_activate_gpu_preset(key) {
+                    return;
+                }
+            }
+            if item.kind == WallpaperKind::Video && !item.file_path.is_empty() && Path::new(&item.file_path).exists() {
+                self.video = NativeVideoStream::spawn(&item.file_path, vid_w, vid_h, vid_fps);
+            }
+            if let Some(img_path) = resolve_lock_image_path_with(&item, |p| Path::new(p).exists()) {
+                self.gpu.request_image_async(&img_path, hd_max_w);
+                self.active_img_path = Some(img_path);
+            }
+        }
+    }
+
+    /// Launches a native full-resolution D3D11 HLSL shader swapchain on `hwnd_bg` for crisp 1:1 preset rendering.
+    fn try_activate_gpu_preset(&mut self, key: &str) -> bool {
+        if self.hwnd_bg.is_invalid() {
+            return false;
+        }
+        let rw = self.width.max(1.0).round() as u32;
+        let rh = self.height.max(1.0).round() as u32;
+
+        let created = if holo_mosaic::is_holo_key(key) {
+            let preset = holo_mosaic::preset_by_key(key).unwrap_or(&holo_mosaic::PRESETS[0]);
+            let sat = (self.settings.holo_saturation >= 0.0).then_some(self.settings.holo_saturation);
+            GpuHoloRenderer::new_for_hwnd(
+                self.hwnd_bg,
+                rw,
+                rh,
+                preset,
+                Some(self.settings.holo_speed),
+                sat,
+                &self.settings.holo_filter,
+            )
+            .ok()
+            .map(LockGpuBackdrop::Holo)
+        } else if reactbits_shaders::is_rb_key(key) {
+            let preset = reactbits_shaders::preset_by_key(key).unwrap_or(&reactbits_shaders::PRESETS[0]);
+            GpuReactBitsRenderer::new_for_hwnd(self.hwnd_bg, rw, rh, preset)
+                .ok()
+                .map(LockGpuBackdrop::ReactBits)
+        } else if let Some(preset) = gradient_waves::preset_by_key(key) {
+            let color = gradient_waves::effective_color(key).unwrap_or(preset.wave_color);
+            GpuWavesRenderer::new_for_hwnd(self.hwnd_bg, rw, rh, preset, color)
+                .ok()
+                .map(LockGpuBackdrop::Waves)
+        } else {
+            None
+        };
+
+        let Some(mut backdrop) = created else {
+            return false;
+        };
+        backdrop.render_frame(0.016);
+        self.gpu_backdrop = Some(backdrop);
+        unsafe {
+            let _ = SetWindowPos(self.hwnd_bg, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = ShowWindow(self.hwnd_bg, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        true
     }
 
     fn save_lock_wallpaper(&mut self, wp_id: String) {
@@ -315,6 +454,7 @@ impl LockRuntime {
     fn unlock_and_exit(&mut self) {
         zeroize_string(&mut self.input);
         uninstall_lock_hook();
+        self.gpu_backdrop = None;
         if let Some(mut v) = self.video.take() {
             v.stop_now();
         }
@@ -322,6 +462,9 @@ impl LockRuntime {
             let _ = KillTimer(self.hwnd, TIMER_FRAME);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = DestroyWindow(self.hwnd);
+        }
+        hide_and_destroy_window(self.hwnd_bg);
+        unsafe {
             PostQuitMessage(0);
         }
     }
@@ -466,13 +609,21 @@ impl LockRuntime {
                 }
             }
         }
+        let cur_sec = unsafe { GetLocalTime().wSecond };
+        if cur_sec != self.last_clock_sec {
+            self.last_clock_sec = cur_sec;
+            dirty = true;
+        }
+        if let Some(ref mut bd) = self.gpu_backdrop {
+            bd.render_frame(dt);
+        }
         if let Some(vp) = &self.video {
             if let Some((fw, fh)) = vp.swap_latest_frame(&mut self.video_seq, &mut self.video_buf) {
                 self.video_dims = (fw, fh);
                 dirty = true;
             }
-        } else if self.active_img_path.is_none() {
-            // Smooth procedural GPU gradient ambient motion
+        } else if self.gpu_backdrop.is_none() && self.active_img_path.is_none() {
+            // Smooth procedural GPU gradient fallback when D3D11 backdrop is not active
             dirty = true;
         }
         if self.gpu.drain_decoded_assets() {
@@ -517,6 +668,7 @@ impl LockRuntime {
         let np = &self.now_playing;
         let hovered = self.hovered_id.as_deref();
         let confirm_pwr = self.confirm_pwr;
+        let has_gpu_backdrop = self.gpu_backdrop.is_some();
 
         self.surf.draw(&mut self.gpu, |ctx| {
             render_lock_screen(
@@ -541,6 +693,7 @@ impl LockRuntime {
                 weather,
                 np,
                 show_media,
+                has_gpu_backdrop,
                 hovered,
                 confirm_pwr,
                 &mut hits,
@@ -573,6 +726,7 @@ fn render_lock_screen(
     weather: &WeatherInfo,
     np: &NowPlaying,
     show_media: bool,
+    has_gpu_backdrop: bool,
     hovered: Option<&str>,
     confirm_pwr: Option<&'static str>,
     hits: &mut Vec<Hit>,
@@ -580,22 +734,24 @@ fn render_lock_screen(
     let full = Rect::new(0.0, 0.0, total_w, total_h);
     let (ox, oy, w, h) = pri_rect;
 
-    // 1. FULLSCREEN WALLPAPER BACKDROP (Video / HD Custom Image / Animated GPU Preset across ALL monitors!)
+    // 1. FULLSCREEN WALLPAPER BACKDROP (Video / HD Custom Image / Native D3D11 HLSL Backdrop)
     let mut drew_media = false;
     if let Some((fw, fh, bgra)) = video_frame {
-        ctx.draw_bgra_live("lock_vid", fw, fh, bgra, full);
+        ctx.draw_bgra_live_cover("lock_vid", fw, fh, bgra, full);
         drew_media = true;
     } else if let Some(img_p) = active_img {
-        drew_media = ctx.draw_image_file(img_p, full, 1.0);
+        let hd_max_w = (total_w.max(total_h).round() as u32).clamp(1920, 4096);
+        drew_media = ctx.draw_image_file_hd(img_p, full, 1.0, hd_max_w);
     }
 
-    if !drew_media {
+    if !drew_media && !has_gpu_backdrop {
         let preset_key = active_wp_id.strip_prefix("preset:").unwrap_or("waves_ocean");
         wallpaper::draw_wallpaper_frame(ctx, aura_os::models::WallpaperKind::Preset, preset_key, total_w, total_h, phase);
     }
 
     // Cinematic dark scrim for effortless readability on bright wallpapers across all monitors
-    ctx.fill_rrect(full, 0.0, theme::rgba(8, 8, 14, 0.42));
+    let scrim_alpha = if has_gpu_backdrop && !drew_media { 0.28 } else { 0.42 };
+    ctx.fill_rrect(full, 0.0, theme::rgba(8, 8, 14, scrim_alpha));
 
     // 2. TOP-LEFT UNIFIED macOS TRAFFIC LIGHTS (Cohesive AuraOS chrome!)
     if !protected {
@@ -873,30 +1029,37 @@ fn current_clock_and_date() -> (String, String) {
     (time, format!("{}, {} de {}", dow, st.wDay, mon))
 }
 
+unsafe extern "system" fn lock_bg_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
 unsafe extern "system" fn lock_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_CLOSE {
-        let should_exit = LOCK_RT.with(|c| {
+        let close_bg = LOCK_RT.with(|c| {
             c.try_borrow_mut()
                 .ok()
                 .and_then(|mut g| {
-                    g.as_mut().map(|r| {
+                    g.as_mut().and_then(|r| {
                         let ok = !r.is_protected();
                         if ok {
                             zeroize_string(&mut r.input);
+                            r.gpu_backdrop = None;
                             if let Some(mut v) = r.video.take() {
                                 v.stop_now();
                             }
+                            Some(r.hwnd_bg)
+                        } else {
+                            None
                         }
-                        ok
                     })
                 })
-                .unwrap_or(false)
         });
-        if should_exit {
+        if let Some(hwnd_bg) = close_bg {
             uninstall_lock_hook();
             let _ = KillTimer(hwnd, TIMER_FRAME);
             let _ = ShowWindow(hwnd, SW_HIDE);
             let _ = DestroyWindow(hwnd);
+            hide_and_destroy_window(hwnd_bg);
             PostQuitMessage(0);
         }
         return LRESULT(0);
@@ -1001,15 +1164,16 @@ fn capture_lock_png(out_png: &Path) {
     gradient_waves::set_custom_color(&settings.waves_custom_color);
     let custom = load_custom_items();
     let wallpapers = wallpaper::scan_wallpapers(&custom);
-    let active_wp = if settings.lock_wallpaper_id.trim().is_empty() {
-        settings.wallpaper_id.clone()
-    } else {
-        settings.lock_wallpaper_id.clone()
-    };
+    let active_wp = effective_lock_wallpaper_id(&settings.lock_wallpaper_id, &settings.wallpaper_id);
     let active_img = active_wp
         .strip_prefix("image:")
         .map(|s| s.to_string())
-        .or_else(|| wallpapers.iter().find(|w| w.id == active_wp).and_then(|w| w.preview_path.clone()));
+        .or_else(|| {
+            wallpapers
+                .iter()
+                .find(|w| w.id == active_wp)
+                .and_then(|w| resolve_lock_image_path_with(w, |p| Path::new(p).exists()))
+        });
     let username = if !settings.lock_display_name.trim().is_empty() {
         settings.lock_display_name.clone()
     } else {
@@ -1059,6 +1223,7 @@ fn capture_lock_png(out_png: &Path) {
             &weather,
             &np,
             true,
+            false,
             None,
             None,
             &mut hits,
@@ -1075,6 +1240,12 @@ fn main() {
     if args.len() >= 3 && args[1].eq_ignore_ascii_case("--capture") {
         capture_lock_png(Path::new(&args[2]));
         return;
+    }
+    let boot_lock = args.iter().any(|a| a.eq_ignore_ascii_case("--boot-lock"));
+    if boot_lock {
+        unsafe {
+            let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+        }
     }
 
     if !win32_shell::acquire_single_instance_mutex("AuraLock_SingleInstance_v43") {
@@ -1098,11 +1269,18 @@ fn main() {
     gradient_waves::set_custom_color(&settings.waves_custom_color);
     let custom = load_custom_items();
     let wallpapers = wallpaper::scan_wallpapers(&custom);
-    gpu.prewarm_images(wallpapers.iter().filter_map(|w| w.preview_path.clone()));
 
     let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+    let cls_bg = win32_shell::to_wide("AuraLock_GPU_BG_v43");
     let cls_name = win32_shell::to_wide("AuraLock_GPU_v43_Wnd");
     unsafe {
+        let wc_bg = WNDCLASSW {
+            lpfnWndProc: Some(lock_bg_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(cls_bg.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc_bg);
         let wc = WNDCLASSW {
             lpfnWndProc: Some(lock_wnd_proc),
             hInstance: hinst.into(),
@@ -1112,6 +1290,25 @@ fn main() {
         };
         RegisterClassW(&wc);
     }
+
+    let bg_title = win32_shell::to_wide("AuraLockBg");
+    let hwnd_bg = unsafe {
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            PCWSTR(cls_bg.as_ptr()),
+            PCWSTR(bg_title.as_ptr()),
+            WS_POPUP,
+            vx,
+            vy,
+            vw,
+            vh,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default()
+    };
 
     let title = win32_shell::to_wide("AuraLock");
     let hwnd = unsafe {
@@ -1166,18 +1363,18 @@ fn main() {
     } else {
         username.clone()
     };
-    let init_wp = if settings.lock_wallpaper_id.trim().is_empty() {
-        settings.wallpaper_id.clone()
-    } else {
-        settings.lock_wallpaper_id.clone()
-    };
+    let init_wp = effective_lock_wallpaper_id(&settings.lock_wallpaper_id, &settings.wallpaper_id);
 
     let mut rt = LockRuntime {
         hwnd,
+        hwnd_bg,
         gpu,
         surf,
+        gpu_backdrop: None,
         width: vw as f32,
         height: vh as f32,
+        pri_w,
+        pri_h,
         pri_rect,
         settings,
         wallpapers,
@@ -1193,7 +1390,7 @@ fn main() {
         error_msg: String::new(),
         shake_t: 0.0,
         phase: 0.0,
-        fade_in: 0.0,
+        fade_in: if boot_lock { 1.0 } else { 0.0 },
         picker_open: false,
         now_playing: NowPlaying::default(),
         weather: system::load_cached_weather().unwrap_or_default(),
@@ -1201,18 +1398,29 @@ fn main() {
         hits: Vec::new(),
         hovered_id: None,
         last_frame: Instant::now(),
+        last_clock_sec: unsafe { GetLocalTime().wSecond },
         confirm_pwr: None,
         failed_attempts: 0,
         locked_until: None,
     };
     let start_protected = rt.is_protected();
+    // Queue the HD lock backdrop BEFORE prewarming 360px picker drawer thumbnails so HD loads first.
     rt.apply_wallpaper(&init_wp);
+    let preview_paths: Vec<String> = rt
+        .wallpapers
+        .iter()
+        .filter_map(|w| w.preview_path.clone())
+        .collect();
+    rt.gpu.prewarm_images(preview_paths);
     rt.redraw();
 
     LOCK_RT.with(|c| *c.borrow_mut() = Some(rt));
     install_lock_hook(start_protected);
 
     unsafe {
+        if boot_lock {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
         win32_shell::bring_to_front(hwnd);
         let _ = SetFocus(hwnd);
@@ -1240,4 +1448,72 @@ fn main() {
     });
     // Guarantee clean immediate process exit so Media Foundation / MTA threads NEVER linger as a zombie!
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_lock_wallpaper_id_resolves_desktop_sync() {
+        assert_eq!(
+            effective_lock_wallpaper_id("", "preset:rb_dither"),
+            "preset:rb_dither"
+        );
+        assert_eq!(
+            effective_lock_wallpaper_id("external", "preset:holo_glass"),
+            "preset:holo_glass"
+        );
+        assert_eq!(
+            effective_lock_wallpaper_id("", ""),
+            "preset:waves_ocean"
+        );
+        assert_eq!(
+            effective_lock_wallpaper_id("image:C:\\wall.png", "preset:rb_dither"),
+            "image:C:\\wall.png"
+        );
+    }
+
+    #[test]
+    fn lock_video_target_dims_clamps_to_hd_30fps() {
+        assert_eq!(lock_video_target_dims(1920, 1080), (1920, 1080, 30));
+        assert_eq!(lock_video_target_dims(3840, 2160), (2560, 1440, 30));
+        assert_eq!(lock_video_target_dims(800, 600), (1280, 720, 30));
+    }
+
+    #[test]
+    fn resolve_lock_image_path_prefers_full_file_path_over_preview() {
+        let item = WallpaperItem {
+            id: "ws_123".to_string(),
+            title: "Workshop HD".to_string(),
+            subtitle: "Steam Workshop".to_string(),
+            kind: WallpaperKind::Image,
+            file_path: "C:\\wallpapers\\full_4k.jpg".to_string(),
+            preview_path: Some("C:\\wallpapers\\preview_360.jpg".to_string()),
+            accent_rgb: (124, 92, 255),
+        };
+        assert_eq!(
+            resolve_lock_image_path_with(&item, |_| true).as_deref(),
+            Some("C:\\wallpapers\\full_4k.jpg")
+        );
+        // Falls back to preview_path only when file_path does not exist
+        assert_eq!(
+            resolve_lock_image_path_with(&item, |p| p.contains("preview")).as_deref(),
+            Some("C:\\wallpapers\\preview_360.jpg")
+        );
+        // Video wallpapers still use preview_path as static placeholder
+        let vid_item = WallpaperItem {
+            id: "ws_vid".to_string(),
+            title: "Workshop Vid".to_string(),
+            subtitle: "Steam Workshop".to_string(),
+            kind: WallpaperKind::Video,
+            file_path: "C:\\wallpapers\\loop.mp4".to_string(),
+            preview_path: Some("C:\\wallpapers\\preview.jpg".to_string()),
+            accent_rgb: (124, 92, 255),
+        };
+        assert_eq!(
+            resolve_lock_image_path_with(&vid_item, |_| true).as_deref(),
+            Some("C:\\wallpapers\\preview.jpg")
+        );
+    }
 }

@@ -102,34 +102,39 @@ pub fn render_launchpad(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32,
         });
     }
 
-    // Filter all PC + Desktop apps (plus matching installed games when typing!)
+    // Filter all PC + Desktop apps (plus matching installed games when typing!) without cloning AppEntry structs
     let q_low = state.launchpad_query.trim().to_lowercase();
-    let mut filtered: Vec<crate::models::AppEntry> = state
-        .all_apps
-        .iter()
-        .filter(|a| q_low.is_empty() || a.name.to_lowercase().contains(&q_low) || a.category.to_lowercase().contains(&q_low))
-        .cloned()
-        .collect();
+    let mut filtered: Vec<LaunchpadItem<'_>> = Vec::with_capacity(state.all_apps.len());
+    for a in &state.all_apps {
+        if q_low.is_empty()
+            || contains_case_insensitive(&a.name, &q_low)
+            || contains_case_insensitive(&a.category, &q_low)
+        {
+            filtered.push(LaunchpadItem {
+                name: &a.name,
+                target: &a.target,
+                icon_path: &a.icon_path,
+                is_web: a.is_web,
+            });
+        }
+    }
     if !q_low.is_empty() {
         for g in &state.games {
-            if g.name.to_lowercase().contains(&q_low)
+            if contains_case_insensitive(&g.name, &q_low)
                 && !filtered.iter().any(|a| a.name.eq_ignore_ascii_case(&g.name))
             {
-                filtered.push(crate::models::AppEntry {
-                    name: g.name.clone(),
-                    target: g.launch_target.clone(),
-                    icon_path: g.icon_path.clone(),
-                    category: format!("Juego · {}", g.platform),
+                filtered.push(LaunchpadItem {
+                    name: &g.name,
+                    target: &g.launch_target,
+                    icon_path: &g.icon_path,
                     is_web: false,
-                    is_custom: g.is_custom,
-                    custom_id: g.custom_id.clone(),
                 });
             }
         }
     }
 
     let count_lbl = if q_low.is_empty() {
-        format!("{} aplicaciones en tu PC y Escritorio · Esc para cerrar", filtered.len())
+        format!("{} aplicaciones del sistema, PC y Escritorio · Esc para cerrar", filtered.len())
     } else {
         format!("{} resultados · Enter abre el primero · Esc limpia", filtered.len())
     };
@@ -174,7 +179,7 @@ pub fn render_launchpad(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32,
 
         let ic_sz = sq * 0.62;
         let ic_r = Rect::new(sq_r.x + (sq - ic_sz) * 0.5, sq_r.y + (sq - ic_sz) * 0.5, ic_sz, ic_sz);
-        if app.icon_path.is_empty() || !ctx.draw_app_icon(&app.icon_path, ic_r) {
+        if app.icon_path.is_empty() || !ctx.draw_app_icon(app.icon_path, ic_r) {
             ctx.draw_vector_icon(
                 if app.is_web { VectorIcon::Sparkle } else { VectorIcon::AppGrid },
                 sq_r.x + sq * 0.5,
@@ -185,7 +190,7 @@ pub fn render_launchpad(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32,
         }
 
         ctx.draw_text_center(
-            &app.name,
+            app.name,
             Rect::new(tile.x + 4.0, tile.y + 82.0, tile.w - 8.0, 22.0),
             TextStyle::Body11Med,
             if hov { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY },
@@ -194,7 +199,7 @@ pub fn render_launchpad(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32,
         hits.push(HitRegion {
             id,
             rect: tile,
-            action: Action::LaunchTarget(app.target.clone()),
+            action: Action::LaunchTarget(app.target.to_string()),
             right_action: None,
             tooltip: None,
             slider: None,
@@ -221,4 +226,25 @@ pub fn render_launchpad(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32,
     }
 
     total_h
+}
+
+struct LaunchpadItem<'a> {
+    name: &'a str,
+    target: &'a str,
+    icon_path: &'a str,
+    is_web: bool,
+}
+
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        return hb
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    haystack.to_lowercase().contains(needle_lower)
 }

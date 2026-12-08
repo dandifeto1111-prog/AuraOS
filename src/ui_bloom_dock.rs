@@ -99,24 +99,161 @@ pub fn bloom_dock_geometry(
     (x, y, win_w.max(2), win_h.max(2))
 }
 
+fn fallback_screen_dims() -> (i32, i32) {
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        (if sw >= 320 { sw } else { 1920 }, if sh >= 240 { sh } else { 1080 })
+    }
+}
+
 pub fn bloom_dock_icon_screen_center(
     state: &AppState,
     dock_geo: (i32, i32, i32, i32),
     target_hwnd: isize,
 ) -> (f32, f32) {
-    let (dx, dy, dw, dh) = dock_geo;
-    let scale = state.settings.bloom_scale.clamp(0.80, 1.30);
+    let use_adaptive = state.settings.bloom_dock_adaptive
+        && state.settings.bloom_dock_mode.eq_ignore_ascii_case("Fixed");
+    let eff_t = if use_adaptive {
+        state.bloom_dock_adaptive_t.value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let (dx, dy, dw, dh) = if dock_geo.2 >= 40 && dock_geo.3 >= 40 {
+        dock_geo
+    } else {
+        let (sw, sh) = fallback_screen_dims();
+        bloom_dock_geometry(state, sw, sh, eff_t)
+    };
+
+    let raw_scale = state.settings.bloom_scale;
+    let scale = if raw_scale.is_finite() { raw_scale.clamp(0.80, 1.30) } else { 1.0 };
+    let lw = (dw as f32 / scale).max(200.0);
+    let lh = (dh as f32 / scale).max(76.0);
+    let cap_h = 62.0;
+    let bottom_gap = 8.0 * (1.0 - eff_t);
+    let cap_y = lh - cap_h - bottom_gap;
+    let cap_x = 4.0 * (1.0 - eff_t);
+    let cap_w = (lw - cap_x * 2.0).max(200.0);
+    let tile_y = cap_y + 9.0;
+    let center_y = (dy as f32 + (tile_y + TILE_SZ * 0.5) * scale)
+        .clamp(dy as f32 + 16.0, (dy + dh) as f32 - 12.0);
+
+    let lo_x = dx as f32 + 16.0;
+    let hi_x = (dx + dw) as f32 - 16.0;
+    let clamp_x = |vx: f32| vx.clamp(lo_x.min(hi_x), lo_x.max(hi_x));
+
     let middle = build_middle_entries(state);
-    if let Some(idx) = middle.iter().position(|e| e.hwnd == target_hwnd) {
-        let base_x = dx as f32 + (120.0 + idx as f32 * TILE_STEP) * scale;
-        let hi = (dx + dw - 24) as f32;
-        let lo = (dx as f32 + 24.0).min(hi);
-        return (
-            base_x.clamp(lo, hi),
-            dy as f32 + (HEADROOM_TOP + 30.0) * scale,
-        );
+    let extras = extras_layout(state);
+    let has_running = middle.iter().any(|e| e.is_running);
+    let has_pinned = middle.iter().any(|e| !e.is_running);
+    let sep_w = if state.settings.bloom_dock_separator && has_running && has_pinned {
+        12.0
+    } else {
+        0.0
+    };
+    let task_view_w = if state.settings.bloom_dock_task_view { TILE_STEP } else { 0.0 };
+    let extras_w = if extras.count > 0 {
+        14.0 + extras.count as f32 * EXTRA_STEP
+    } else {
+        0.0
+    };
+    let max_mid_fit = (((cap_w - 28.0 - 3.0 * TILE_STEP - task_view_w - sep_w - extras_w) / TILE_STEP)
+        .floor()
+        .max(1.0)) as usize;
+    let shown_mid = middle.len().min(max_mid_fit);
+    let total_content_w = (3 + shown_mid) as f32 * TILE_STEP + task_view_w + sep_w + extras_w - 8.0;
+    let mut x = cap_x + ((cap_w - total_content_w) * 0.5).max(12.0);
+
+    if extras.show_left && extras.count > 0 {
+        x += extras.count as f32 * EXTRA_STEP + 12.0;
     }
-    (dx as f32 + dw as f32 * 0.5, dy as f32 + dh as f32 * 0.5)
+    // Start + optional Task View
+    x += TILE_STEP;
+    if state.settings.bloom_dock_task_view {
+        x += TILE_STEP;
+    }
+
+    // AuraFiles pinned tile
+    if target_hwnd != 0
+        && state
+            .open_windows
+            .iter()
+            .any(|w| w.hwnd == target_hwnd && w.process_name.eq_ignore_ascii_case("AuraFiles"))
+    {
+        return (clamp_x(dx as f32 + (x + TILE_SZ * 0.5) * scale), center_y);
+    }
+    x += TILE_STEP;
+
+    if target_hwnd != 0 {
+        let mut drew_sep = false;
+        for item in middle.iter().take(shown_mid) {
+            if !drew_sep && state.settings.bloom_dock_separator && has_running && !item.is_running {
+                x += 12.0;
+                drew_sep = true;
+            }
+            if item.hwnd == target_hwnd {
+                return (clamp_x(dx as f32 + (x + TILE_SZ * 0.5) * scale), center_y);
+            }
+            x += TILE_STEP;
+        }
+    }
+
+    (clamp_x(dx as f32 + dw as f32 * 0.5), center_y)
+}
+
+pub(crate) fn compute_bloom_dock_middle_axes(
+    state: &AppState,
+    win_w: f32,
+    adaptive_t: f32,
+) -> Vec<f32> {
+    let scale = state.settings.bloom_scale.clamp(0.80, 1.30);
+    let lw = (win_w / scale).max(200.0);
+    let use_adaptive = state.settings.bloom_dock_adaptive
+        && state.settings.bloom_dock_mode.eq_ignore_ascii_case("Fixed");
+    let eff_t = if use_adaptive { adaptive_t.clamp(0.0, 1.0) } else { 0.0 };
+    let cap_x = 4.0 * (1.0 - eff_t);
+    let cap_w = (lw - cap_x * 2.0).max(200.0);
+
+    let middle = build_middle_entries(state);
+    let extras = extras_layout(state);
+    let has_running = middle.iter().any(|e| e.is_running);
+    let has_pinned = middle.iter().any(|e| !e.is_running);
+    let sep_w = if state.settings.bloom_dock_separator && has_running && has_pinned {
+        12.0
+    } else {
+        0.0
+    };
+    let task_view_w = if state.settings.bloom_dock_task_view { TILE_STEP } else { 0.0 };
+    let extras_w = if extras.count > 0 {
+        14.0 + extras.count as f32 * EXTRA_STEP
+    } else {
+        0.0
+    };
+    let max_mid_fit = (((cap_w - 28.0 - 3.0 * TILE_STEP - task_view_w - sep_w - extras_w) / TILE_STEP)
+        .floor()
+        .max(1.0)) as usize;
+    let shown_mid = middle.len().min(max_mid_fit);
+    let total_content_w = (3 + shown_mid) as f32 * TILE_STEP + task_view_w + sep_w + extras_w - 8.0;
+    let mut x = cap_x + ((cap_w - total_content_w) * 0.5).max(12.0);
+    if extras.show_left && extras.count > 0 {
+        x += extras.count as f32 * EXTRA_STEP + 12.0;
+    }
+    x += TILE_STEP + task_view_w + TILE_STEP;
+
+    let mut axes = Vec::with_capacity(shown_mid);
+    let mut drew_sep = false;
+    for item in middle.iter().take(shown_mid) {
+        if !drew_sep && state.settings.bloom_dock_separator && has_running && !item.is_running {
+            x += 12.0;
+            drew_sep = true;
+        }
+        axes.push(x + 21.0);
+        x += TILE_STEP;
+    }
+    axes
 }
 
 pub fn render_bloom_dock(
@@ -335,8 +472,7 @@ pub fn render_bloom_dock_at(
             .dock_item_scales
             .get(idx)
             .map(|s| s.value)
-            .unwrap_or(1.0)
-            .max(mag_scale);
+            .unwrap_or(mag_scale);
 
         let r = Rect::new(x, tile_y, TILE_SZ, TILE_SZ);
         hits.push(HitRegion {
@@ -591,5 +727,59 @@ fn draw_bloom_tile(
         let dw = if is_active { 14.0 } else { 5.0 };
         let dot_col = if is_active { bp.accent } else { bp.text_muted };
         ctx.fill_rrect(Rect::new(r.x + r.w * 0.5 - dw * 0.5, r.y + r.h + 2.5, dw, 3.2), 1.6, dot_col);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::RunningWindow;
+
+    #[test]
+    fn bloom_dock_icon_center_never_degenerate_even_when_hidden_or_unmatched() {
+        let mut state = AppState::new(1920, 1080);
+        state.settings.ui_shell_style = "Bloom".into();
+        state.settings.bloom_scale = 1.0;
+        state.open_windows = vec![
+            RunningWindow {
+                hwnd: 1001,
+                pid: 101,
+                title: "Archivos".into(),
+                process_name: "AuraFiles".into(),
+                exe_path: String::new(),
+                is_active: false,
+                is_minimized: false,
+            },
+            RunningWindow {
+                hwnd: 2002,
+                pid: 202,
+                title: "Browser".into(),
+                process_name: "chrome".into(),
+                exe_path: String::new(),
+                is_active: true,
+                is_minimized: false,
+            },
+        ];
+
+        for mode in ["Fixed", "Smart", "Peek"] {
+            state.settings.bloom_dock_mode = mode.into();
+            state.dock_hidden = mode == "Peek";
+
+            // Degenerate (0,0,0,0) dock_geo must fall back cleanly to valid bottom-center dock bounds
+            for hwnd in [0, 1001, 2002, 9999] {
+                let (gx, gy) = bloom_dock_icon_screen_center(&state, (0, 0, 0, 0), hwnd);
+                assert!(gx.is_finite() && gy.is_finite());
+                assert!(gx > 100.0 && gy > 200.0, "degenerate center ({}, {}) for mode={} hwnd={}", gx, gy, mode, hwnd);
+            }
+
+            // Explicit dock_geo: AuraFiles & open window must have distinct valid X centers inside geo
+            let geo = bloom_dock_geometry(&state, 1920, 1080, 0.0);
+            let (fx, fy) = bloom_dock_icon_screen_center(&state, geo, 1001);
+            let (bx, by) = bloom_dock_icon_screen_center(&state, geo, 2002);
+            assert!((fx - bx).abs() >= TILE_STEP * 0.5);
+            assert!((fy - by).abs() < 1.0);
+            assert!(fx >= geo.0 as f32 && fx <= (geo.0 + geo.2) as f32);
+            assert!(bx >= geo.0 as f32 && bx <= (geo.0 + geo.2) as f32);
+        }
     }
 }

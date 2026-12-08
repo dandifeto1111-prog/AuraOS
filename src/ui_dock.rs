@@ -171,6 +171,15 @@ pub fn dock_tight_geometry(state: &AppState, sw: i32, sh: i32, is_left: bool) ->
     }
 }
 
+fn fallback_screen_dims() -> (i32, i32) {
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        (if sw >= 320 { sw } else { 1920 }, if sh >= 240 { sh } else { 1080 })
+    }
+}
+
 /// Returns the screen pixel center (x, y) of a specific window's icon inside the Dock (for macOS Genie Effect!)
 pub fn dock_icon_screen_center(
     state: &AppState,
@@ -178,31 +187,48 @@ pub fn dock_icon_screen_center(
     is_left: bool,
     target_hwnd: isize,
 ) -> (f32, f32) {
-    let (dx, dy, dw, dh) = dock_geo;
+    let (dx, dy, dw, dh) = if dock_geo.2 >= 40 && dock_geo.3 >= 40 {
+        dock_geo
+    } else {
+        let (sw, sh) = fallback_screen_dims();
+        dock_tight_geometry(state, sw, sh, is_left)
+    };
     let cap_x = if is_left { 8.0 } else { 14.0 };
     let cap_y = if is_left { 14.0 } else { dh as f32 - 68.0 };
 
-    if state
-        .open_windows
-        .iter()
-        .any(|w| w.hwnd == target_hwnd && w.process_name.eq_ignore_ascii_case("AuraFiles"))
+    let lo_x = dx as f32 + 16.0;
+    let hi_x = (dx + dw) as f32 - 16.0;
+    let lo_y = dy as f32 + 16.0;
+    let hi_y = (dy + dh) as f32 - 16.0;
+    let clamp_pt = |px: f32, py: f32| {
+        (
+            px.clamp(lo_x.min(hi_x), lo_x.max(hi_x)),
+            py.clamp(lo_y.min(hi_y), lo_y.max(hi_y)),
+        )
+    };
+
+    if target_hwnd != 0
+        && state
+            .open_windows
+            .iter()
+            .any(|w| w.hwnd == target_hwnd && w.process_name.eq_ignore_ascii_case("AuraFiles"))
     {
-        return (dx as f32 + cap_x + 31.0, dy as f32 + cap_y + 31.0);
+        return clamp_pt(dx as f32 + cap_x + 31.0, dy as f32 + cap_y + 31.0);
     }
 
-    let middle = build_middle_entries(state);
-    if let Some(idx) = middle.iter().position(|e| e.hwnd == target_hwnd) {
-        let pos = idx as f32 * 50.0 - state.dock_scroll;
-        if is_left {
-            let cy = (dy as f32 + cap_y + 68.0 + pos + 21.0).clamp(dy as f32 + 24.0, (dy + dh - 24) as f32);
-            return (dx as f32 + cap_x + 31.0, cy);
-        } else {
-            let cx = (dx as f32 + cap_x + 68.0 + pos + 21.0).clamp(dx as f32 + 24.0, (dx + dw - 24) as f32);
-            return (cx, dy as f32 + cap_y + 31.0);
+    if target_hwnd != 0 {
+        let middle = build_middle_entries(state);
+        if let Some(idx) = middle.iter().position(|e| e.hwnd == target_hwnd) {
+            let pos = idx as f32 * 50.0 - state.dock_scroll;
+            if is_left {
+                return clamp_pt(dx as f32 + cap_x + 31.0, dy as f32 + cap_y + 68.0 + pos + 21.0);
+            } else {
+                return clamp_pt(dx as f32 + cap_x + 68.0 + pos + 21.0, dy as f32 + cap_y + 31.0);
+            }
         }
     }
 
-    (dx as f32 + dw as f32 * 0.5, dy as f32 + dh as f32 * 0.5)
+    clamp_pt(dx as f32 + dw as f32 * 0.5, dy as f32 + dh as f32 * 0.5)
 }
 
 /// Resolves a Dock hit ID to its live running window `(hwnd, title)` for Live DWM Preview!
@@ -263,6 +289,32 @@ pub fn render_dock_notch(ctx: &mut DrawCtx<'_>, w: f32, h: f32, is_left: bool, h
         let pill = Rect::new(14.0, h - 7.5, (w - 28.0).max(36.0), 4.5);
         ctx.fill_rrect(pill, 2.25, bar_col);
     }
+}
+
+pub(crate) fn compute_classic_dock_middle_axes(
+    state: &AppState,
+    win_w: f32,
+    win_h: f32,
+    is_left: bool,
+) -> Vec<f32> {
+    let middle = build_middle_entries(state);
+    let item_step = 50.0f32;
+    let (cap_x, cap_y, cap_w, cap_h) = if is_left {
+        (8.0, 14.0, 62.0, (win_h - 28.0).max(168.0))
+    } else {
+        (14.0, win_h - 68.0, (win_w - 28.0).max(188.0), 62.0)
+    };
+    let mid_span = if is_left {
+        (cap_h - 130.0).max(46.0)
+    } else {
+        (cap_w - 130.0).max(46.0)
+    };
+    let max_scroll = ((middle.len() as f32 * item_step) - mid_span).max(0.0);
+    let scroll = state.dock_scroll.clamp(0.0, max_scroll);
+    let origin = if is_left { cap_y } else { cap_x };
+    (0..middle.len())
+        .map(|idx| origin + 68.0 + (idx as f32 * item_step - scroll) + 21.0)
+        .collect()
 }
 
 pub fn render_dock(
@@ -391,8 +443,7 @@ pub fn render_dock(
             .dock_item_scales
             .get(idx)
             .map(|s| s.value)
-            .unwrap_or(1.0)
-            .max(mag_scale);
+            .unwrap_or(mag_scale);
 
         // Gentle neighbor displacement away from cursor so magnified icons breathe naturally!
         let nudge = if let Some(m) = state.dock_mouse_axis {
@@ -708,5 +759,49 @@ pub fn render_dock_context_menu(
             slider: None,
         });
         y += 31.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::RunningWindow;
+
+    #[test]
+    fn dock_icon_center_never_degenerate_even_with_zero_geo() {
+        let mut state = AppState::new(1920, 1080);
+        state.open_windows = vec![
+            RunningWindow {
+                hwnd: 111,
+                pid: 11,
+                title: "Archivos".into(),
+                process_name: "AuraFiles".into(),
+                exe_path: String::new(),
+                is_active: false,
+                is_minimized: false,
+            },
+            RunningWindow {
+                hwnd: 222,
+                pid: 22,
+                title: "Editor".into(),
+                process_name: "code".into(),
+                exe_path: String::new(),
+                is_active: true,
+                is_minimized: false,
+            },
+        ];
+
+        for is_left in [true, false] {
+            for hwnd in [0, 111, 222, 9999] {
+                let (gx, gy) = dock_icon_screen_center(&state, (0, 0, 0, 0), is_left, hwnd);
+                assert!(gx.is_finite() && gy.is_finite());
+                assert!(gx > 0.0 && gy > 0.0, "degenerate ({}, {}) for is_left={} hwnd={}", gx, gy, is_left, hwnd);
+                if is_left {
+                    assert!(gx < 120.0 && gy > 40.0);
+                } else {
+                    assert!(gx > 100.0 && gy > 200.0);
+                }
+            }
+        }
     }
 }

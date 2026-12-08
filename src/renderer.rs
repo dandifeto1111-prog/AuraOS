@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
@@ -19,18 +19,18 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Device, ID2D1DeviceContext,
-    ID2D1Factory1, ID2D1Geometry, ID2D1Layer, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
-    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES,
-    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1Geometry, ID2D1GradientStopCollection, ID2D1Layer, ID2D1PathGeometry, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_PROPERTIES1,
+    D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
@@ -58,19 +58,25 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::Graphics::Gdi::{
+    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA,
     IWICBitmap, IWICBitmapSource, IWICImagingFactory, WICBitmapCacheOnDemand,
     WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
-    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    WICBitmapInterpolationModeHighQualityCubic, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
-    SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX,
-    SHIL_EXTRALARGE,
+    IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW,
+    SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX,
+    SHIL_EXTRALARGE, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 
@@ -145,6 +151,84 @@ struct AssetResp {
     data: Option<DecodedAsset>,
 }
 
+const MAX_CACHE_ENTRIES: usize = 512;
+const MAX_GEO_CACHE_ENTRIES: usize = 64;
+
+/// Cache key for app/exe icons (`ico:<lowercase_path>`).
+pub fn icon_cache_key(path: &str) -> String {
+    let mut s = String::with_capacity(path.len() + 4);
+    fill_cache_key_lower(&mut s, "ico:", path, None);
+    s
+}
+
+/// Cache key for prewarmed 360px UI thumbnails (`thumb:<lowercase_path>`), isolated from HD backdrops.
+pub fn thumb_cache_key(path: &str) -> String {
+    let mut s = String::with_capacity(path.len() + 6);
+    fill_cache_key_lower(&mut s, "thumb:", path, None);
+    s
+}
+
+/// Cache key for HD/full-resolution images (`img:<lowercase_path>@<max_w>`).
+pub fn hd_image_cache_key(path: &str, max_w: u32) -> String {
+    let clamped = max_w.clamp(360, 3840);
+    let mut s = String::with_capacity(path.len() + 10);
+    fill_cache_key_lower(&mut s, "img:", path, Some(clamped));
+    s
+}
+
+fn fill_cache_key_lower(buf: &mut String, prefix: &str, path: &str, max_w: Option<u32>) {
+    buf.clear();
+    buf.push_str(prefix);
+    for ch in path.chars() {
+        for lc in ch.to_lowercase() {
+            buf.push(lc);
+        }
+    }
+    if let Some(mw) = max_w {
+        use std::fmt::Write;
+        let _ = write!(buf, "@{}", mw);
+    }
+}
+
+fn evict_non_icon_first<V>(map: &mut HashMap<String, V>, max_len: usize) {
+    if map.len() <= max_len {
+        return;
+    }
+    map.retain(|k, _| k.starts_with("ico:"));
+    if map.len() > max_len {
+        map.clear();
+    }
+}
+
+/// Pure aspect-fill (cover) center-crop math returning `(left, top, right, bottom)` in source pixel space.
+/// Preserves exact aspect ratio with zero stretching or distortion.
+pub fn compute_cover_crop_src_rect(src_w: f32, src_h: f32, dst_w: f32, dst_h: f32) -> (f32, f32, f32, f32) {
+    if !src_w.is_finite()
+        || !src_h.is_finite()
+        || !dst_w.is_finite()
+        || !dst_h.is_finite()
+        || src_w <= 0.0
+        || src_h <= 0.0
+        || dst_w <= 0.0
+        || dst_h <= 0.0
+    {
+        return (0.0, 0.0, src_w.max(1.0), src_h.max(1.0));
+    }
+    let src_ar = src_w / src_h;
+    let dst_ar = dst_w / dst_h;
+    if src_ar > dst_ar {
+        let crop_w = src_h * dst_ar;
+        let sx = (src_w - crop_w) * 0.5;
+        (sx, 0.0, sx + crop_w, src_h)
+    } else {
+        let crop_h = src_w / dst_ar;
+        let sy = (src_h - crop_h) * 0.5;
+        (0.0, sy, src_w, sy + crop_h)
+    }
+}
+
+type BloomGeoKey = (u8, bool, i32, i32, i32, i32, i32, i32, bool);
+
 pub struct GpuEngine {
     pub d3d_device: ID3D11Device,
     pub dxgi_factory: IDXGIFactory2,
@@ -162,6 +246,8 @@ pub struct GpuEngine {
     pending_keys: HashSet<String>,
     asset_tx: Option<Sender<AssetReq>>,
     asset_rx: Option<Receiver<AssetResp>>,
+    bloom_geo_cache: HashMap<BloomGeoKey, ID2D1PathGeometry>,
+    scratch_key: String,
 }
 
 impl GpuEngine {
@@ -230,6 +316,8 @@ impl GpuEngine {
                 pending_keys: HashSet::new(),
                 asset_tx: None,
                 asset_rx: None,
+                bloom_geo_cache: HashMap::new(),
+                scratch_key: String::with_capacity(128),
             })
         }
     }
@@ -290,18 +378,22 @@ impl GpuEngine {
         }
     }
 
-    /// Pre-warm Workshop & game thumbnails (downscaled to 360px wide -> 90% less RAM, 144 FPS!)
+    /// Pre-warm Workshop & game thumbnails (downscaled to 360px wide under `thumb:` key -> never poisons HD!)
     pub fn prewarm_images<I: IntoIterator<Item = String>>(&mut self, paths: I) {
         for p in paths {
             if !p.trim().is_empty() {
-                self.request_image_async(&p, 360);
+                self.request_thumb_async(&p, 360);
             }
         }
     }
 
     pub fn request_icon_async(&mut self, path: &str) {
-        let key = format!("ico:{}", path.to_lowercase());
-        if self.decoded_cache.contains_key(&key) || !self.pending_keys.insert(key.clone()) {
+        fill_cache_key_lower(&mut self.scratch_key, "ico:", path, None);
+        if self.decoded_cache.contains_key(self.scratch_key.as_str()) {
+            return;
+        }
+        let key = self.scratch_key.clone();
+        if !self.pending_keys.insert(key.clone()) {
             return;
         }
         if let Some(tx) = &self.asset_tx {
@@ -309,13 +401,40 @@ impl GpuEngine {
         }
     }
 
-    pub fn request_image_async(&mut self, path: &str, max_w: u32) {
-        let key = format!("img:{}", path.to_lowercase());
-        if self.decoded_cache.contains_key(&key) || !self.pending_keys.insert(key.clone()) {
+    pub fn request_thumb_async(&mut self, path: &str, max_w: u32) {
+        fill_cache_key_lower(&mut self.scratch_key, "thumb:", path, None);
+        if self.decoded_cache.contains_key(self.scratch_key.as_str()) {
+            return;
+        }
+        let key = self.scratch_key.clone();
+        if !self.pending_keys.insert(key.clone()) {
             return;
         }
         if let Some(tx) = &self.asset_tx {
-            let _ = tx.send(AssetReq::Image { key, path: path.to_string(), max_w });
+            let _ = tx.send(AssetReq::Image {
+                key,
+                path: path.to_string(),
+                max_w: max_w.clamp(128, 480),
+            });
+        }
+    }
+
+    pub fn request_image_async(&mut self, path: &str, max_w: u32) {
+        let clamped = max_w.clamp(360, 3840);
+        fill_cache_key_lower(&mut self.scratch_key, "img:", path, Some(clamped));
+        if self.decoded_cache.contains_key(self.scratch_key.as_str()) {
+            return;
+        }
+        let key = self.scratch_key.clone();
+        if !self.pending_keys.insert(key.clone()) {
+            return;
+        }
+        if let Some(tx) = &self.asset_tx {
+            let _ = tx.send(AssetReq::Image {
+                key,
+                path: path.to_string(),
+                max_w: clamped,
+            });
         }
     }
 
@@ -335,12 +454,7 @@ impl GpuEngine {
             match rx.try_recv() {
                 Ok(resp) => {
                     self.pending_keys.remove(&resp.key);
-                    if self.decoded_cache.len() > 160 {
-                        self.decoded_cache.retain(|k, _| k.starts_with("ico:"));
-                        if self.decoded_cache.len() > 160 {
-                            self.decoded_cache.clear();
-                        }
-                    }
+                    evict_non_icon_first(&mut self.decoded_cache, MAX_CACHE_ENTRIES);
                     self.decoded_cache.insert(resp.key, resp.data);
                     got_any = true;
                 }
@@ -416,13 +530,12 @@ impl GpuEngine {
         if path.trim().is_empty() {
             return None;
         }
-        let key = format!("ico:{}", path.to_lowercase());
-        if let Some(cached) = self.wic_cache.get(&key) {
+        fill_cache_key_lower(&mut self.scratch_key, "ico:", path, None);
+        if let Some(cached) = self.wic_cache.get(self.scratch_key.as_str()) {
             return cached.clone();
         }
-        if self.wic_cache.len() > 160 {
-            self.wic_cache.clear();
-        }
+        evict_non_icon_first(&mut self.wic_cache, MAX_CACHE_ENTRIES);
+        let key = self.scratch_key.clone();
         let src = self.extract_hicon_wic(path);
         self.wic_cache.insert(key, src.clone());
         src
@@ -437,13 +550,12 @@ impl GpuEngine {
         if path.trim().is_empty() || !Path::new(path).exists() {
             return None;
         }
-        let key = format!("img:{}", path.to_lowercase());
-        if let Some(cached) = self.wic_cache.get(&key) {
+        fill_cache_key_lower(&mut self.scratch_key, "img:", path, None);
+        if let Some(cached) = self.wic_cache.get(self.scratch_key.as_str()) {
             return cached.clone();
         }
-        if self.wic_cache.len() > 160 {
-            self.wic_cache.clear();
-        }
+        evict_non_icon_first(&mut self.wic_cache, MAX_CACHE_ENTRIES);
+        let key = self.scratch_key.clone();
         let src = unsafe {
             let w = to_wide(path);
             let dec = self
@@ -506,6 +618,23 @@ impl GpuEngine {
             }
         }
 
+        if is_shell_appsfolder_path(path) {
+            if let Some(d) = extract_shell_appsfolder_bgra(path, 96) {
+                if let Ok(bmp) = unsafe {
+                    self.wic.CreateBitmapFromMemory(
+                        d.width,
+                        d.height,
+                        &GUID_WICPixelFormat32bppPBGRA,
+                        d.width * 4,
+                        &d.bgra,
+                    )
+                } {
+                    return bmp.cast::<IWICBitmapSource>().ok();
+                }
+            }
+            return None;
+        }
+
         if !Path::new(path).exists() {
             return None;
         }
@@ -563,7 +692,7 @@ impl GpuEngine {
     }
 
     /// Offscreen pixel-identical PNG capture for Visual QA (`--capture`)
-    pub fn render_to_png<F>(&mut self, width: u32, height: u32, out_path: &Path, draw_fn: F) -> windows::core::Result<()>
+    fn render_to_wic<F>(&mut self, width: u32, height: u32, draw_fn: F) -> windows::core::Result<IWICBitmap>
     where
         F: FnOnce(&mut DrawCtx<'_>),
     {
@@ -588,17 +717,47 @@ impl GpuEngine {
             rt.BeginDraw();
             rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let mut local_bmps = HashMap::new();
+            let mut local_stops = HashMap::new();
+            let mut local_key = String::with_capacity(128);
             let cached_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None).ok();
             {
                 let mut ctx = DrawCtx {
                     rt: &rt,
                     gpu: self,
                     bmp_cache: &mut local_bmps,
+                    grad_stops_cache: &mut local_stops,
+                    scratch_key: &mut local_key,
                     solid_brush: cached_brush.as_ref(),
                 };
                 draw_fn(&mut ctx);
             }
             let _ = rt.EndDraw(None, None);
+            Ok(wic_bmp)
+        }
+    }
+
+    /// Renders Direct2D commands offscreen and returns straight BGRA pixel bytes (`width * height * 4`).
+    pub fn render_to_bgra<F>(&mut self, width: u32, height: u32, draw_fn: F) -> windows::core::Result<Vec<u8>>
+    where
+        F: FnOnce(&mut DrawCtx<'_>),
+    {
+        let w = width.max(1);
+        let h = height.max(1);
+        let wic_bmp = self.render_to_wic(w, h, draw_fn)?;
+        let stride = w * 4;
+        let mut bgra = vec![0u8; (stride * h) as usize];
+        unsafe {
+            wic_bmp.CopyPixels(std::ptr::null(), stride, &mut bgra)?;
+        }
+        Ok(bgra)
+    }
+
+    pub fn render_to_png<F>(&mut self, width: u32, height: u32, out_path: &Path, draw_fn: F) -> windows::core::Result<()>
+    where
+        F: FnOnce(&mut DrawCtx<'_>),
+    {
+        unsafe {
+            let wic_bmp = self.render_to_wic(width, height, draw_fn)?;
 
             // Encode IWICBitmap to PNG
             if let Some(parent) = out_path.parent() {
@@ -654,8 +813,120 @@ fn resolve_companion_icon_png(path: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+#[inline]
+fn is_shell_appsfolder_path(path: &str) -> bool {
+    path.get(..17)
+        .map(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"))
+        .unwrap_or(false)
+}
+
+/// Extracts HD 32bpp premultiplied BGRA icon for `shell:AppsFolder\<AppID>` (UWP / MSIX / System apps)
+fn extract_shell_appsfolder_bgra(path: &str, size: i32) -> Option<DecodedAsset> {
+    if !is_shell_appsfolder_path(path) {
+        return None;
+    }
+    unsafe {
+        let w = to_wide(path);
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
+        let factory: IShellItemImageFactory = item.cast().ok()?;
+        let sz = SIZE { cx: size, cy: size };
+        let hbmp = factory
+            .GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+            .or_else(|_| factory.GetImage(sz, SIIGBF_BIGGERSIZEOK))
+            .ok()?;
+        if hbmp.is_invalid() {
+            return None;
+        }
+
+        let mut bm = BITMAP::default();
+        let got_obj = GetObjectW(
+            hbmp,
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut BITMAP as *mut _),
+        );
+        if got_obj == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 || bm.bmWidth > 512 || bm.bmHeight > 512 {
+            let _ = DeleteObject(hbmp);
+            return None;
+        }
+
+        let bw = bm.bmWidth as u32;
+        let bh = bm.bmHeight as u32;
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bm.bmWidth,
+                biHeight: -(bm.bmHeight),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bgra = vec![0u8; (bw * bh * 4) as usize];
+        let hdc = GetDC(HWND::default());
+        let scan_lines = if !hdc.is_invalid() {
+            GetDIBits(
+                hdc,
+                hbmp,
+                0,
+                bh,
+                Some(bgra.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+        if !hdc.is_invalid() {
+            let _ = ReleaseDC(HWND::default(), hdc);
+        }
+        let _ = DeleteObject(hbmp);
+
+        if scan_lines == 0 {
+            return None;
+        }
+
+        // Ensure valid premultiplied alpha for Direct2D (D2D1_ALPHA_MODE_PREMULTIPLIED)
+        let mut any_non_zero_alpha = false;
+        let mut has_straight_alpha = false;
+        for px in bgra.chunks_exact(4) {
+            let a = px[3];
+            if a != 0 {
+                any_non_zero_alpha = true;
+                if px[0] > a || px[1] > a || px[2] > a {
+                    has_straight_alpha = true;
+                    break;
+                }
+            }
+        }
+        if !any_non_zero_alpha {
+            for px in bgra.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        } else if has_straight_alpha {
+            for px in bgra.chunks_exact_mut(4) {
+                let a = px[3] as u16;
+                px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+                px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+                px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+            }
+        }
+
+        Some(DecodedAsset {
+            width: bw,
+            height: bh,
+            bgra,
+        })
+    }
+}
+
 /// Background STA worker helper: extracts HD icon to raw premultiplied BGRA pixels
 fn decode_icon_to_bgra(wic: &IWICImagingFactory, path: &str) -> Option<DecodedAsset> {
+    if is_shell_appsfolder_path(path) {
+        return extract_shell_appsfolder_bgra(path, 96);
+    }
     if let Some(png) = resolve_companion_icon_png(path) {
         if let Some(d) = decode_image_to_bgra(wic, &png.to_string_lossy(), 128) {
             return Some(d);
@@ -752,7 +1023,12 @@ fn decode_image_to_bgra(wic: &IWICImagingFactory, path: &str, max_w: u32) -> Opt
             let nw = ((ow as f64 * ratio).round() as u32).max(1);
             let nh = ((oh as f64 * ratio).round() as u32).max(1);
             let scaler = wic.CreateBitmapScaler().ok()?;
-            scaler.Initialize(&frame, nw, nh, WICBitmapInterpolationModeFant).ok()?;
+            let interp = if max_w > 480 {
+                WICBitmapInterpolationModeHighQualityCubic
+            } else {
+                WICBitmapInterpolationModeFant
+            };
+            scaler.Initialize(&frame, nw, nh, interp).ok()?;
             scaler.cast().ok()?
         } else {
             frame.cast().ok()?
@@ -790,6 +1066,8 @@ pub struct WindowSurface {
     _visual: IDCompositionVisual,
     solid_brush: Option<ID2D1SolidColorBrush>,
     bmp_cache: HashMap<String, Option<ID2D1Bitmap>>,
+    grad_stops_cache: HashMap<[u32; 12], ID2D1GradientStopCollection>,
+    scratch_key: String,
     video_bmp: Option<(u32, u32, ID2D1Bitmap)>,
 }
 
@@ -830,6 +1108,8 @@ impl WindowSurface {
                 _visual: visual,
                 solid_brush,
                 bmp_cache: HashMap::new(),
+                grad_stops_cache: HashMap::new(),
+                scratch_key: String::with_capacity(128),
                 video_bmp: None,
             };
             surf.bind_backbuffer()?;
@@ -882,6 +1162,7 @@ impl WindowSurface {
     /// D2D bitmaps so idle `AuraShell.exe` RAM drops dramatically without destroying DirectComposition targets!
     pub fn trim_hidden(&mut self, gpu: &GpuEngine) {
         self.bmp_cache.clear();
+        self.grad_stops_cache.clear();
         self.video_bmp = None;
         if self.width > 4 || self.height > 4 {
             self.resize(gpu, 2, 2);
@@ -912,6 +1193,8 @@ impl WindowSurface {
                     rt: &rt,
                     gpu,
                     bmp_cache: &mut self.bmp_cache,
+                    grad_stops_cache: &mut self.grad_stops_cache,
+                    scratch_key: &mut self.scratch_key,
                     solid_brush: self.solid_brush.as_ref(),
                 };
                 draw_fn(&mut ctx);
@@ -920,6 +1203,7 @@ impl WindowSurface {
                 // D2DERR_RECREATE_TARGET (0x8899000C) after fullscreen game GPU reset: recover cleanly!
                 if err.code().0 as u32 == 0x8899_000C {
                     self.bmp_cache.clear();
+                    self.grad_stops_cache.clear();
                     self.video_bmp = None;
                     self.d2d_ctx.SetTarget(None);
                     let _ = self.bind_backbuffer();
@@ -936,7 +1220,9 @@ impl WindowSurface {
             return;
         }
         unsafe {
-            let rt: ID2D1RenderTarget = self.d2d_ctx.cast().unwrap();
+            let Ok(rt) = self.d2d_ctx.cast::<ID2D1RenderTarget>() else {
+                return;
+            };
             let need_new = match &self.video_bmp {
                 Some((bw, bh, _)) => *bw != frame_w || *bh != frame_h,
                 None => true,
@@ -971,21 +1257,31 @@ impl WindowSurface {
                     bottom: self.height as f32,
                 };
                 // Aspect-fill (cover) center-crop so video wallpapers NEVER stretch on any aspect ratio!
-                let bw = frame_w.max(1) as f32;
-                let bh = frame_h.max(1) as f32;
-                let src_ar = bw / bh;
-                let dst_ar = (self.width.max(1) as f32) / (self.height.max(1) as f32);
-                let src = if src_ar > dst_ar {
-                    let sw = bh * dst_ar;
-                    let sx = (bw - sw) * 0.5;
-                    D2D_RECT_F { left: sx, top: 0.0, right: sx + sw, bottom: bh }
-                } else {
-                    let sh = bw / dst_ar;
-                    let sy = (bh - sh) * 0.5;
-                    D2D_RECT_F { left: 0.0, top: sy, right: bw, bottom: sy + sh }
-                };
-                rt.DrawBitmap(bmp, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src));
-                let _ = rt.EndDraw(None, None);
+                let (sl, st, sr, sb) = compute_cover_crop_src_rect(
+                    frame_w.max(1) as f32,
+                    frame_h.max(1) as f32,
+                    self.width.max(1) as f32,
+                    self.height.max(1) as f32,
+                );
+                let src = D2D_RECT_F { left: sl, top: st, right: sr, bottom: sb };
+                self.d2d_ctx.DrawBitmap(
+                    bmp,
+                    Some(&dst),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    Some(&src),
+                    None,
+                );
+                if let Err(err) = rt.EndDraw(None, None) {
+                    if err.code().0 as u32 == 0x8899_000C {
+                        self.bmp_cache.clear();
+                        self.grad_stops_cache.clear();
+                        self.video_bmp = None;
+                        self.d2d_ctx.SetTarget(None);
+                        let _ = self.bind_backbuffer();
+                    }
+                    return;
+                }
                 let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
             }
         }
@@ -995,6 +1291,7 @@ impl WindowSurface {
 impl Drop for WindowSurface {
     fn drop(&mut self) {
         self.bmp_cache.clear();
+        self.grad_stops_cache.clear();
         self.video_bmp = None;
         unsafe {
             self.d2d_ctx.SetTarget(None);
@@ -1007,6 +1304,8 @@ pub struct DrawCtx<'a> {
     pub rt: &'a ID2D1RenderTarget,
     pub gpu: &'a mut GpuEngine,
     bmp_cache: &'a mut HashMap<String, Option<ID2D1Bitmap>>,
+    grad_stops_cache: &'a mut HashMap<[u32; 12], ID2D1GradientStopCollection>,
+    scratch_key: &'a mut String,
     solid_brush: Option<&'a ID2D1SolidColorBrush>,
 }
 
@@ -1146,14 +1445,88 @@ impl<'a> DrawCtx<'a> {
         }
     }
 
+    fn cached_stop_collection_2(
+        &mut self,
+        c0: D2D1_COLOR_F,
+        c1: D2D1_COLOR_F,
+    ) -> Option<ID2D1GradientStopCollection> {
+        let key = [
+            c0.r.to_bits(),
+            c0.g.to_bits(),
+            c0.b.to_bits(),
+            c0.a.to_bits(),
+            c1.r.to_bits(),
+            c1.g.to_bits(),
+            c1.b.to_bits(),
+            c1.a.to_bits(),
+            0,
+            0,
+            0,
+            0,
+        ];
+        if let Some(col) = self.grad_stops_cache.get(&key) {
+            return Some(col.clone());
+        }
+        if self.grad_stops_cache.len() >= MAX_GEO_CACHE_ENTRIES {
+            self.grad_stops_cache.clear();
+        }
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: c0 },
+            D2D1_GRADIENT_STOP { position: 1.0, color: c1 },
+        ];
+        let col = unsafe {
+            self.rt
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .ok()?
+        };
+        self.grad_stops_cache.insert(key, col.clone());
+        Some(col)
+    }
+
+    fn cached_stop_collection_3(
+        &mut self,
+        c0: D2D1_COLOR_F,
+        c1: D2D1_COLOR_F,
+        c2: D2D1_COLOR_F,
+    ) -> Option<ID2D1GradientStopCollection> {
+        let key = [
+            c0.r.to_bits(),
+            c0.g.to_bits(),
+            c0.b.to_bits(),
+            c0.a.to_bits(),
+            c1.r.to_bits(),
+            c1.g.to_bits(),
+            c1.b.to_bits(),
+            c1.a.to_bits(),
+            c2.r.to_bits(),
+            c2.g.to_bits(),
+            c2.b.to_bits(),
+            c2.a.to_bits(),
+        ];
+        if let Some(col) = self.grad_stops_cache.get(&key) {
+            return Some(col.clone());
+        }
+        if self.grad_stops_cache.len() >= MAX_GEO_CACHE_ENTRIES {
+            self.grad_stops_cache.clear();
+        }
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: c0 },
+            D2D1_GRADIENT_STOP { position: 0.45, color: c1 },
+            D2D1_GRADIENT_STOP { position: 1.0, color: c2 },
+        ];
+        let col = unsafe {
+            self.rt
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .ok()?
+        };
+        self.grad_stops_cache.insert(key, col.clone());
+        Some(col)
+    }
+
     /// Smooth GPU radial glow orb (used by animated AuraOS wallpapers & music visualizer!)
-    pub fn fill_radial_glow(&self, cx: f32, cy: f32, radius: f32, inner: D2D1_COLOR_F, outer: D2D1_COLOR_F) {
-        unsafe {
-            let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: inner },
-                D2D1_GRADIENT_STOP { position: 1.0, color: outer },
-            ];
-            if let Ok(col) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+    pub fn fill_radial_glow(&mut self, cx: f32, cy: f32, radius: f32, inner: D2D1_COLOR_F, outer: D2D1_COLOR_F) {
+        if let Some(col) = self.cached_stop_collection_2(inner, outer) {
+            unsafe {
                 let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
                     center: D2D_POINT_2F { x: cx, y: cy },
                     gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
@@ -1196,13 +1569,9 @@ impl<'a> DrawCtx<'a> {
         self.stroke_rrect(r, radius, border, 1.0);
     }
 
-    pub fn fill_gradient_rrect(&self, r: Rect, radius: f32, c0: D2D1_COLOR_F, c1: D2D1_COLOR_F) {
-        unsafe {
-            let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: c0 },
-                D2D1_GRADIENT_STOP { position: 1.0, color: c1 },
-            ];
-            if let Ok(col) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+    pub fn fill_gradient_rrect(&mut self, r: Rect, radius: f32, c0: D2D1_COLOR_F, c1: D2D1_COLOR_F) {
+        if let Some(col) = self.cached_stop_collection_2(c0, c1) {
+            unsafe {
                 let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                     startPoint: D2D_POINT_2F { x: r.x, y: r.y },
                     endPoint: D2D_POINT_2F { x: r.x + r.w, y: r.y + r.h },
@@ -1248,6 +1617,17 @@ impl<'a> DrawCtx<'a> {
     pub fn stroke_circle(&self, cx: f32, cy: f32, radius: f32, color: D2D1_COLOR_F, width: f32) {
         if let Some(b) = self.brush(color) {
             let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: radius, radiusY: radius };
+            unsafe { self.rt.DrawEllipse(&e, &b, width, None); }
+        }
+    }
+
+    pub fn stroke_ellipse(&self, r: Rect, color: D2D1_COLOR_F, width: f32) {
+        if let Some(b) = self.brush(color) {
+            let e = D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 },
+                radiusX: (r.w * 0.5).max(1.0),
+                radiusY: (r.h * 0.5).max(1.0),
+            };
             unsafe { self.rt.DrawEllipse(&e, &b, width, None); }
         }
     }
@@ -1376,7 +1756,7 @@ impl<'a> DrawCtx<'a> {
     /// and an optional 3-stop specular Edge Shine rim contour (soft glow + crisp hairline).
     #[allow(clippy::too_many_arguments)]
     pub fn fill_bloom_edge_surface(
-        &self,
+        &mut self,
         pill_rect: Rect,
         radius: f32,
         edge: BloomEdge,
@@ -1391,13 +1771,8 @@ impl<'a> DrawCtx<'a> {
         if !flares && matches!(edge, BloomEdge::Bottom | BloomEdge::Top) {
             self.fill_rrect(pill_rect, radius, fill);
             if let Some((c_line, c_side, c_hi)) = edge_shine {
-                let stops = [
-                    D2D1_GRADIENT_STOP { position: 0.0, color: c_hi },
-                    D2D1_GRADIENT_STOP { position: 0.45, color: c_side },
-                    D2D1_GRADIENT_STOP { position: 1.0, color: c_line },
-                ];
-                unsafe {
-                    if let Ok(col) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                if let Some(col) = self.cached_stop_collection_3(c_hi, c_side, c_line) {
+                    unsafe {
                         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                             startPoint: D2D_POINT_2F { x: pill_rect.x, y: pill_rect.y },
                             endPoint: D2D_POINT_2F { x: pill_rect.x, y: pill_rect.y + pill_rect.h },
@@ -1436,8 +1811,28 @@ impl<'a> DrawCtx<'a> {
         let x1 = pill_rect.x + pill_rect.w;
         let y0 = pill_rect.y;
         let y1 = pill_rect.y + pill_rect.h;
+        let edge_tag = match edge {
+            BloomEdge::Top => 0u8,
+            BloomEdge::Bottom => 1,
+            BloomEdge::Left => 2,
+            BloomEdge::Right => 3,
+        };
 
-        let build_path = |closed: bool| -> Option<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+        let mut get_or_build_path = |closed: bool| -> Option<ID2D1PathGeometry> {
+            let gkey: BloomGeoKey = (
+                edge_tag,
+                flares,
+                (x0 * 10.0).round() as i32,
+                (y0 * 10.0).round() as i32,
+                (pill_rect.w * 10.0).round() as i32,
+                (pill_rect.h * 10.0).round() as i32,
+                (r * 10.0).round() as i32,
+                (f * 10.0).round() as i32,
+                closed,
+            );
+            if let Some(cached) = self.gpu.bloom_geo_cache.get(&gkey) {
+                return Some(cached.clone());
+            }
             unsafe {
                 let geo = self.gpu.d2d_factory.CreatePathGeometry().ok()?;
                 let sink = geo.Open().ok()?;
@@ -1594,34 +1989,40 @@ impl<'a> DrawCtx<'a> {
                 }
                 sink.EndFigure(if closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
                 let _ = sink.Close();
-                Some(geo.into())
+                if self.gpu.bloom_geo_cache.len() >= MAX_GEO_CACHE_ENTRIES {
+                    self.gpu.bloom_geo_cache.clear();
+                }
+                let geo: ID2D1PathGeometry = geo.into();
+                self.gpu.bloom_geo_cache.insert(gkey, geo.clone());
+                Some(geo)
             }
         };
 
-        unsafe {
-            if let Some(fill_geo) = build_path(true) {
-                if let Some(b) = self.brush(fill) {
+        let fill_geo = get_or_build_path(true);
+        let rim_geo = if edge_shine.is_some() { get_or_build_path(false) } else { None };
+        drop(get_or_build_path);
+
+        if let Some(fill_geo) = fill_geo {
+            if let Some(b) = self.brush(fill) {
+                unsafe {
                     self.rt.FillGeometry(&fill_geo, &b, None);
                 }
             }
-            if let Some((c_line, c_side, c_hi)) = edge_shine {
-                if let Some(rim_geo) = build_path(false) {
-                    let stops = [
-                        D2D1_GRADIENT_STOP { position: 0.0, color: c_line },
-                        D2D1_GRADIENT_STOP { position: 0.45, color: c_side },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: c_hi },
-                    ];
-                    if let Ok(col) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
-                        let (start_pt, end_pt) = match edge {
-                            BloomEdge::Top => (D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x0, y: y1 }),
-                            BloomEdge::Bottom => (D2D_POINT_2F { x: x0, y: y1 }, D2D_POINT_2F { x: x0, y: y0 }),
-                            BloomEdge::Left => (D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x1, y: y0 }),
-                            BloomEdge::Right => (D2D_POINT_2F { x: x1, y: y0 }, D2D_POINT_2F { x: x0, y: y0 }),
-                        };
-                        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                            startPoint: start_pt,
-                            endPoint: end_pt,
-                        };
+        }
+        if let Some((c_line, c_side, c_hi)) = edge_shine {
+            if let Some(rim_geo) = rim_geo {
+                if let Some(col) = self.cached_stop_collection_3(c_line, c_side, c_hi) {
+                    let (start_pt, end_pt) = match edge {
+                        BloomEdge::Top => (D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x0, y: y1 }),
+                        BloomEdge::Bottom => (D2D_POINT_2F { x: x0, y: y1 }, D2D_POINT_2F { x: x0, y: y0 }),
+                        BloomEdge::Left => (D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x1, y: y0 }),
+                        BloomEdge::Right => (D2D_POINT_2F { x: x1, y: y0 }, D2D_POINT_2F { x: x0, y: y0 }),
+                    };
+                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: start_pt,
+                        endPoint: end_pt,
+                    };
+                    unsafe {
                         if let Ok(br) = self.rt.CreateLinearGradientBrush(&props, None, &col) {
                             br.SetOpacity(0.24);
                             self.rt.DrawGeometry(&rim_geo, &br, 3.2, Some(&self.gpu.round_stroke));
@@ -1743,16 +2144,41 @@ impl<'a> DrawCtx<'a> {
         }
         let fmt = self.gpu.text_format(style, align, wrap);
         if let Some(br) = self.brush(color) {
-            let w: Vec<u16> = text.encode_utf16().collect();
-            unsafe {
-                self.rt.DrawText(
-                    &w,
-                    &fmt,
-                    &r.to_d2d(),
-                    &br,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
+            let mut stack_buf = [0u16; 128];
+            let mut len = 0usize;
+            let mut overflow = false;
+            for u in text.encode_utf16() {
+                if len < stack_buf.len() {
+                    stack_buf[len] = u;
+                    len += 1;
+                } else {
+                    overflow = true;
+                    break;
+                }
+            }
+            if !overflow {
+                unsafe {
+                    self.rt.DrawText(
+                        &stack_buf[..len],
+                        &fmt,
+                        &r.to_d2d(),
+                        &br,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            } else {
+                let w: Vec<u16> = text.encode_utf16().collect();
+                unsafe {
+                    self.rt.DrawText(
+                        &w,
+                        &fmt,
+                        &r.to_d2d(),
+                        &br,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
             }
         }
     }
@@ -1840,6 +2266,23 @@ impl<'a> DrawCtx<'a> {
 
     /// Streams a live 60 FPS BGRA video frame into a single reusable VRAM bitmap (zero allocation!)
     pub fn draw_bgra_live(&mut self, cache_key: &str, w: u32, h: u32, bgra: &[u8], dst: Rect) {
+        self.draw_bgra_live_impl(cache_key, w, h, bgra, dst, false);
+    }
+
+    /// Streams a live BGRA video frame with aspect-fill center-crop and high-quality cubic filtering.
+    pub fn draw_bgra_live_cover(&mut self, cache_key: &str, w: u32, h: u32, bgra: &[u8], dst: Rect) {
+        self.draw_bgra_live_impl(cache_key, w, h, bgra, dst, true);
+    }
+
+    fn draw_bgra_live_impl(
+        &mut self,
+        cache_key: &str,
+        w: u32,
+        h: u32,
+        bgra: &[u8],
+        dst: Rect,
+        cover_crop: bool,
+    ) {
         if w == 0 || h == 0 || bgra.len() < (w as usize * h as usize * 4) {
             return;
         }
@@ -1877,13 +2320,42 @@ impl<'a> DrawCtx<'a> {
         }
         if let Some(Some(bmp)) = self.bmp_cache.get(cache_key) {
             unsafe {
-                self.rt.DrawBitmap(
-                    bmp,
-                    Some(&dst.to_d2d()),
-                    1.0,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    None,
-                );
+                if cover_crop {
+                    let (sl, st, sr, sb) =
+                        compute_cover_crop_src_rect(w as f32, h as f32, dst.w, dst.h);
+                    let src = D2D_RECT_F {
+                        left: sl,
+                        top: st,
+                        right: sr,
+                        bottom: sb,
+                    };
+                    if let Ok(dc) = self.rt.cast::<ID2D1DeviceContext>() {
+                        dc.DrawBitmap(
+                            bmp,
+                            Some(&dst.to_d2d()),
+                            1.0,
+                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                            Some(&src),
+                            None,
+                        );
+                    } else {
+                        self.rt.DrawBitmap(
+                            bmp,
+                            Some(&dst.to_d2d()),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            Some(&src),
+                        );
+                    }
+                } else {
+                    self.rt.DrawBitmap(
+                        bmp,
+                        Some(&dst.to_d2d()),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
             }
         }
     }
@@ -1934,15 +2406,13 @@ impl<'a> DrawCtx<'a> {
         if path.trim().is_empty() {
             return false;
         }
-        let key = format!("ico:{}", path.to_lowercase());
-        if !self.bmp_cache.contains_key(&key) {
-            if self.bmp_cache.len() > 180 {
-                self.bmp_cache.clear();
-            }
+        fill_cache_key_lower(self.scratch_key, "ico:", path, None);
+        if !self.bmp_cache.contains_key(self.scratch_key.as_str()) {
+            evict_non_icon_first(self.bmp_cache, MAX_CACHE_ENTRIES);
             if self.gpu.asset_tx.is_some() {
-                if let Some(decoded_opt) = self.gpu.decoded_cache.get(&key) {
+                if let Some(decoded_opt) = self.gpu.decoded_cache.get(self.scratch_key.as_str()) {
                     let bmp_opt = decoded_opt.as_ref().and_then(|a| self.upload_decoded_to_gpu(a));
-                    self.bmp_cache.insert(key.clone(), bmp_opt);
+                    self.bmp_cache.insert(self.scratch_key.clone(), bmp_opt);
                 } else {
                     self.gpu.request_icon_async(path);
                     return false;
@@ -1952,10 +2422,10 @@ impl<'a> DrawCtx<'a> {
                     .gpu
                     .load_wic_icon_for_path(path)
                     .and_then(|wic_src| unsafe { self.rt.CreateBitmapFromWicBitmap(&wic_src, None).ok() });
-                self.bmp_cache.insert(key.clone(), bmp_opt);
+                self.bmp_cache.insert(self.scratch_key.clone(), bmp_opt);
             }
         }
-        if let Some(Some(bmp)) = self.bmp_cache.get(&key) {
+        if let Some(Some(bmp)) = self.bmp_cache.get(self.scratch_key.as_str()) {
             unsafe {
                 self.rt.DrawBitmap(
                     bmp,
@@ -1974,6 +2444,41 @@ impl<'a> DrawCtx<'a> {
     /// Draws a PNG/JPG cover art, wallpaper, or thumbnail with ZERO aspect-ratio distortion (Cover / Aspect-Fill)!
     pub fn draw_image_file(&mut self, path: &str, r: Rect, opacity: f32) -> bool {
         self.draw_image_file_mode(path, r, opacity, true)
+    }
+
+    /// Draws a full/HD resolution image at up to `max_w` (isolated from 360px `thumb:` cache!)
+    /// using aspect-fill cover crop and Direct2D high-quality cubic interpolation.
+    pub fn draw_image_file_hd(&mut self, path: &str, r: Rect, opacity: f32, max_w: u32) -> bool {
+        if r.w <= 1.0 || r.h <= 1.0 {
+            return false;
+        }
+        let Some(bmp) = self.resolve_cached_bitmap_hd(path, max_w) else {
+            return false;
+        };
+        unsafe {
+            let sz = bmp.GetSize();
+            let (sl, st, sr, sb) = compute_cover_crop_src_rect(sz.width.max(1.0), sz.height.max(1.0), r.w, r.h);
+            let src = D2D_RECT_F { left: sl, top: st, right: sr, bottom: sb };
+            if let Ok(dc) = self.rt.cast::<ID2D1DeviceContext>() {
+                dc.DrawBitmap(
+                    &bmp,
+                    Some(&r.to_d2d()),
+                    opacity,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    Some(&src),
+                    None,
+                );
+            } else {
+                self.rt.DrawBitmap(
+                    &bmp,
+                    Some(&r.to_d2d()),
+                    opacity,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    Some(&src),
+                );
+            }
+        }
+        true
     }
 
     /// Draws an image preserving 100% of its exact original proportions centered inside `r` (Contain / Letterbox, ZERO crop or stretch)!
@@ -2028,18 +2533,26 @@ impl<'a> DrawCtx<'a> {
         if path.trim().is_empty() || r.w <= 1.0 || r.h <= 1.0 {
             return None;
         }
-        let key = format!("img:{}", path.to_lowercase());
-        if !self.bmp_cache.contains_key(&key) {
-            if self.bmp_cache.len() > 180 {
-                self.bmp_cache.clear();
-            }
+        if r.w > 420.0 || r.h > 420.0 {
+            let req_max = if r.w > 1920.0 || r.h > 1920.0 {
+                3840
+            } else if r.w > 640.0 || r.h > 640.0 {
+                1920
+            } else {
+                512
+            };
+            return self.resolve_cached_bitmap_hd(path, req_max);
+        }
+
+        fill_cache_key_lower(self.scratch_key, "thumb:", path, None);
+        if !self.bmp_cache.contains_key(self.scratch_key.as_str()) {
+            evict_non_icon_first(self.bmp_cache, MAX_CACHE_ENTRIES);
             if self.gpu.asset_tx.is_some() {
-                if let Some(decoded_opt) = self.gpu.decoded_cache.get(&key) {
+                if let Some(decoded_opt) = self.gpu.decoded_cache.get(self.scratch_key.as_str()) {
                     let bmp_opt = decoded_opt.as_ref().and_then(|a| self.upload_decoded_to_gpu(a));
-                    self.bmp_cache.insert(key.clone(), bmp_opt);
+                    self.bmp_cache.insert(self.scratch_key.clone(), bmp_opt);
                 } else {
-                    let req_max = if r.w > 640.0 || r.h > 640.0 { 1920 } else { 512 };
-                    self.gpu.request_image_async(path, req_max);
+                    self.gpu.request_thumb_async(path, 360);
                     return None;
                 }
             } else {
@@ -2047,10 +2560,37 @@ impl<'a> DrawCtx<'a> {
                     .gpu
                     .load_wic_image_file(path)
                     .and_then(|wic_src| unsafe { self.rt.CreateBitmapFromWicBitmap(&wic_src, None).ok() });
-                self.bmp_cache.insert(key.clone(), bmp_opt);
+                self.bmp_cache.insert(self.scratch_key.clone(), bmp_opt);
             }
         }
-        self.bmp_cache.get(&key).and_then(|opt| opt.clone())
+        self.bmp_cache.get(self.scratch_key.as_str()).and_then(|opt| opt.clone())
+    }
+
+    fn resolve_cached_bitmap_hd(&mut self, path: &str, max_w: u32) -> Option<ID2D1Bitmap> {
+        if path.trim().is_empty() {
+            return None;
+        }
+        let clamped = max_w.clamp(360, 3840);
+        fill_cache_key_lower(self.scratch_key, "img:", path, Some(clamped));
+        if !self.bmp_cache.contains_key(self.scratch_key.as_str()) {
+            evict_non_icon_first(self.bmp_cache, MAX_CACHE_ENTRIES);
+            if self.gpu.asset_tx.is_some() {
+                if let Some(decoded_opt) = self.gpu.decoded_cache.get(self.scratch_key.as_str()) {
+                    let bmp_opt = decoded_opt.as_ref().and_then(|a| self.upload_decoded_to_gpu(a));
+                    self.bmp_cache.insert(self.scratch_key.clone(), bmp_opt);
+                } else {
+                    self.gpu.request_image_async(path, clamped);
+                    return None;
+                }
+            } else {
+                let bmp_opt = self
+                    .gpu
+                    .load_wic_image_file(path)
+                    .and_then(|wic_src| unsafe { self.rt.CreateBitmapFromWicBitmap(&wic_src, None).ok() });
+                self.bmp_cache.insert(self.scratch_key.clone(), bmp_opt);
+            }
+        }
+        self.bmp_cache.get(self.scratch_key.as_str()).and_then(|opt| opt.clone())
     }
 
     fn draw_image_file_mode(&mut self, path: &str, r: Rect, opacity: f32, cover: bool) -> bool {
@@ -2063,17 +2603,8 @@ impl<'a> DrawCtx<'a> {
             let bh = sz.height.max(1.0);
             if cover {
                 // Aspect-fill center-crop -> fills target cleanly with ZERO stretching!
-                let bmp_ar = bw / bh;
-                let dst_ar = r.w / r.h;
-                let src = if bmp_ar > dst_ar {
-                    let sw = bh * dst_ar;
-                    let sx = (bw - sw) * 0.5;
-                    D2D_RECT_F { left: sx, top: 0.0, right: sx + sw, bottom: bh }
-                } else {
-                    let sh = bw / dst_ar;
-                    let sy = (bh - sh) * 0.5;
-                    D2D_RECT_F { left: 0.0, top: sy, right: bw, bottom: sy + sh }
-                };
+                let (sl, st, sr, sb) = compute_cover_crop_src_rect(bw, bh, r.w, r.h);
+                let src = D2D_RECT_F { left: sl, top: st, right: sr, bottom: sb };
                 self.rt.DrawBitmap(
                     &bmp,
                     Some(&r.to_d2d()),

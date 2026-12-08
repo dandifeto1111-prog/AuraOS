@@ -39,9 +39,50 @@ pub fn format_top_clock() -> String {
     format!("{} {} {}  {:02}:{:02}", dow, st.wDay, mon, st.wHour, st.wMinute)
 }
 
+pub fn topbar_visible_rect(width: f32, reveal: f32) -> Rect {
+    let r = if reveal.is_finite() { reveal.clamp(0.0, 1.0) } else { 1.0 };
+    let vis_h = (TOPBAR_HEIGHT * r).clamp(0.0, TOPBAR_HEIGHT);
+    Rect::new(0.0, 0.0, width.max(0.0), vis_h)
+}
+
+pub fn topbar_window_rect(sw: i32, reveal: f32) -> (i32, i32, i32, i32) {
+    let r = if reveal.is_finite() { reveal.clamp(0.0, 1.0) } else { 1.0 };
+    let w = sw.max(2);
+    if r <= 0.02 {
+        (0, 0, w, 2)
+    } else {
+        (0, 0, w, TOPBAR_HEIGHT as i32)
+    }
+}
+
 pub fn render_topbar(ctx: &mut DrawCtx<'_>, state: &AppState, width: f32, hits: &mut Vec<HitRegion>) {
+    render_topbar_with_reveal(ctx, state, width, 1.0, hits);
+}
+
+pub fn render_topbar_with_reveal(
+    ctx: &mut DrawCtx<'_>,
+    state: &AppState,
+    width: f32,
+    reveal: f32,
+    hits: &mut Vec<HitRegion>,
+) {
     hits.clear();
+    let r = if reveal.is_finite() { reveal.clamp(0.0, 1.0) } else { 1.0 };
+    if r <= 0.01 || width < 8.0 {
+        return;
+    }
+
     let h = TOPBAR_HEIGHT;
+    let slide_y = -(1.0 - r) * h;
+    if slide_y.abs() > 0.01 {
+        ctx.set_transform_scale_origin(1.0, 0.0, 0.0, 0.0, slide_y);
+    }
+    let _op_layer = if r < 0.99 {
+        ctx.push_opacity_layer(Rect::new(0.0, 0.0, width, h + 2.0), r)
+    } else {
+        None
+    };
+
     let p = theme::pal();
     let is_float = state.settings.bar_style.eq_ignore_ascii_case("Float");
     let is_rect = state.settings.bar_style.eq_ignore_ascii_case("Rect");
@@ -518,5 +559,15 @@ pub fn render_topbar(ctx: &mut DrawCtx<'_>, state: &AppState, width: f32, hits: 
             tooltip: Some("Abrir AuraTasks · Administrador de Tareas (Ctrl+Shift+Esc)".into()),
             slider: None,
         });
+    }
+
+    if _op_layer.is_some() {
+        ctx.pop_layer();
+    }
+    if slide_y.abs() > 0.01 {
+        ctx.reset_transform();
+        for hit in hits.iter_mut() {
+            hit.rect.y += slide_y;
+        }
     }
 }

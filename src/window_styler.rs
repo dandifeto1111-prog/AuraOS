@@ -245,13 +245,25 @@ pub fn restore_all_styled_windows() {
     }
 }
 
+fn is_self_hwnd(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid != 0 && pid == std::process::id()
+}
+
 // Active Window Top-Bar macOS Traffic-Light Quick Actions
 pub fn close_active_window(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if is_self_hwnd(hwnd) {
+        return;
+    }
     unsafe {
-        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -259,8 +271,12 @@ pub fn minimize_active_window(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if is_self_hwnd(hwnd) {
+        return;
+    }
     unsafe {
-        let _ = ShowWindow(HWND(hwnd_raw as *mut _), SW_MINIMIZE);
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
     }
 }
 
@@ -268,8 +284,11 @@ pub fn toggle_maximize_active_window(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if is_self_hwnd(hwnd) {
+        return;
+    }
     unsafe {
-        let hwnd = HWND(hwnd_raw as *mut _);
         let zoomed = IsZoomed(hwnd).as_bool();
         let _ = ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
     }

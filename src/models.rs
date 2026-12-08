@@ -16,6 +16,30 @@ impl Default for ShellMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_false() -> bool {
+    false
+}
+
+fn default_rec_quality() -> String {
+    "High".to_string()
+}
+
+fn default_rec_fps() -> u32 {
+    60
+}
+
+fn default_rec_resolution() -> String {
+    "Native".to_string()
+}
+
+fn default_rec_format() -> String {
+    "mp4".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellSettings {
@@ -37,6 +61,10 @@ pub struct ShellSettings {
     pub lock_pin_hash: String,     // Optional salted hash of user's AuraLock password/PIN (empty = instant unlock)
     pub lock_use_windows_pwd: bool,
     pub lock_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub instant_boot_enabled: bool,
+    #[serde(default = "default_true")]
+    pub replace_windows_lock_screen: bool,
     pub lock_show_media: bool,
     pub lock_avatar_path: String,  // v4.5: Custom profile photo for AuraLock
     pub lock_display_name: String, // v4.5: Optional custom profile display name on AuraLock
@@ -68,6 +96,8 @@ pub struct ShellSettings {
     pub ui_shell_style: String,              // "Bloom" | "Aura"
     pub bloom_notch_mode: String,            // "Fixed" | "Smart" | "Peek"
     pub bloom_notch_edge_delay_ms: u32,
+    pub topbar_auto_hide: bool,
+    pub top_edge_trigger_px: i32,
     pub bloom_dock_enabled: bool,
     pub bloom_dock_mode: String,             // "Fixed" | "Smart" | "Peek"
     pub bloom_dock_edge_delay_ms: u32,
@@ -98,6 +128,27 @@ pub struct ShellSettings {
     pub bloom_brightness_hud: bool,
     pub bloom_brightness_edge_hover: bool,
     pub bloom_agent_alerts: bool,
+    // v6.2: Configurable global hotkeys & persisted preferences for AuraShot screen recording
+    pub rec_start_hotkey: String,
+    pub rec_pause_hotkey: String,
+    #[serde(default = "default_rec_quality")]
+    pub rec_quality: String,         // "Standard" | "High" | "Studio"
+    #[serde(default = "default_rec_fps")]
+    pub rec_fps: u32,                // 30 | 60
+    #[serde(default = "default_rec_resolution")]
+    pub rec_resolution: String,      // "Native" | "1080p" | "720p"
+    #[serde(default = "default_rec_format")]
+    pub rec_format: String,          // "mp4" | "gif"
+    #[serde(default = "default_true")]
+    pub rec_sys_audio: bool,
+    #[serde(default = "default_true")]
+    pub rec_mic_audio: bool,
+    #[serde(default = "default_true")]
+    pub rec_cursor: bool,
+    #[serde(default = "default_false")]
+    pub rec_clicks: bool,
+    #[serde(default = "default_true")]
+    pub rec_subtle_game_toast: bool,
 }
 
 impl ShellSettings {
@@ -131,6 +182,8 @@ impl Default for ShellSettings {
             lock_pin_hash: String::new(),
             lock_use_windows_pwd: false,
             lock_on_startup: false,
+            instant_boot_enabled: true,
+            replace_windows_lock_screen: true,
             lock_show_media: true,
             lock_avatar_path: String::new(),
             lock_display_name: String::new(),
@@ -154,8 +207,10 @@ impl Default for ShellSettings {
             aura_notify_dnd: false,
             aura_suppress_win_toasts: true,
             ui_shell_style: "Bloom".to_string(),
-            bloom_notch_mode: "Fixed".to_string(),
-            bloom_notch_edge_delay_ms: 180,
+            bloom_notch_mode: "Smart".to_string(),
+            bloom_notch_edge_delay_ms: 200,
+            topbar_auto_hide: false,
+            top_edge_trigger_px: 1,
             bloom_dock_enabled: true,
             bloom_dock_mode: "Smart".to_string(),
             bloom_dock_edge_delay_ms: 180,
@@ -186,6 +241,17 @@ impl Default for ShellSettings {
             bloom_brightness_hud: true,
             bloom_brightness_edge_hover: true,
             bloom_agent_alerts: true,
+            rec_start_hotkey: "F9".to_string(),
+            rec_pause_hotkey: "F10".to_string(),
+            rec_quality: default_rec_quality(),
+            rec_fps: default_rec_fps(),
+            rec_resolution: default_rec_resolution(),
+            rec_format: default_rec_format(),
+            rec_sys_audio: true,
+            rec_mic_audio: true,
+            rec_cursor: true,
+            rec_clicks: false,
+            rec_subtle_game_toast: true,
         }
     }
 }

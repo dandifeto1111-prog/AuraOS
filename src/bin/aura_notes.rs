@@ -356,7 +356,11 @@ impl NotesRuntime {
                 PostQuitMessage(0);
                 return;
             },
-            NoteAct::WinMin => unsafe { let _ = ShowWindow(self.hwnd, SW_MINIMIZE); },
+            NoteAct::WinMin => {
+                if !win32_shell::request_genie_minimize(self.hwnd) {
+                    unsafe { let _ = ShowWindow(self.hwnd, SW_MINIMIZE); }
+                }
+            }
             NoteAct::WinMax => unsafe {
                 self.maximized = !self.maximized;
                 let _ = ShowWindow(self.hwnd, if self.maximized { SW_MAXIMIZE } else { SW_RESTORE });

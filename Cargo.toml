@@ -1,6 +1,6 @@
 [package]
 name = "aura_os"
-version = "6.1.0"
+version = "6.2.0"
 edition = "2021"
 
 [[bin]]
@@ -50,6 +50,18 @@ path = "src/bin/aura_shot.rs"
 [[bin]]
 name = "AuraAPK"
 path = "src/bin/aura_apk.rs"
+
+[[bin]]
+name = "AuraShell-Setup"
+path = "src/bin/aura_setup.rs"
+
+[[bin]]
+name = "AuraRestore"
+path = "src/bin/aura_restore.rs"
+
+[[bin]]
+name = "AuraBuilder"
+path = "src/bin/aura_builder.rs"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

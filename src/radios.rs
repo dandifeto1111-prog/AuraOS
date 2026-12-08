@@ -871,6 +871,53 @@ fn query_windows_proxy() -> (bool, String) {
     (enabled, server)
 }
 
+/// Enumerates friendly names of active (`OperStatus == Up`) Ethernet/Wi-Fi adapters in pure Rust.
+pub fn active_interface_names() -> Vec<String> {
+    let mut names = Vec::new();
+    unsafe {
+        let mut size = 32768u32;
+        let mut buf = vec![0u8; size as usize];
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+        let mut ret = GetAdaptersAddresses(
+            0,
+            flags,
+            None,
+            Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+            &mut size,
+        );
+        if ret == 111 && size > 0 {
+            buf.resize(size as usize, 0);
+            ret = GetAdaptersAddresses(
+                0,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size,
+            );
+        }
+        if ret != 0 {
+            return names;
+        }
+        let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !ptr.is_null() {
+            let a = &*ptr;
+            if a.OperStatus == IfOperStatusUp && (a.IfType == 6 || a.IfType == 71) {
+                if let Ok(friendly) = a.FriendlyName.to_string() {
+                    let clean: String = friendly
+                        .chars()
+                        .filter(|c| !matches!(c, '"' | '&' | '|' | '<' | '>' | '^'))
+                        .collect();
+                    if !clean.is_empty() && !names.iter().any(|n: &String| n.eq_ignore_ascii_case(&clean)) {
+                        names.push(clean);
+                    }
+                }
+            }
+            ptr = a.Next;
+        }
+    }
+    names
+}
+
 pub fn query_network_details() -> NetworkDetails {
     let mut det = NetworkDetails::default();
     let (pe, ps) = query_windows_proxy();

@@ -1,5 +1,24 @@
 # Historial de Versiones — AuraOS
 
+## v6.2.0 (2026-12-08)
+- **Suite Completa 100% Pure Rust empaquetada de fábrica (cero PowerShell / C#):**
+  - Nuevo instalador/actualizador nativo **`AuraSetup`** (`AuraShell-Setup.exe`), empaquetador **`AuraBuilder`** (`src/bin/aura_builder.rs`) y restaurador **`AuraRestore`**, eliminando todos los scripts `.ps1` y C#.
+  - **Paquete completo incluido en Release (`~71 MB`):** integra el nuevo **`AuraFiles`** en GPUI (`55 MB`, con analizador de disco integrado y menús nativos), **`AuraSpotify`** (Spotifast nativo en Rust), **`AuraMusic`** (YouTube Music nativo), **`AuraTube`**, **`AuraAPK`** (lanzador WSA Android), **`AuraLock`**, **`AuraShot Studio`** y **`AuraPlayer`**.
+  - **Actualización inteligente de módulos:** al actualizar desde versiones anteriores, `AuraSetup` incorpora automáticamente las nuevas apps de la suite y prioriza el payload integrado/adyacente sin pisar con fuentes antiguas.
+- **CleanShot-Class `AuraShot Studio` + Grabador de Pantalla DXGI NV12 sin Lag + Audio Sistema/Mic (`src/screen_recorder.rs`, `src/bin/aura_shot.rs`):**
+  - Captura por GPU con **DXGI Desktop Duplication (`IDXGIOutputDuplication`)** + codificación hardware **H.264 High Profile (`MFVideoFormat_NV12` + `IMFDXGIDeviceManager`)** con duración real variable por fotograma (`1.0x`, sin cámara lenta ni caídas de FPS en juegos).
+  - Audio dual **WASAPI Loopback (sistema) + Micrófono** en AAC-LC 192 kbps con soporte 16/24/32-bit y float + remuestreo automático a 48 kHz.
+  - **Modo Juegos en Pantalla Completa:** detección mejorada (ignora overlays propios y recorre hasta 64 ventanas Z-order) para nunca mostrar barras sobre juegos, más notificación **toast sutil no intrusiva** click-through y sin robo de foco.
+  - Opciones completas persistidas en **`AuraSettings → Personalización`** y en **`AuraShot`**: Calidad (`Estándar` / `Alta` / `Studio`), FPS (`30`/`60`), Resolución (`Nativa`/`1080p`/`720p`), Audio sistema, Micrófono, Cursor, Clics y atajos directos personalizables (`F9` / `F10`).
+- **`AuraPlayer` nativo con Windows Media Foundation (`src/bin/aura_player.rs`):**
+  - Reproducción hardware DXVA (`IMFSourceReader`), probing nativo de duración/FPS/códecs (`MF_PD_DURATION`), audio PCM sincronizado por `waveOut`, búsqueda instantánea (`SetCurrentPosition`) y timeline interactivo funcional con vista previa al pasar/arrastrar (sin requerir `ffmpeg.exe` externo).
+- **Bloom Dynamic Island / Dock Smart + Barra Clásica fija de AuraOS:**
+  - Barra Bloom inteligente que aparece automáticamente en el escritorio y se oculta al abrir aplicaciones; barra tradicional de AuraOS fija reservando área de trabajo para que ninguna ventana la tape.
+  - Arranque instantáneo nativo, reemplazo opcional de pantalla de bloqueo con **`AuraLock` HD** (fondos escalados de alta calidad) y animaciones pulidas en toda la suite.
+
+## v6.1.0 (2026-12-04)
+- **Bloom Dynamic Island, Dock adaptativo con auto-hide, `AuraNotify` y `AuraAPK` nativo WSA.**
+
 ## v5.6.0 (2026-11-26)
 - **Colección Completa de Fondos GPU Nativos de React Bits en Rust + D3D11 HLSL (`src/holo_mosaic.rs`, `src/holo_mosaic_gpu.rs`, `src/reactbits_shaders.rs`, `src/reactbits_gpu.rs`):**
   - **Port 1:1 exacto de `<HoloMosaic />` (React Bits) en Direct3D 11 HLSL 5.0:** azulejos metálicos biselados con difracción espectral holográfica, física de resortes idéntica para foco errante y seguimiento del cursor, inclinación interactiva de losetas bajo el puntero, intro radial de volteo 3D (`2.4 s`), **hasta 6 ondas simultáneas de volteo 3D al hacer clic en el escritorio**, micro-glitter arcoíris, brillo especular metálico, grano de cine y **filtros en tiempo real (`Normal`, `Dither Bayer`, `ASCII Matrix`)** con 5 presets (*Obsidian*, *Prism*, *Warm*, *Cool*, *Pearl*).
