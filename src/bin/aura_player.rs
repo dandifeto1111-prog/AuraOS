@@ -18,8 +18,8 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{GUID, Interface, PCWSTR, PROPVARIANT};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -32,7 +32,7 @@ use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFDXGIDeviceManager, IMFSourceReader, MFCreateAttributes,
     MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio,
     MFMediaType_Video, MFAudioFormat_AAC, MFAudioFormat_FLAC, MFAudioFormat_MP3, MFAudioFormat_PCM,
-    MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_MJPG,
+    MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_MJPG,
     MFVideoFormat_RGB32, MFVideoFormat_WMV3, MFSTARTUP_NOSOCKET, MF_LOW_LATENCY,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
@@ -93,8 +93,15 @@ struct WaveHdr {
     reserved: usize,
 }
 
+#[repr(C)]
+struct MmTime {
+    w_type: u32,
+    u: [u32; 2],
+}
+
 const WHDR_DONE: u32 = 0x00000001;
 const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
+const TIME_BYTES: u32 = 0x0004;
 
 #[link(name = "winmm")]
 extern "system" {
@@ -114,6 +121,27 @@ extern "system" {
     fn waveOutReset(hwo: *mut c_void) -> u32;
     fn waveOutClose(hwo: *mut c_void) -> u32;
     fn waveOutSetVolume(hwo: *mut c_void, dw_volume: u32) -> u32;
+    fn waveOutGetPosition(hwo: *mut c_void, pmmt: *mut MmTime, cbmmt: u32) -> u32;
+    fn timeBeginPeriod(uperiod: u32) -> u32;
+    fn timeEndPeriod(uperiod: u32) -> u32;
+}
+
+struct HighResTimerGuard(bool);
+
+impl HighResTimerGuard {
+    fn acquire_1ms() -> Self {
+        Self(unsafe { timeBeginPeriod(1) } == 0)
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
 }
 
 // ==================== MEDIA PROBE & STREAMING ENGINE ====================
@@ -133,16 +161,20 @@ struct MediaInfo {
 }
 
 struct MfComGuard {
-    mf_ok: bool,
     co_owned: bool,
+}
+
+fn ensure_mf_initialized() -> bool {
+    static MF_INIT: OnceLock<bool> = OnceLock::new();
+    *MF_INIT.get_or_init(|| unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok() })
 }
 
 impl MfComGuard {
     fn init() -> Option<Self> {
         unsafe {
             let co_owned = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok() {
-                Some(Self { mf_ok: true, co_owned })
+            if ensure_mf_initialized() {
+                Some(Self { co_owned })
             } else {
                 if co_owned {
                     CoUninitialize();
@@ -156,9 +188,6 @@ impl MfComGuard {
 impl Drop for MfComGuard {
     fn drop(&mut self) {
         unsafe {
-            if self.mf_ok {
-                let _ = MFShutdown();
-            }
             if self.co_owned {
                 CoUninitialize();
             }
@@ -332,6 +361,7 @@ struct PlaybackSession {
     muted: Arc<AtomicBool>,
     children: Arc<Mutex<Vec<Child>>>,
     frame: Arc<Mutex<SharedFrame>>,
+    master_clock_100ns: Arc<AtomicI64>,
     base_sec: f64,
     speed: f64,
     started_at: Instant,
@@ -340,6 +370,11 @@ struct PlaybackSession {
 
 impl PlaybackSession {
     fn current_time(&self, duration: f64) -> f64 {
+        let aud = self.master_clock_100ns.load(Ordering::Acquire);
+        if aud != i64::MIN {
+            let t = aud as f64 / 10_000_000.0;
+            return if duration > 0.0 { t.clamp(0.0, duration) } else { t.max(0.0) };
+        }
         let elapsed = if self.paused.load(Ordering::Relaxed) {
             self.accum_sec
         } else {
@@ -471,6 +506,7 @@ fn probe_media(path: &Path) -> MediaInfo {
     info
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pump_pcm_to_waveout<F>(
     mut read_chunk: F,
     stop: &AtomicBool,
@@ -479,6 +515,7 @@ fn pump_pcm_to_waveout<F>(
     muted: &AtomicBool,
     frame: &Mutex<SharedFrame>,
     audio_only: bool,
+    audio_clock: Option<(&AtomicI64, &AtomicI64, f64)>,
 ) where
     F: FnMut(&mut [u8]) -> usize,
 {
@@ -498,7 +535,7 @@ fn pump_pcm_to_waveout<F>(
         return;
     }
 
-    const SLOTS: usize = 5;
+    const SLOTS: usize = 4;
     const CHUNK: usize = 4096;
     let mut bufs: Vec<Vec<u8>> = (0..SLOTS).map(|_| vec![0u8; CHUNK]).collect();
     let mut hdrs: Vec<WaveHdr> = (0..SLOTS)
@@ -517,6 +554,35 @@ fn pump_pcm_to_waveout<F>(
     let mut slot = 0usize;
     let mut was_paused = false;
     let mut last_vol_word = u32::MAX;
+    let mut prev_pos_lo = 0u32;
+    let mut high_pos_bytes = 0u64;
+
+    let update_master_clock = |prev_lo: &mut u32, high_b: &mut u64| {
+        if let Some((master_atom, first_ts_atom, spd)) = audio_clock {
+            let first_ts = first_ts_atom.load(Ordering::Acquire);
+            if first_ts != i64::MIN {
+                let mut mmt = MmTime {
+                    w_type: TIME_BYTES,
+                    u: [0; 2],
+                };
+                let res = unsafe {
+                    waveOutGetPosition(hwo, &mut mmt, std::mem::size_of::<MmTime>() as u32)
+                };
+                if res == 0 && mmt.w_type == TIME_BYTES {
+                    let lo = mmt.u[0];
+                    if lo < *prev_lo {
+                        *high_b = high_b.saturating_add(1u64 << 32);
+                    }
+                    *prev_lo = lo;
+                    let played_bytes = *high_b + lo as u64;
+                    let played_100ns =
+                        ((played_bytes as f64 / (PCM_RATE as f64 * 4.0)) * spd * 10_000_000.0)
+                            .round() as i64;
+                    master_atom.store(first_ts.saturating_add(played_100ns), Ordering::Release);
+                }
+            }
+        }
+    };
 
     if paused.load(Ordering::Relaxed) {
         unsafe {
@@ -550,7 +616,7 @@ fn pump_pcm_to_waveout<F>(
             was_paused = is_p;
         }
         if is_p {
-            std::thread::sleep(Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(8));
             continue;
         }
 
@@ -558,11 +624,14 @@ fn pump_pcm_to_waveout<F>(
             if paused.load(Ordering::Relaxed) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(4));
+            update_master_clock(&mut prev_pos_lo, &mut high_pos_bytes);
+            std::thread::sleep(Duration::from_millis(3));
         }
         if stop.load(Ordering::Relaxed) || paused.load(Ordering::Relaxed) {
             continue;
         }
+
+        update_master_clock(&mut prev_pos_lo, &mut high_pos_bytes);
 
         if prepared[slot] {
             unsafe {
@@ -626,6 +695,7 @@ fn pump_pcm_to_waveout<F>(
             prepared[slot] = true;
             waveOutWrite(hwo, &mut hdrs[slot], std::mem::size_of::<WaveHdr>() as u32);
         }
+        update_master_clock(&mut prev_pos_lo, &mut high_pos_bytes);
         slot = (slot + 1) % SLOTS;
     }
 
@@ -739,6 +809,7 @@ fn spawn_mf_playback_session(
     let vol_atom = Arc::new(AtomicU32::new(vol_pct));
     let mute_atom = Arc::new(AtomicBool::new(muted));
     let children: Arc<Mutex<Vec<Child>>> = Arc::new(Mutex::new(Vec::new()));
+    let master_clock_100ns = Arc::new(AtomicI64::new(i64::MIN));
     let frame = Arc::new(Mutex::new(SharedFrame {
         w: info.dec_w,
         h: info.dec_h,
@@ -753,6 +824,8 @@ fn spawn_mf_playback_session(
         let stop_v = stop.clone();
         let pause_v = paused.clone();
         let fr_v = frame.clone();
+        let mc_v = master_clock_100ns.clone();
+        let has_aud = info.has_audio;
         let tw = info.dec_w;
         let th = info.dec_h;
         let spd = speed.clamp(0.25, 4.0);
@@ -778,7 +851,7 @@ fn spawn_mf_playback_session(
                     if pause_v.load(Ordering::Relaxed) {
                         let pause_t0 = Instant::now();
                         while pause_v.load(Ordering::Relaxed) && !stop_v.load(Ordering::Relaxed) {
-                            std::thread::sleep(Duration::from_millis(12));
+                            std::thread::sleep(Duration::from_millis(8));
                         }
                         anchor_wall += pause_t0.elapsed();
                         if stop_v.load(Ordering::Relaxed) {
@@ -809,30 +882,55 @@ fn spawn_mf_playback_session(
 
                     let near_seek = ts_100ns + 350_000 >= seek_100ns || anchor_ts_100ns.is_some();
                     if near_seek {
-                        let base_ts = *anchor_ts_100ns.get_or_insert_with(|| {
-                            anchor_wall = Instant::now();
-                            ts_100ns
-                        });
-                        let media_rel_sec =
-                            ((ts_100ns - base_ts).max(0) as f64) / 10_000_000.0 / spd;
-                        let target_wall = anchor_wall + Duration::from_secs_f64(media_rel_sec);
-                        let now = Instant::now();
-                        if target_wall > now {
-                            while target_wall.saturating_duration_since(Instant::now())
-                                > Duration::from_millis(15)
-                                && !stop_v.load(Ordering::Relaxed)
-                                && !pause_v.load(Ordering::Relaxed)
-                            {
-                                std::thread::sleep(Duration::from_millis(10));
+                        let aud_clk = if has_aud {
+                            mc_v.load(Ordering::Acquire)
+                        } else {
+                            i64::MIN
+                        };
+                        if aud_clk != i64::MIN {
+                            let mut diff = ts_100ns - aud_clk;
+                            if diff < -800_000 {
+                                // Drop stale video frame to lock back onto hardware waveOut clock
+                                continue;
                             }
-                            if !stop_v.load(Ordering::Relaxed) && !pause_v.load(Ordering::Relaxed) {
-                                let final_wait = target_wall.saturating_duration_since(Instant::now());
-                                if !final_wait.is_zero() {
-                                    std::thread::sleep(final_wait);
+                            while diff > 25_000 && !stop_v.load(Ordering::Relaxed) {
+                                if pause_v.load(Ordering::Relaxed) {
+                                    break;
                                 }
+                                let wait_ms = (((diff as f64) / 10_000.0 / spd) - 1.5).clamp(1.0, 6.0) as u64;
+                                std::thread::sleep(Duration::from_millis(wait_ms));
+                                let latest = mc_v.load(Ordering::Acquire);
+                                if latest == i64::MIN {
+                                    break;
+                                }
+                                diff = ts_100ns - latest;
                             }
-                        } else if now - target_wall > Duration::from_millis(140) {
-                            continue;
+                        } else {
+                            let base_ts = *anchor_ts_100ns.get_or_insert_with(|| {
+                                anchor_wall = Instant::now();
+                                ts_100ns
+                            });
+                            let media_rel_sec =
+                                ((ts_100ns - base_ts).max(0) as f64) / 10_000_000.0 / spd;
+                            let target_wall = anchor_wall + Duration::from_secs_f64(media_rel_sec);
+                            let now = Instant::now();
+                            if target_wall > now {
+                                while target_wall.saturating_duration_since(Instant::now())
+                                    > Duration::from_millis(4)
+                                    && !stop_v.load(Ordering::Relaxed)
+                                    && !pause_v.load(Ordering::Relaxed)
+                                {
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                                if !stop_v.load(Ordering::Relaxed) && !pause_v.load(Ordering::Relaxed) {
+                                    let final_wait = target_wall.saturating_duration_since(Instant::now());
+                                    if !final_wait.is_zero() {
+                                        std::thread::sleep(final_wait);
+                                    }
+                                }
+                            } else if now - target_wall > Duration::from_millis(120) {
+                                continue;
+                            }
                         }
                     }
 
@@ -865,6 +963,7 @@ fn spawn_mf_playback_session(
         let vol_a = vol_atom.clone();
         let mute_a = mute_atom.clone();
         let fr_a = frame.clone();
+        let mc_a = master_clock_100ns.clone();
         let spd_a = speed.clamp(0.5, 2.0);
         let audio_only = !info.has_video;
 
@@ -907,6 +1006,7 @@ fn spawn_mf_playback_session(
                 let mut reached_seek = seek_100ns <= 500_000;
                 let mut eof_flag = false;
                 let mut speed_pos: f64 = 0.0;
+                let first_ts_atom = AtomicI64::new(i64::MIN);
 
                 let read_chunk = |out: &mut [u8]| -> usize {
                     while pcm_q.len() < out.len() && !eof_flag && !stop_a.load(Ordering::Relaxed) {
@@ -942,6 +1042,9 @@ fn spawn_mf_playback_session(
                                     && !ptr.is_null()
                                 {
                                     let raw = std::slice::from_raw_parts(ptr, cur_len as usize);
+                                    if !raw.is_empty() && first_ts_atom.load(Ordering::Relaxed) == i64::MIN {
+                                        first_ts_atom.store(ts_100ns, Ordering::Release);
+                                    }
                                     if (spd_a - 1.0).abs() <= 0.02 {
                                         pcm_q.extend(raw.iter().copied());
                                     } else {
@@ -967,7 +1070,16 @@ fn spawn_mf_playback_session(
                     take
                 };
 
-                pump_pcm_to_waveout(read_chunk, &stop_a, &pause_a, &vol_a, &mute_a, &fr_a, audio_only);
+                pump_pcm_to_waveout(
+                    read_chunk,
+                    &stop_a,
+                    &pause_a,
+                    &vol_a,
+                    &mute_a,
+                    &fr_a,
+                    audio_only,
+                    Some((mc_a.as_ref(), &first_ts_atom, spd_a)),
+                );
             })
             .ok();
     }
@@ -979,6 +1091,7 @@ fn spawn_mf_playback_session(
         muted: mute_atom,
         children,
         frame,
+        master_clock_100ns,
         base_sec: start_sec,
         speed,
         started_at: Instant::now(),
@@ -1145,7 +1258,16 @@ fn spawn_playback_session(
                 }
                 read_total
             };
-            pump_pcm_to_waveout(read_chunk, &stop_a, &pause_a, &vol_a, &mute_a, &fr_a, audio_only);
+            pump_pcm_to_waveout(
+                read_chunk,
+                &stop_a,
+                &pause_a,
+                &vol_a,
+                &mute_a,
+                &fr_a,
+                audio_only,
+                None,
+            );
         });
     }
 
@@ -1156,6 +1278,7 @@ fn spawn_playback_session(
         muted: mute_atom,
         children,
         frame,
+        master_clock_100ns: Arc::new(AtomicI64::new(i64::MIN)),
         base_sec: start_sec,
         speed,
         started_at: Instant::now(),
@@ -1181,6 +1304,7 @@ enum PlayerAct {
     PrevMedia,
     NextMedia,
     SetLiveWallpaper,
+    ShareAura,
 }
 
 #[derive(Clone)]
@@ -1203,6 +1327,7 @@ struct PlayerRuntime {
     info: MediaInfo,
     session: Option<PlaybackSession>,
     last_frame_seq: u64,
+    cached_frame: Option<(u32, u32, Vec<u8>)>,
 
     paused: bool,
     vol_pct: u32,
@@ -1288,6 +1413,7 @@ fn main() {
         return;
     }
 
+    let _timer_guard = HighResTimerGuard::acquire_1ms();
     let initial_file = args.get(1).map(PathBuf::from).filter(|p| p.exists());
 
     let gpu = match GpuEngine::new() {
@@ -1350,6 +1476,7 @@ fn main() {
         info: MediaInfo::default(),
         session: None,
         last_frame_seq: 0,
+        cached_frame: None,
         paused: false,
         vol_pct: 85,
         muted: false,
@@ -1373,7 +1500,7 @@ fn main() {
 
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
-        SetTimer(hwnd, TIMER_FRAME, 16, None);
+        SetTimer(hwnd, TIMER_FRAME, 8, None);
     }
 
     PLAYER_RT.with(|c| *c.borrow_mut() = Some(rt));
@@ -1561,6 +1688,7 @@ impl PlayerRuntime {
         self.info = probe_media(&p);
         self.paused = false;
         self.last_frame_seq = 0;
+        self.cached_frame = None;
         self.session = spawn_playback_session(
             &p,
             &self.info,
@@ -1587,6 +1715,8 @@ impl PlayerRuntime {
         };
         let was_paused = self.paused;
         self.stop_session();
+        self.last_frame_seq = 0;
+        self.cached_frame = None;
         self.session = spawn_playback_session(
             &p,
             &self.info,
@@ -1699,6 +1829,14 @@ impl PlayerRuntime {
                     }
                 }
             }
+            PlayerAct::ShareAura => {
+                if let Some(p) = self.playlist.get(self.cur_idx) {
+                    match aura_os::aura_share::enqueue_share_request(&[p.clone()], None, "AuraPlayer") {
+                        Ok(()) => self.toast = Some(("Compartiendo con AuraShare — elige tu dispositivo".into(), Instant::now())),
+                        Err(e) => self.toast = Some((e, Instant::now())),
+                    }
+                }
+            }
         }
         self.redraw();
     }
@@ -1711,7 +1849,6 @@ impl PlayerRuntime {
         if let Some(s) = &self.session {
             if let Ok(f) = s.frame.lock() {
                 if f.seq != self.last_frame_seq {
-                    self.last_frame_seq = f.seq;
                     need_redraw = true;
                 }
                 if f.eof {
@@ -1750,13 +1887,19 @@ impl PlayerRuntime {
 
         let live_sec = self.session.as_ref().map(|s| s.current_time(self.info.duration)).unwrap_or(0.0);
         let cur_sec = self.scrub_preview_sec.unwrap_or(live_sec);
-        let mut frame_copy: Option<(u32, u32, Vec<u8>)> = None;
         let mut bars = [0.08f32; 28];
         if let Some(s) = &self.session {
             if let Ok(f) = s.frame.lock() {
                 bars = f.audio_bars;
-                if !f.bgra.is_empty() && f.w > 0 && f.h > 0 {
-                    frame_copy = Some((f.w, f.h, f.bgra.clone()));
+                if f.seq != self.last_frame_seq && !f.bgra.is_empty() && f.w > 0 && f.h > 0 {
+                    let slot = self.cached_frame.get_or_insert_with(|| (f.w, f.h, Vec::new()));
+                    slot.0 = f.w;
+                    slot.1 = f.h;
+                    if slot.2.len() != f.bgra.len() {
+                        slot.2.resize(f.bgra.len(), 0);
+                    }
+                    slot.2.copy_from_slice(&f.bgra);
+                    self.last_frame_seq = f.seq;
                 }
             }
         }
@@ -1767,6 +1910,7 @@ impl PlayerRuntime {
         let pl = &self.playlist;
         let idx = self.cur_idx;
         let info = &self.info;
+        let cached = self.cached_frame.as_ref();
         let paused = self.paused;
         let vol = self.vol_pct;
         let muted = self.muted;
@@ -1779,7 +1923,7 @@ impl PlayerRuntime {
         let hits = &mut self.hits;
 
         self.surf.draw(&mut self.gpu, |ctx| {
-            let fref = frame_copy.as_ref().map(|(fw, fh, buf)| (*fw, *fh, buf.as_slice()));
+            let fref = cached.map(|(fw, fh, buf)| (*fw, *fh, buf.as_slice()));
             render_player_ui(
                 ctx, w, h, maxd, pl, idx, info, fref, &bars, cur_sec, hov_seek, paused, vol, muted, spd, lp,
                 hov, toast_txt, phase, hits,
@@ -1854,13 +1998,21 @@ fn render_player_ui(
     );
     ctx.draw_text(&title, Rect::new(104.0, 11.0, (w * 0.42).max(200.0), 22.0), TextStyle::Body12Semi, theme::TEXT_PRIMARY);
 
-    // Right Header Pills: Media Spec + Set Wallpaper + Open
+    // Right Header Pills: Media Spec + Set Wallpaper + Share + Open
     let mut rx = w - 14.0;
     rx -= 76.0;
     let open_r = Rect::new(rx, 8.0, 76.0, 28.0);
     ctx.fill_card(open_r, 9.0, if hovered_id == Some("pl_open") { theme::ELEVATED_HOVER } else { theme::ELEVATED }, theme::BORDER);
     ctx.draw_text_center("Abrir...", open_r, TextStyle::Body11Med, theme::TEXT_PRIMARY);
     hits.push(Hit { id: "pl_open".into(), rect: open_r, act: PlayerAct::OpenDialog });
+
+    if !playlist.is_empty() {
+        rx -= 86.0;
+        let sh_r = Rect::new(rx, 8.0, 80.0, 28.0);
+        ctx.fill_card(sh_r, 9.0, if hovered_id == Some("pl_share") { theme::ELEVATED_HOVER } else { theme::ELEVATED }, theme::BORDER);
+        ctx.draw_text_center("Compartir", sh_r, TextStyle::Body11Med, theme::TEXT_PRIMARY);
+        hits.push(Hit { id: "pl_share".into(), rect: sh_r, act: PlayerAct::ShareAura });
+    }
 
     if info.has_video && !playlist.is_empty() {
         rx -= 118.0;

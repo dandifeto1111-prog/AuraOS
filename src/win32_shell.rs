@@ -168,10 +168,25 @@ pub fn send_to_desktop_bottom(hwnd: HWND) {
 
 pub fn bring_to_front(hwnd: HWND) {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, BringWindowToTop, IsHungAppWindow, ASFW_ANY,
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, VK_MENU,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, GetWindowLongW, IsHungAppWindow, IsWindow,
+        ASFW_ANY, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, WS_EX_TOPMOST,
+    };
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SwitchToThisWindow(hwnd: HWND, f_alt_tab: i32);
+    }
+
+    if hwnd.is_invalid() || !unsafe { IsWindow(hwnd).as_bool() } {
+        return;
+    }
+
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -179,25 +194,102 @@ pub fn bring_to_front(hwnd: HWND) {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let _ = AllowSetForegroundWindow(ASFW_ANY);
+        SwitchToThisWindow(hwnd, 1);
         let _ = BringWindowToTop(hwnd);
-        if SetForegroundWindow(hwnd).as_bool() {
+        if GetForegroundWindow() == hwnd {
             let _ = SetFocus(hwnd);
             return;
         }
-        // Fallback ONLY if foreground window is NOT hung (prevents cross-monitor / hung-app input queue deadlock!)
-        let fg = GetForegroundWindow();
-        if !fg.is_invalid() && !IsHungAppWindow(fg).as_bool() {
-            let fg_tid = GetWindowThreadProcessId(fg, None);
-            let cur_tid = GetCurrentThreadId();
-            let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
             let _ = SetFocus(hwnd);
-            if attached {
-                let _ = AttachThreadInput(cur_tid, fg_tid, false);
-            }
+            return;
+        }
+
+        // Attach to foreground and target thread input queues when responsive so Windows grants activation
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.is_invalid() && !IsHungAppWindow(fg).as_bool() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let target_tid = if !IsHungAppWindow(hwnd).as_bool() {
+            GetWindowThreadProcessId(hwnd, None)
+        } else {
+            0
+        };
+
+        let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+
+        if attached_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+        if GetForegroundWindow() == hwnd {
+            return;
+        }
+
+        // Defeat Windows ForegroundLockTimeout using an extended Alt key press+release tagged 'AURA'
+        let alt_inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_EXTENDEDKEY,
+                        time: 0,
+                        dwExtraInfo: 0x4155_5241,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0x4155_5241,
+                    },
+                },
+            },
+        ];
+        let _ = SendInput(&alt_inputs, std::mem::size_of::<INPUT>() as i32);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() == hwnd {
+            return;
+        }
+
+        // Final momentary topmost nudge when target is normal non-topmost and still stuck behind another window
+        let was_topmost = (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0;
+        if !was_topmost {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            let _ = SetForegroundWindow(hwnd);
         }
     }
+}
+
+/// Unconditionally restores and focuses `hwnd_raw` to the foreground without minimizing if already active.
+pub fn focus_window_foreground(hwnd_raw: isize) {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if hwnd_raw == 0 || hwnd.is_invalid() {
+        return;
+    }
+    bring_to_front(hwnd);
 }
 
 pub fn toggle_or_focus_window(hwnd_raw: isize) {
@@ -207,13 +299,11 @@ pub fn toggle_or_focus_window(hwnd_raw: isize) {
     }
     unsafe {
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
+            bring_to_front(hwnd);
         } else if GetForegroundWindow() == hwnd {
             let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE);
         } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
+            bring_to_front(hwnd);
         }
     }
 }
@@ -456,6 +546,13 @@ fn clean_aura_registry_complete() {
         }
         let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(to_wide(r"Software\Classes\Directory\shell").as_ptr()));
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(to_wide(r"Software\Classes\Directory\Background\shell\open_aurafiles").as_ptr()));
+        for share_key in [
+            r"Software\Classes\*\shell\AuraShare",
+            r"Software\Classes\Directory\shell\AuraShare",
+            r"Software\Classes\Directory\Background\shell\AuraShare",
+        ] {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(to_wide(share_key).as_ptr()));
+        }
 
         for prog in ["AuraOS.PDF", "AuraOS.Photos", "AuraOS.Player", "AuraOS.Notes", "AuraOS.Beats"] {
             let k = format!(r"Software\Classes\{}", prog);
@@ -794,6 +891,7 @@ pub fn is_desktop_or_shell_window(hwnd: HWND) -> bool {
                         | "AuraNotify"
                         | "AuraCalendar"
                         | "AuraClipboard"
+                        | "AuraShare"
                         | "AuraDockMenu"
                         | "AuraModeWheel"
                         | "AuraOSD"

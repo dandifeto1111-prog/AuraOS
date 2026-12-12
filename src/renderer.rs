@@ -1663,7 +1663,7 @@ impl<'a> DrawCtx<'a> {
         }
     }
 
-    fn draw_arc_segment(&self, cx: f32, cy: f32, r: f32, thickness: f32, start_deg: f32, sweep_deg: f32, color: D2D1_COLOR_F) {
+    pub fn draw_arc_segment(&self, cx: f32, cy: f32, r: f32, thickness: f32, start_deg: f32, sweep_deg: f32, color: D2D1_COLOR_F) {
         unsafe {
             let Ok(geo) = self.gpu.d2d_factory.CreatePathGeometry() else { return };
             let Ok(sink) = geo.Open() else { return };

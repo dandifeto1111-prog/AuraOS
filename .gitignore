@@ -29,6 +29,7 @@
 /*.ico
 /*_256.png
 *.ps1
+!scripts/aura_spotifast_autoupdate.ps1
 *.tmp
 .DS_Store
 Thumbs.db

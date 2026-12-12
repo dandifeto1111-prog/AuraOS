@@ -77,6 +77,7 @@ impl TelemetryWorker {
                 tray_apps: system::scan_background_tray_apps(),
             });
 
+            let low_spec = crate::models::detect_modest_hardware();
             let mut last_fast = Instant::now();
             let mut last_net = Instant::now();
             let mut last_cc = Instant::now();
@@ -88,7 +89,9 @@ impl TelemetryWorker {
                 let wait_ms = if cc_is_open {
                     1500
                 } else if media_active {
-                    2500
+                    if low_spec { 5000 } else { 2500 }
+                } else if low_spec {
+                    8000
                 } else {
                     4000
                 };
@@ -149,7 +152,9 @@ impl TelemetryWorker {
                 let fast_interval_ms = if cc_is_open {
                     1800
                 } else if media_active {
-                    2500
+                    if low_spec { 5000 } else { 2500 }
+                } else if low_spec {
+                    8000
                 } else {
                     5000
                 };
@@ -168,8 +173,8 @@ impl TelemetryWorker {
                     last_fast = Instant::now();
                 }
 
-                // Network radio WinRT check: 30s idle (refreshed instantly when opening Control Center!)
-                if last_net.elapsed() >= Duration::from_secs(30) {
+                // Network radio WinRT check: 30s idle (60s on modest PCs/laptops)
+                if last_net.elapsed() >= Duration::from_secs(if low_spec { 60 } else { 30 }) {
                     let _ = upd_tx.send(TelemetryUpdate::Network(radios::query_radio_states()));
                     last_net = Instant::now();
                 }

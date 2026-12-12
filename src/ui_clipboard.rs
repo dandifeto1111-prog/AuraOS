@@ -95,20 +95,25 @@ pub fn render_clipboard(ctx: &mut DrawCtx<'_>, state: &AppState, hits: &mut Vec<
                 .filter(|l| !l.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ↵ ");
-            let preview = if one_line.chars().count() > 46 {
-                let s: String = one_line.chars().take(46).collect();
+            let preview = if one_line.chars().count() > 38 {
+                let s: String = one_line.chars().take(38).collect();
                 format!("{}…", s)
             } else {
                 one_line
             };
 
-            ctx.draw_text(&preview, Rect::new(row.x + 12.0, row.y + 6.0, row.w - 88.0, 18.0), TextStyle::Body11Med, theme::TEXT_PRIMARY);
+            ctx.draw_text(&preview, Rect::new(row.x + 12.0, row.y + 6.0, row.w - 118.0, 18.0), TextStyle::Body11Med, theme::TEXT_PRIMARY);
             ctx.draw_text(
                 &format!("{} caracteres · Clic para pegar", item.chars_len),
-                Rect::new(row.x + 12.0, row.y + 24.0, row.w - 88.0, 15.0),
+                Rect::new(row.x + 12.0, row.y + 24.0, row.w - 118.0, 15.0),
                 TextStyle::Small9Reg,
                 theme::TEXT_TERTIARY,
             );
+
+            let sh_id = format!("clip_share_{}", idx);
+            let sh_r = Rect::new(row.x + row.w - 92.0, row.y + 9.0, 26.0, 28.0);
+            ctx.fill_rrect(sh_r, 7.0, if state.hovered_id.as_deref() == Some(sh_id.as_str()) { theme::VIOLET_TINT } else { theme::ELEVATED });
+            ctx.draw_vector_icon(VectorIcon::External, sh_r.x + 13.0, sh_r.y + 14.0, 11.0, theme::VIOLET_LIGHT);
 
             let pin_r = Rect::new(row.x + row.w - 62.0, row.y + 9.0, 26.0, 28.0);
             ctx.fill_rrect(pin_r, 7.0, if item.pinned { theme::rgba(245, 183, 49, 0.22) } else { theme::ELEVATED });
@@ -118,8 +123,9 @@ pub fn render_clipboard(ctx: &mut DrawCtx<'_>, state: &AppState, hits: &mut Vec<
             ctx.fill_rrect(del_r, 7.0, theme::ELEVATED);
             ctx.draw_text_center("×", del_r, TextStyle::Body11Med, theme::CORAL);
 
-            // Push main row first, then pin & delete on top so `rev()` hit-test hits pin/delete cleanly!
+            // Push main row first, then action buttons on top so `rev()` hit-test hits them cleanly!
             hits.push(HitRegion { id, rect: row, action: Action::PasteClip(idx), right_action: None, tooltip: None, slider: None });
+            hits.push(HitRegion { id: sh_id, rect: sh_r, action: Action::ShareClipItem(idx), right_action: None, tooltip: Some("Compartir con AuraShare".into()), slider: None });
             hits.push(HitRegion { id: format!("clip_pin_{}", idx), rect: pin_r, action: Action::PinClip(idx), right_action: None, tooltip: None, slider: None });
             hits.push(HitRegion { id: format!("clip_del_{}", idx), rect: del_r, action: Action::DeleteClip(idx), right_action: None, tooltip: None, slider: None });
 

@@ -40,6 +40,14 @@ fn default_rec_format() -> String {
     "mp4".to_string()
 }
 
+fn default_share_alias() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "AuraOS".to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellSettings {
@@ -149,6 +157,19 @@ pub struct ShellSettings {
     pub rec_clicks: bool,
     #[serde(default = "default_true")]
     pub rec_subtle_game_toast: bool,
+    // AuraShare (LocalSend v2.1 + Google Quick Share LAN/mDNS/BLE)
+    #[serde(default = "default_true")]
+    pub aura_share_enabled: bool,
+    #[serde(default = "default_true")]
+    pub aura_share_quickshare: bool,
+    #[serde(default = "default_share_alias")]
+    pub aura_share_alias: String,
+    #[serde(default)]
+    pub aura_share_save_dir: String,
+    #[serde(default = "default_false")]
+    pub aura_share_auto_accept: bool,
+    #[serde(default)]
+    pub aura_share_pin: String,
 }
 
 impl ShellSettings {
@@ -169,7 +190,7 @@ impl Default for ShellSettings {
             show_desktop_widgets: true,
             dock_position: "Left".to_string(),
             last_mode: ShellMode::PC,
-            style_windows_apps: true,
+            style_windows_apps: !low_spec,
             wallpaper_id: if low_spec {
                 "preset:matte_grid".to_string()
             } else {
@@ -225,7 +246,7 @@ impl Default for ShellSettings {
             bloom_theme_opacity: 0.86,
             bloom_theme_saturation: 0.50,
             bloom_theme_brightness: 0.14,
-            bloom_edge_shine: true,
+            bloom_edge_shine: !low_spec,
             bloom_corners_enabled: false,
             bloom_scale: 1.0,
             bloom_time_24h: false,
@@ -233,8 +254,8 @@ impl Default for ShellSettings {
             bloom_status_right: vec!["battery".to_string(), "cpu".to_string()],
             bloom_music_compact_notch: true,
             bloom_media_layout: "Classic".to_string(),
-            bloom_media_visualizer: true,
-            bloom_media_ambience: true,
+            bloom_media_visualizer: !low_spec,
+            bloom_media_ambience: !low_spec,
             bloom_calendar_monday_first: true,
             bloom_volume_hud: true,
             bloom_volume_edge_hover: true,
@@ -252,11 +273,29 @@ impl Default for ShellSettings {
             rec_cursor: true,
             rec_clicks: false,
             rec_subtle_game_toast: true,
+            aura_share_enabled: true,
+            aura_share_quickshare: true,
+            aura_share_alias: default_share_alias(),
+            aura_share_save_dir: String::new(),
+            aura_share_auto_accept: false,
+            aura_share_pin: String::new(),
         }
     }
 }
 
-/// Auto-detects modest hardware (<= 4 logical threads or <= 8 GB RAM) so fresh installs run buttery smooth!
+/// Returns `true` when running on a laptop/portable system with a battery present.
+pub fn detect_laptop_battery() -> bool {
+    unsafe {
+        use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut sps = SYSTEM_POWER_STATUS::default();
+        if GetSystemPowerStatus(&mut sps).is_ok() {
+            return sps.BatteryFlag != 128 && sps.BatteryFlag != 255;
+        }
+    }
+    false
+}
+
+/// Auto-detects modest hardware (<= 4 threads, <= 8.5 GB RAM, or modest laptops <= 6 threads / <= 12 GB RAM).
 pub fn detect_modest_hardware() -> bool {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -264,6 +303,7 @@ pub fn detect_modest_hardware() -> bool {
     if cores <= 4 {
         return true;
     }
+    let mut total_gb = 16.0_f64;
     unsafe {
         use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         let mut ms = MEMORYSTATUSEX {
@@ -271,13 +311,13 @@ pub fn detect_modest_hardware() -> bool {
             ..Default::default()
         };
         if GlobalMemoryStatusEx(&mut ms).is_ok() {
-            let total_gb = ms.ullTotalPhys as f64 / 1_073_741_824.0;
+            total_gb = ms.ullTotalPhys as f64 / 1_073_741_824.0;
             if total_gb <= 8.5 {
                 return true;
             }
         }
     }
-    false
+    detect_laptop_battery() && (cores <= 6 || total_gb <= 12.0)
 }
 
 #[link(name = "bcrypt")]
@@ -883,5 +923,16 @@ mod tests {
         let leg = hash_lock_pin_legacy("1234");
         assert!(verify_lock_pin("1234", &leg));
         assert!(!verify_lock_pin("9999", &leg));
+    }
+
+    #[test]
+    fn shell_settings_default_respects_modest_hardware_profile() {
+        let s = super::ShellSettings::default();
+        if s.performance_mode {
+            assert_eq!(s.wallpaper_id, "preset:matte_grid");
+            assert!(!s.bloom_media_visualizer);
+            assert!(!s.bloom_edge_shine);
+            assert!(!s.style_windows_apps);
+        }
     }
 }

@@ -1391,6 +1391,9 @@ impl SettingsRuntime {
                     }
                     "perf_mode" => self.settings.performance_mode = !self.settings.performance_mode,
                     "win_hotkeys" => self.settings.intercept_win_hotkeys = !self.settings.intercept_win_hotkeys,
+                    "aura_share_enabled" => self.settings.aura_share_enabled = !self.settings.aura_share_enabled,
+                    "aura_share_quickshare" => self.settings.aura_share_quickshare = !self.settings.aura_share_quickshare,
+                    "aura_share_auto_accept" => self.settings.aura_share_auto_accept = !self.settings.aura_share_auto_accept,
                     _ => {}
                 }
                 self.save_and_broadcast();
@@ -2529,6 +2532,46 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
                 ctx.draw_text_center(lbl, br, TextStyle::Small10Bold, theme::TEXT_PRIMARY);
                 hits.push(Hit { id: id.into(), rect: br, act, slider: None });
             }
+            y += 54.0;
+
+            // 7. AURASHARE (LOCALSEND v2.1 + GOOGLE QUICK SHARE LAN/mDNS/BLE)
+            ctx.draw_text("AURASHARE · TRANSFERENCIA CON ANDROID Y PC (LOCALSEND + QUICK SHARE)", Rect::new(cx, y, cw, 16.0), TextStyle::Small10Bold, theme::TEXT_TERTIARY);
+            y += 22.0;
+            draw_toggle_row(
+                ctx,
+                Rect::new(cx, y, cw, 50.0),
+                "net_sh_on",
+                "Servicio AuraShare en segundo plano",
+                "Servidor HTTPS LocalSend v2.1 (puerto 53317) + descubrimiento automático LAN",
+                s.settings.aura_share_enabled,
+                s.hovered,
+                SetAct::ToggleShellSetting("aura_share_enabled"),
+                hits,
+            );
+            y += 56.0;
+            draw_toggle_row(
+                ctx,
+                Rect::new(cx, y, cw, 50.0),
+                "net_sh_qs",
+                "Compatibilidad Google Quick Share (mDNS + BLE)",
+                "Anuncia AuraOS por _FC9F5ED42C8A._tcp y escucha balizas Nearby Share en Windows",
+                s.settings.aura_share_quickshare,
+                s.hovered,
+                SetAct::ToggleShellSetting("aura_share_quickshare"),
+                hits,
+            );
+            y += 56.0;
+            draw_toggle_row(
+                ctx,
+                Rect::new(cx, y, cw, 50.0),
+                "net_sh_auto",
+                "Aceptar archivos entrantes automáticamente",
+                "Guarda directamente en Descargas\\AuraShare sin confirmar cada envío",
+                s.settings.aura_share_auto_accept,
+                s.hovered,
+                SetAct::ToggleShellSetting("aura_share_auto_accept"),
+                hits,
+            );
         }
         Tab::Personalize => {
             // v6.1 Dual Shell Interface Selector: Native Bloom (Dynamic Island + Dock) vs Aura Classic!

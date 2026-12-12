@@ -145,6 +145,7 @@ enum PhotoAct {
     UndoMark,
     CopyClipboard,
     SaveCopyDialog,
+    ShareAura,
 }
 
 #[derive(Clone)]
@@ -170,6 +171,7 @@ struct PhotoRuntime {
     preview_w: u32,
     preview_h: u32,
     preview_dirty: bool,
+    edited: bool,
     asset_rev: u64,
     file_bytes: u64,
 
@@ -633,6 +635,7 @@ fn main() {
         preview_w: 0,
         preview_h: 0,
         preview_dirty: false,
+        edited: false,
         asset_rev: 0,
         file_bytes: 0,
         edit_mode: false,
@@ -766,6 +769,7 @@ impl PhotoRuntime {
         self.pan_y = 0.0;
         self.params = ColorParams::default();
         self.marks.clear();
+        self.edited = false;
         self.crop_norm = Rect::new(0.08, 0.08, 0.84, 0.84);
         let Some(p) = self.siblings.get(self.cur_idx) else {
             self.base_asset = None;
@@ -916,12 +920,14 @@ impl PhotoRuntime {
                 if let Some(a) = &self.base_asset {
                     self.base_asset = Some(rotate_bgra_90cw(a));
                     self.preview_dirty = true;
+                    self.edited = true;
                 }
             }
             PhotoAct::FlipH => {
                 if let Some(a) = &self.base_asset {
                     self.base_asset = Some(flip_bgra(a, true));
                     self.preview_dirty = true;
+                    self.edited = true;
                     self.set_toast("Volteada horizontalmente");
                 }
             }
@@ -929,6 +935,7 @@ impl PhotoRuntime {
                 if let Some(a) = &self.base_asset {
                     self.base_asset = Some(flip_bgra(a, false));
                     self.preview_dirty = true;
+                    self.edited = true;
                     self.set_toast("Volteada verticalmente");
                 }
             }
@@ -997,6 +1004,7 @@ impl PhotoRuntime {
                     self.crop_norm = Rect::new(0.05, 0.05, 0.90, 0.90);
                     self.tool = EditTool::PanZoom;
                     self.preview_dirty = true;
+                    self.edited = true;
                     self.set_toast("Recorte aplicado ✓");
                 }
             }
@@ -1067,6 +1075,44 @@ impl PhotoRuntime {
                         &self.preview_bgra,
                     ) {
                         Ok(()) => self.set_toast("Imagen guardada correctamente ✓"),
+                        Err(e) => self.set_toast(&e),
+                    }
+                }
+            }
+            PhotoAct::ShareAura => {
+                let needs_export = !self.params.is_identity()
+                    || !self.marks.is_empty()
+                    || self.edited
+                    || self.current_path().is_none();
+                let target_path = if needs_export {
+                    self.rebuild_preview_if_needed();
+                    if self.preview_w == 0 {
+                        self.set_toast("No hay imagen para compartir");
+                        self.redraw();
+                        return;
+                    }
+                    let tmp_dir = std::env::temp_dir().join("AuraShare_Export");
+                    let _ = std::fs::create_dir_all(&tmp_dir);
+                    let stem = self
+                        .current_path()
+                        .and_then(|p| p.file_stem())
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "AuraPhotos".to_string());
+                    let out = tmp_dir.join(format!("{}_editada.png", stem));
+                    match save_edited_image(&out, self.preview_w, self.preview_h, &self.preview_bgra) {
+                        Ok(()) => Some(out),
+                        Err(e) => {
+                            self.set_toast(&e);
+                            self.redraw();
+                            return;
+                        }
+                    }
+                } else {
+                    self.current_path().cloned()
+                };
+                if let Some(p) = target_path {
+                    match aura_os::aura_share::enqueue_share_request(&[p], None, "AuraPhotos") {
+                        Ok(()) => self.set_toast("Compartiendo con AuraShare — elige tu dispositivo"),
                         Err(e) => self.set_toast(&e),
                     }
                 }
@@ -1190,24 +1236,11 @@ fn render_photos_ui(
     ctx.draw_vector_icon(VectorIcon::Image, 92.0, 24.0, 13.0, theme::VIOLET_LIGHT);
     ctx.draw_text(&title_str, Rect::new(106.0, 13.0, 210.0, 22.0), TextStyle::Body12Semi, theme::TEXT_PRIMARY);
 
-    if img_w > 0 {
-        let meta = format!(
-            "{} / {} · {}×{} · {}",
-            cur_idx + 1,
-            siblings.len().max(1),
-            img_w,
-            img_h,
-            format_bytes(file_bytes)
-        );
-        let meta_r = Rect::new(322.0, 13.0, 226.0, 22.0);
-        ctx.fill_rrect(meta_r, 8.0, theme::ELEVATED);
-        ctx.draw_text_center(&meta, meta_r, TextStyle::Mono11Med, theme::TEXT_SECONDARY);
-    }
-
     // Top-Right Action Toolbar Pills
     let mut rx = w - 14.0;
-    let action_defs: [(&str, &str, Option<VectorIcon>, PhotoAct, bool); 8] = [
+    let action_defs: [(&str, &str, Option<VectorIcon>, PhotoAct, bool); 9] = [
         ("act_del", "", Some(VectorIcon::Trash), PhotoAct::DeleteRecycle, false),
+        ("act_share", "Compartir", None, PhotoAct::ShareAura, false),
         ("act_wp", "Usar fondo", None, PhotoAct::SetWallpaper, false),
         ("act_edit", if edit_mode { "Cerrar Editor ✓" } else { "Editar Studio" }, None, PhotoAct::ToggleEditor, true),
         ("act_rot", "", Some(VectorIcon::RotateCw), PhotoAct::RotateCw, false),
@@ -1237,6 +1270,21 @@ fn render_photos_ui(
         }
         hits.push(Hit { id: id.into(), rect: br, act, slider: None });
         rx -= 6.0;
+    }
+
+    if img_w > 0 && rx - 328.0 >= 120.0 {
+        let meta = format!(
+            "{} / {} · {}×{} · {}",
+            cur_idx + 1,
+            siblings.len().max(1),
+            img_w,
+            img_h,
+            format_bytes(file_bytes)
+        );
+        let meta_w = (rx - 328.0).min(226.0);
+        let meta_r = Rect::new(322.0, 13.0, meta_w, 22.0);
+        ctx.fill_rrect(meta_r, 8.0, theme::ELEVATED);
+        ctx.draw_text_center(&meta, meta_r, TextStyle::Mono11Med, theme::TEXT_SECONDARY);
     }
 
     // ==================== RIGHT STUDIO EDITOR PANEL ====================

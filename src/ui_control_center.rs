@@ -595,13 +595,63 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
         y += kh + 10.0;
     }
 
-    // 5. ILLOGICAL-IMPULSE BOTTOM TABBED PRODUCTIVITY DOCK ([ To-Do ] | [ Pomodoro ] | [ Mezclador ] | [ Apps ])
-    let dock_tabs = [(0u8, "To-Do"), (1u8, "Pomodoro"), (2u8, "Mezclador"), (3u8, "Apps 2º")];
+    // Live AuraShare incoming file alert banner (shown regardless of active bottom tab!)
+    if let Some(offer) = state.aura_share_snap.pending.first() {
+        let first_name = offer.files.first().map(|(n, _)| n.as_str()).unwrap_or("Archivo");
+        let extra = if offer.files.len() > 1 {
+            format!(" (+{})", offer.files.len() - 1)
+        } else {
+            String::new()
+        };
+        let pin_info = if offer.pin.is_empty() {
+            String::new()
+        } else {
+            format!(" · PIN {}", offer.pin)
+        };
+        let ar = Rect::new(lx, y, cw, 62.0);
+        ctx.fill_card(ar, 14.0, p.accent_tint, p.accent_border);
+        ctx.draw_text(
+            &format!("{} · {} quiere compartir", offer.protocol.label(), offer.sender_alias),
+            Rect::new(lx + 12.0, y + 7.0, cw - 24.0, 16.0),
+            TextStyle::Small10Bold,
+            p.accent_light,
+        );
+        ctx.draw_text(
+            &format!("{}{} · {}{}", first_name, extra, crate::aura_share::format_bytes_short(offer.total_bytes), pin_info),
+            Rect::new(lx + 12.0, y + 23.0, cw - 156.0, 15.0),
+            TextStyle::Small9Reg,
+            p.text_primary,
+        );
+        let acc_r = Rect::new(lx + cw - 140.0, y + 32.0, 64.0, 23.0);
+        let dec_r = Rect::new(lx + cw - 70.0, y + 32.0, 60.0, 23.0);
+        ctx.fill_rrect(acc_r, 8.0, theme::EMERALD);
+        ctx.fill_rrect(dec_r, 8.0, theme::CORAL_BG);
+        ctx.draw_text_center("Aceptar", acc_r, TextStyle::Small9Reg, theme::DARK_INK);
+        ctx.draw_text_center("Rechazar", dec_r, TextStyle::Small9Reg, theme::CORAL);
+        hits.push(HitRegion { id: "cc_sh_acc".into(), rect: acc_r, action: Action::ShareAcceptOffer(offer.id.clone()), right_action: None, tooltip: None, slider: None });
+        hits.push(HitRegion { id: "cc_sh_dec".into(), rect: dec_r, action: Action::ShareDeclineOffer(offer.id.clone()), right_action: None, tooltip: None, slider: None });
+        y += 68.0;
+    }
+
+    // 5. ILLOGICAL-IMPULSE BOTTOM TABBED PRODUCTIVITY & AURASHARE DOCK ([ To-Do ] | [ Pomo ] | [ Share ] | [ Mixer ] | [ Apps ])
+    let share_cnt = state.aura_share_snap.peers.len();
+    let share_lbl = if share_cnt > 0 {
+        format!("Share ({})", share_cnt)
+    } else {
+        "Share".to_string()
+    };
+    let dock_tabs: [(u8, &str); 5] = [
+        (0u8, "To-Do"),
+        (1u8, "Pomo"),
+        (4u8, share_lbl.as_str()),
+        (2u8, "Mixer"),
+        (3u8, "Apps"),
+    ];
     let tab_bar = Rect::new(lx, y, cw, 28.0);
     ctx.fill_card(tab_bar, 11.0, p.card_bg, p.border);
-    let tw = (cw - 8.0) / 4.0;
-    for (ti, lbl) in dock_tabs {
-        let tr = Rect::new(lx + 4.0 + ti as f32 * tw, y + 3.0, tw, 22.0);
+    let tw = (cw - 8.0) / 5.0;
+    for (idx, (ti, lbl)) in dock_tabs.into_iter().enumerate() {
+        let tr = Rect::new(lx + 4.0 + idx as f32 * tw, y + 3.0, tw, 22.0);
         let active = state.cc_bottom_tab == ti;
         if active {
             ctx.fill_rrect(tr, 8.0, p.accent);
@@ -711,6 +761,66 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
                 }
             }
             y += mixer_h + 12.0;
+        }
+        4 => {
+            // Compact AuraShare Launcher Card (full AirDrop + Quick Share UI lives in its dedicated standalone window!)
+            let snap = &state.aura_share_snap;
+            let card_h = 114.0;
+            ctx.fill_card(Rect::new(lx, y, cw, card_h), 16.0, p.card_bg, p.border);
+
+            let badge_col = if snap.running { theme::EMERALD } else { p.text_tertiary };
+            ctx.fill_circle(lx + 16.0, y + 18.0, 4.0, badge_col);
+            ctx.draw_text(
+                &format!("AuraShare · {} ({} disp.)", snap.alias, snap.peers.len()),
+                Rect::new(lx + 26.0, y + 9.0, cw - 38.0, 18.0),
+                TextStyle::Body11Med,
+                p.text_primary,
+            );
+            ctx.draw_text(
+                "Radar AirDrop + Quick Share en ventana independiente",
+                Rect::new(lx + 14.0, y + 27.0, cw - 28.0, 14.0),
+                TextStyle::Small9Reg,
+                p.text_tertiary,
+            );
+
+            let open_r = Rect::new(lx + 12.0, y + 48.0, cw - 24.0, 28.0);
+            let open_hov = state.hovered_id.as_deref() == Some("cc_sh_open_win");
+            ctx.fill_rrect(open_r, 9.0, if open_hov { p.accent_light } else { p.accent });
+            ctx.draw_text_center(
+                if state.share_draft.is_some() {
+                    "Abrir AuraShare (elemento listo)"
+                } else {
+                    "Abrir ventana AuraShare"
+                },
+                open_r,
+                TextStyle::Body11Med,
+                theme::CRISP_WHITE,
+            );
+            hits.push(HitRegion {
+                id: "cc_sh_open_win".into(),
+                rect: open_r,
+                action: Action::OpenShareWindow,
+                right_action: None,
+                tooltip: Some("Abrir ventana dedicada AuraShare (AirDrop + Quick Share)".into()),
+                slider: None,
+            });
+
+            let bw3 = (cw - 32.0) / 3.0;
+            let py = y + 82.0;
+            let p_pick = Rect::new(lx + 12.0, py, bw3, 22.0);
+            let p_clip = Rect::new(lx + 16.0 + bw3, py, bw3, 22.0);
+            let p_dir = Rect::new(lx + 20.0 + bw3 * 2.0, py, bw3, 22.0);
+            ctx.fill_rrect(p_pick, 7.0, p.elevated);
+            ctx.fill_rrect(p_clip, 7.0, p.elevated);
+            ctx.fill_rrect(p_dir, 7.0, p.elevated);
+            ctx.draw_text_center("Archivo...", p_pick, TextStyle::Small9Reg, p.text_primary);
+            ctx.draw_text_center("Enlace/Clip", p_clip, TextStyle::Small9Reg, theme::EMERALD);
+            ctx.draw_text_center("Carpeta", p_dir, TextStyle::Small9Reg, p.text_secondary);
+            hits.push(HitRegion { id: "cc_sh_pick".into(), rect: p_pick, action: Action::SharePickAnyFile, right_action: None, tooltip: Some("Elegir archivo para AuraShare".into()), slider: None });
+            hits.push(HitRegion { id: "cc_sh_clip".into(), rect: p_clip, action: Action::ShareSendClipboardText, right_action: None, tooltip: Some("Compartir texto o enlace del portapapeles".into()), slider: None });
+            hits.push(HitRegion { id: "cc_sh_dir".into(), rect: p_dir, action: Action::ShareOpenFolder, right_action: None, tooltip: Some("Abrir carpeta de archivos recibidos".into()), slider: None });
+
+            y += card_h + 12.0;
         }
         _ => {
             // Dynamic Background Tray Apps Grid

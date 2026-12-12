@@ -7,6 +7,7 @@ use crate::{
     hotkey_hook, notifications, system, ui_bloom_hud, ui_bloom_notch, ui_dock, ui_state,
     win32_shell, window_styler, NetBgResult, ShellRuntime, TopBarSig, TIMER_ANIM, TIMER_FAST,
 };
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Instant;
 use windows::Win32::Foundation::HWND;
@@ -59,6 +60,7 @@ impl ShellRuntime {
         self.step_mode_wheel_anim(dt_sec);
         self.step_osd_timeout();
         self.step_launchpad_anim(dt_sec, dt_ms);
+        self.step_app_switcher_anim(dt_sec);
         self.step_dock_anim(dt_sec);
 
         let (bloom_notch_animating, bloom_viz_animating, bloom_hud_animating) =
@@ -73,17 +75,32 @@ impl ShellRuntime {
             self.sync_top_surface_reveal(top_autohide_animating);
         }
 
-        let (music_animating, cc_music_animating) = self.step_music_visualizers(dt_sec);
+        let eco_mode = self.state.settings.performance_mode
+            || matches!(self.state.battery_status, Some((_, false)));
+        let (music_animating, cc_music_animating) = if eco_mode {
+            (false, false)
+        } else {
+            self.step_music_visualizers(dt_sec)
+        };
         let genie_running = self.genie.tick(&mut self.gpu);
         let win_anim_running = self.window_anims.tick(&mut self.gpu);
 
-        if !self.state.launchpad_open {
+        if !self.state.launchpad_open && !self.state.switcher_open {
             self.wallpaper.tick(&mut self.gpu, dt_sec);
+        }
+
+        let share_radar_running = self.state.share_win_open || self.state.share_win_anim.is_moving();
+        if self.state.share_win_open {
+            self.state.share_radar_phase = (self.state.share_radar_phase + dt_sec * 0.44) % 1.0;
+        }
+        if share_radar_running {
+            self.redraw_share();
         }
 
         let ui_animating = genie_running
             || win_anim_running
             || top_autohide_animating
+            || share_radar_running
             || self.state.overview_anim.is_moving()
             || self.state.overview_tab_pill_x.is_moving()
             || self.state.tab_content_anim.is_moving()
@@ -97,6 +114,8 @@ impl ShellRuntime {
             || notify_animating
             || self.state.osd_until.is_some()
             || self.state.launchpad_anim.is_moving()
+            || self.state.switcher_anim.is_moving()
+            || self.state.switcher_pill_x.is_moving()
             || self.state.dock_reveal.is_moving()
             || self.state.dock_item_scales.iter().any(|s| s.is_moving())
             || bloom_notch_animating
@@ -116,10 +135,12 @@ impl ShellRuntime {
             33
         } else if music_animating || cc_music_animating {
             50
-        } else if !self.state.launchpad_open && self.wallpaper.needs_fast_tick() {
-            64
+        } else if !self.state.launchpad_open && !self.state.switcher_open && self.wallpaper.needs_fast_tick() {
+            if eco_mode { 100 } else { 64 }
+        } else if eco_mode {
+            1500
         } else {
-            500
+            1000
         };
         if cc_music_animating {
             if !music_animating {
@@ -379,7 +400,61 @@ impl ShellRuntime {
                     self.state.overview_tab_pill_x.snap(4.0);
                     self.wake_anim_timer();
                 }
+                crate::FilePickKind::AuraShareSend => {
+                    if let Some(peer_id) = self.share_send_target_peer.take() {
+                        let fname = std::path::Path::new(&path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("archivo")
+                            .to_string();
+                        self.state.share_active_peer_id = Some(peer_id.clone());
+                        self.aura_share.send_files(peer_id, vec![PathBuf::from(&path)]);
+                        self.state.share_transfer_flash = Some((
+                            true,
+                            format!("Enviando {fname}..."),
+                            Instant::now(),
+                        ));
+                    }
+                    if self.state.share_win_open { self.redraw_share(); }
+                    if self.state.cc_open { self.redraw_cc(); }
+                    return;
+                }
+                crate::FilePickKind::AuraShareDraft => {
+                    let p = PathBuf::from(&path);
+                    if let Some(url) = crate::aura_share::extract_url_from_internet_shortcut(&p) {
+                        let snippet: String = if url.chars().count() > 38 {
+                            format!("{}…", url.chars().take(38).collect::<String>())
+                        } else {
+                            url.clone()
+                        };
+                        self.state.share_draft = Some(crate::ui_state::ShareOutgoingDraft {
+                            paths: Vec::new(),
+                            text: Some(url),
+                            label: format!("Enlace: {snippet}"),
+                            source_app: "Selector".into(),
+                            created_at: Instant::now(),
+                        });
+                    } else {
+                        let fname = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Archivo")
+                            .to_string();
+                        self.state.share_draft = Some(crate::ui_state::ShareOutgoingDraft {
+                            paths: vec![p],
+                            text: None,
+                            label: fname,
+                            source_app: "Selector".into(),
+                            created_at: Instant::now(),
+                        });
+                    }
+                    self.open_share_window();
+                    return;
+                }
             }
+        } else if matches!(kind, crate::FilePickKind::AuraShareSend | crate::FilePickKind::AuraShareDraft) {
+            self.share_send_target_peer = None;
+            return;
         }
         self.open_overview(false);
     }
@@ -458,6 +533,13 @@ impl ShellRuntime {
                 self.redraw_clipboard();
             }
         }
+        if self.state.share_win_anim.is_moving() {
+            let moving = self.state.share_win_anim.step(dt_ms);
+            if !moving && !self.state.share_win_open && self.state.share_win_anim.value <= 0.02 {
+                unsafe { let _ = ShowWindow(self.hwnd_share, SW_HIDE); }
+                self.surf_share.trim_hidden(&self.gpu);
+            }
+        }
         if self.state.notify_panel_anim.is_moving() {
             let moving = self.state.notify_panel_anim.step(dt_ms);
             if !moving && !self.state.notify_panel_open && self.state.notify_panel_anim.value <= 0.02 {
@@ -520,6 +602,25 @@ impl ShellRuntime {
                 unsafe { let _ = ShowWindow(self.hwnd_osd, SW_HIDE); }
                 self.surf_osd.trim_hidden(&self.gpu);
             }
+        }
+    }
+
+    fn step_app_switcher_anim(&mut self, dt_sec: f32) {
+        let mut sw_dirty = self.state.switcher_anim.step(dt_sec);
+        if self.state.switcher_pill_x.step(dt_sec) {
+            sw_dirty = true;
+        }
+        if !self.state.switcher_open
+            && !self.state.switcher_anim.is_moving()
+            && self.state.switcher_anim.value <= 0.02
+        {
+            if unsafe { IsWindowVisible(self.hwnd_switcher).as_bool() } {
+                unsafe { let _ = ShowWindow(self.hwnd_switcher, SW_HIDE); }
+                self.surf_switcher.trim_hidden(&self.gpu);
+                self.gpu.trim_gpu();
+            }
+        } else if sw_dirty && self.state.switcher_open {
+            self.redraw_app_switcher();
         }
     }
 
@@ -713,6 +814,93 @@ impl ShellRuntime {
         (music_animating, cc_music_animating)
     }
 
+    pub(crate) fn drain_share_ipc_queue(&mut self) {
+        let reqs = crate::aura_share::poll_share_queue();
+        if reqs.is_empty() {
+            return;
+        }
+
+        for req in reqs {
+            if let Some(txt) = req.text.filter(|t| !t.trim().is_empty()) {
+                let is_url = txt.trim().starts_with("http://") || txt.trim().starts_with("https://");
+                let snippet: String = if txt.chars().count() > 38 {
+                    format!("{}…", txt.chars().take(38).collect::<String>())
+                } else {
+                    txt.clone()
+                };
+                self.state.share_draft = Some(crate::ui_state::ShareOutgoingDraft {
+                    paths: Vec::new(),
+                    text: Some(txt),
+                    label: format!("{}: {}", if is_url { "Enlace" } else { "Texto" }, snippet),
+                    source_app: if req.source_app.is_empty() { "AuraOS".into() } else { req.source_app },
+                    created_at: Instant::now(),
+                });
+                continue;
+            }
+
+            let paths: Vec<std::path::PathBuf> = req
+                .paths
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.exists())
+                .collect();
+            if paths.is_empty() {
+                continue;
+            }
+
+            if paths.len() == 1 {
+                if let Some(url) = crate::aura_share::extract_url_from_internet_shortcut(&paths[0]) {
+                    let snippet: String = if url.chars().count() > 38 {
+                        format!("{}…", url.chars().take(38).collect::<String>())
+                    } else {
+                        url.clone()
+                    };
+                    self.state.share_draft = Some(crate::ui_state::ShareOutgoingDraft {
+                        paths: Vec::new(),
+                        text: Some(url),
+                        label: format!("Enlace: {}", snippet),
+                        source_app: if req.source_app.is_empty() { "Enlace .url".into() } else { req.source_app },
+                        created_at: Instant::now(),
+                    });
+                    continue;
+                }
+            }
+
+            // Explorer invokes one command per selected file sequentially; merge within 1800ms!
+            let can_merge = self
+                .state
+                .share_draft
+                .as_ref()
+                .map(|d| d.text.is_none() && !d.paths.is_empty() && d.created_at.elapsed().as_millis() < 1800)
+                .unwrap_or(false);
+            if can_merge {
+                if let Some(ref mut draft) = self.state.share_draft {
+                    for p in paths {
+                        if !draft.paths.iter().any(|existing| existing == &p) {
+                            draft.paths.push(p);
+                        }
+                    }
+                    draft.label = format_draft_paths_label(&draft.paths);
+                    draft.created_at = Instant::now();
+                }
+            } else {
+                let label = format_draft_paths_label(&paths);
+                self.state.share_draft = Some(crate::ui_state::ShareOutgoingDraft {
+                    paths,
+                    text: None,
+                    label,
+                    source_app: if req.source_app.is_empty() { "AuraOS".into() } else { req.source_app },
+                    created_at: Instant::now(),
+                });
+            }
+        }
+
+        if self.state.share_draft.is_some() {
+            self.open_share_window();
+            self.wake_anim_timer();
+        }
+    }
+
     pub(crate) fn tick_fast_120ms(&mut self) {
         self.fast_tick_count = self.fast_tick_count.wrapping_add(1);
         let any_overlay = self.state.overview_open
@@ -721,8 +909,10 @@ impl ShellRuntime {
             || self.state.power_open
             || self.state.calendar_open
             || self.state.clipboard_open
+            || self.state.share_win_open
             || self.state.notify_panel_open
             || self.state.launchpad_open
+            || self.state.switcher_open
             || self.state.dock_menu.is_some();
 
         let mut incoming_notes = Vec::new();
@@ -731,6 +921,81 @@ impl ShellRuntime {
         }
         for inc in incoming_notes {
             self.push_notification(inc.app_name, inc.title, inc.body, inc.accent_kind, inc.win_id);
+        }
+
+        self.drain_share_ipc_queue();
+
+        let share_events = self.aura_share.poll_events();
+        if !share_events.is_empty() {
+            self.state.aura_share_snap = self.aura_share.snapshot();
+            for sev in share_events {
+                match sev {
+                    crate::aura_share::ShareUiEvent::OfferArrived(offer) => {
+                        let first = offer.files.first().map(|(n, _)| n.as_str()).unwrap_or("Archivo");
+                        self.push_notification(
+                            "AuraShare".into(),
+                            format!("{} ({}) quiere compartir", offer.sender_alias, offer.protocol.label()),
+                            format!("{} · {} · Toca Aceptar en AuraShare", first, crate::aura_share::format_bytes_short(offer.total_bytes)),
+                            notifications::NotifyKind::System,
+                            None,
+                        );
+                        self.open_share_window();
+                    }
+                    crate::aura_share::ShareUiEvent::FileSaved { file_name, size, sender_alias, protocol, .. } => {
+                        self.state.share_active_peer_id = None;
+                        self.state.share_transfer_flash = Some((
+                            true,
+                            format!("Recibido {file_name} de {sender_alias}"),
+                            Instant::now(),
+                        ));
+                        self.push_notification(
+                            "AuraShare".into(),
+                            format!("Archivo recibido de {}", sender_alias),
+                            format!("{} ({}) vía {}", file_name, crate::aura_share::format_bytes_short(size), protocol.label()),
+                            notifications::NotifyKind::System,
+                            None,
+                        );
+                    }
+                    crate::aura_share::ShareUiEvent::TextReceived { text, sender_alias, protocol } => {
+                        self.state.share_active_peer_id = None;
+                        self.state.share_transfer_flash = Some((
+                            true,
+                            format!("Texto/enlace recibido de {sender_alias}"),
+                            Instant::now(),
+                        ));
+                        self.push_notification(
+                            "AuraShare".into(),
+                            format!("Texto recibido de {} ({})", sender_alias, protocol.label()),
+                            text,
+                            notifications::NotifyKind::Message,
+                            None,
+                        );
+                    }
+                    crate::aura_share::ShareUiEvent::SendFinished { ok, message, .. } => {
+                        self.state.share_active_peer_id = None;
+                        self.state.share_transfer_flash = Some((ok, message.clone(), Instant::now()));
+                        self.state.cc_status_toast = Some((message.clone(), ok, Instant::now()));
+                        self.push_notification(
+                            "AuraShare".into(),
+                            if ok { "Envío completado".into() } else { "Error al enviar".into() },
+                            message,
+                            if ok { notifications::NotifyKind::System } else { notifications::NotifyKind::Alert },
+                            None,
+                        );
+                    }
+                    crate::aura_share::ShareUiEvent::StateChanged => {}
+                }
+            }
+            if self.state.share_win_open || self.state.share_win_anim.is_moving() {
+                self.redraw_share();
+            }
+            if self.state.cc_open {
+                self.redraw_cc();
+            }
+            if self.state.bloom_notch_open {
+                self.sync_bloom_notch_target();
+                self.sync_bloom_notch_bounds(true);
+            }
         }
 
         if !self.state.active_banners.is_empty() {
@@ -820,17 +1085,19 @@ impl ShellRuntime {
             }
         }
 
+        let eco_mode = self.state.settings.performance_mode
+            || matches!(self.state.battery_status, Some((_, false)));
         if self.hidden_for_fullscreen {
             self.hide_chrome_for_fullscreen();
             if self.fast_tick_count % 8 == 0 && self.state.settings.hide_windows_taskbar {
                 win32_shell::enforce_taskbar_suppressed();
             }
-            self.set_fast_timer_ms(200);
+            self.set_fast_timer_ms(if eco_mode { 500 } else { 200 });
             return;
         }
 
         self.process_win_events();
-        if !self.state.settings.performance_mode {
+        if !eco_mode {
             self.win_events.refresh_foreground_snapshot();
         }
 
@@ -1043,7 +1310,13 @@ impl ShellRuntime {
             && !in_preview
             && !self.state.dock_reveal.is_moving()
         {
-            260
+            if cy > 12 && cy < self.screen_h - 12 && cx > 12 && cx < self.screen_w - 12 {
+                if eco_mode { 450 } else { 350 }
+            } else {
+                260
+            }
+        } else if eco_mode && !any_overlay && !in_dock_tight && !in_notch && !in_preview {
+            300
         } else {
             120
         };
@@ -1158,16 +1431,34 @@ impl ShellRuntime {
         {
             self.state.cpu_history = self.cpu.history.clone();
         }
+        let any_overlay_open = self.state.overview_open
+            || self.state.mode_wheel_open
+            || self.state.cc_open
+            || self.state.power_open
+            || self.state.calendar_open
+            || self.state.clipboard_open
+            || self.state.share_win_open
+            || self.state.notify_panel_open
+            || self.state.launchpad_open
+            || self.state.switcher_open
+            || self.state.dock_menu.is_some();
+
         let (ru, rt_gb, rp) = system::get_ram_stats();
         self.state.ram_used_gb = ru;
         self.state.ram_total_gb = rt_gb;
         self.state.ram_pct = rp;
-        self.state.active_window_label = win32_shell::get_active_window_label();
-        self.refresh_active_user_hwnd();
+        if !self.hidden_for_fullscreen {
+            self.state.active_window_label = win32_shell::get_active_window_label();
+            self.refresh_active_user_hwnd();
+        }
         self.state.keyboard_lang = win32_shell::get_keyboard_layout_short();
+        let eco_mode = self.state.settings.performance_mode
+            || matches!(self.state.battery_status, Some((_, false)));
+        let trim_mod = if eco_mode { 120 } else { 180 };
         self.slow_tick_count = self.slow_tick_count.wrapping_add(1);
-        if self.slow_tick_count == 6 || self.slow_tick_count % 600 == 0 {
+        if self.slow_tick_count == 6 || (!any_overlay_open && self.slow_tick_count % trim_mod == 0) {
             self.gpu.trim_gpu();
+            self.win_events.prune_stale_snapshots();
             win32_shell::trim_own_working_set();
         }
         if self.slow_tick_count % 15 == 1 {
@@ -1175,7 +1466,9 @@ impl ShellRuntime {
             self.state.uptime_label = win32_shell::get_uptime_short();
         }
 
-        self.poll_clipboard_history();
+        if !self.hidden_for_fullscreen {
+            self.poll_clipboard_history();
+        }
 
         let mut pomo_ticked = false;
         if self.state.pomodoro_active {
@@ -1219,24 +1512,33 @@ impl ShellRuntime {
             self.spawn_weather_refresh();
         }
 
-        let dock_changed = if self.desktop_covered
-            && !self.state.overview_open
-            && !self.dock_hwnd_visible
-            && self.slow_tick_count % 3 != 0
-        {
+        let dock_changed = if self.hidden_for_fullscreen {
             false
         } else {
-            let new_wins = win32_shell::get_open_user_windows();
-            let ch = new_wins.len() != self.state.open_windows.len()
-                || new_wins
-                    .iter()
-                    .zip(self.state.open_windows.iter())
-                    .any(|(a, b)| a.hwnd != b.hwnd || a.is_active != b.is_active);
-            self.state.open_windows = new_wins;
-            ch
+            let poll_mod = if self.desktop_covered && !self.state.overview_open && !self.dock_hwnd_visible {
+                5
+            } else {
+                3
+            };
+            if self.slow_tick_count % poll_mod != 0 {
+                false
+            } else {
+                let new_wins = win32_shell::get_open_user_windows();
+                let ch = new_wins.len() != self.state.open_windows.len()
+                    || new_wins
+                        .iter()
+                        .zip(self.state.open_windows.iter())
+                        .any(|(a, b)| a.hwnd != b.hwnd || a.is_active != b.is_active);
+                self.state.open_windows = new_wins;
+                ch
+            }
         };
 
-        if self.state.settings.style_windows_apps {
+        if !self.hidden_for_fullscreen
+            && !self.state.settings.performance_mode
+            && self.state.settings.style_windows_apps
+            && (dock_changed || self.slow_tick_count % 12 == 0)
+        {
             window_styler::apply_aura_style_to_windows(&self.state.open_windows);
         }
 
@@ -1304,7 +1606,7 @@ impl ShellRuntime {
             if weather_changed {
                 self.redraw_widget(WidgetKind::Weather);
             }
-            if !self.state.settings.performance_mode || self.slow_tick_count % 2 == 0 {
+            if !eco_mode || self.slow_tick_count % 3 == 0 {
                 self.redraw_widget(WidgetKind::Monitor);
             }
             if self.state.now_playing.is_playing && self.state.now_playing.has_timeline {
@@ -1335,4 +1637,21 @@ fn media_changed(prev: &NowPlaying, next: &NowPlaying, check_active: bool) -> bo
         || prev.has_timeline != next.has_timeline
         || prev.cover_path != next.cover_path
         || (prev.live_position_sec() - next.position_sec).abs() > 1.8
+}
+
+fn format_draft_paths_label(paths: &[std::path::PathBuf]) -> String {
+    let first_name = paths
+        .first()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("Elemento");
+    if paths.len() == 1 {
+        if paths[0].is_dir() {
+            format!("Carpeta: {} (ZIP)", first_name)
+        } else {
+            first_name.to_string()
+        }
+    } else {
+        format!("{} elementos ({} +{})", paths.len(), first_name, paths.len() - 1)
+    }
 }

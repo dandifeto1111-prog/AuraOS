@@ -228,6 +228,7 @@ enum ShotAct {
     PinShot,
     SavePng,
     CopyShot,
+    ShareAura,
     // Recorder controls
     CycleRecFps,
     CycleRecQuality,
@@ -1912,6 +1913,57 @@ impl ShotRuntime {
                 self.hide_and_exit();
                 return;
             }
+            ShotAct::ShareAura => {
+                let mut exit_after = false;
+                let share_path: Option<PathBuf> = match &self.phase {
+                    StudioPhase::QuickAccessRecording { res, .. } => {
+                        exit_after = true;
+                        Some(res.path.clone())
+                    }
+                    StudioPhase::QuickAccessPhoto { saved_path, img_w, img_h, img_bgra, .. } => {
+                        exit_after = true;
+                        if let Some(p) = saved_path.as_ref().filter(|p| p.exists()) {
+                            Some(p.clone())
+                        } else {
+                            let tmp_dir = std::env::temp_dir().join("AuraShare_Export");
+                            let _ = std::fs::create_dir_all(&tmp_dir);
+                            let out = tmp_dir.join(format!("AuraShot_{}.png", timestamp_secs()));
+                            save_bgra_png(&out, *img_w, *img_h, img_bgra).then_some(out)
+                        }
+                    }
+                    StudioPhase::Pinned { img_w, img_h, img_bgra, .. } => {
+                        let tmp_dir = std::env::temp_dir().join("AuraShare_Export");
+                        let _ = std::fs::create_dir_all(&tmp_dir);
+                        let out = tmp_dir.join(format!("AuraShot_{}.png", timestamp_secs()));
+                        save_bgra_png(&out, *img_w, *img_h, img_bgra).then_some(out)
+                    }
+                    StudioPhase::Editor => {
+                        exit_after = true;
+                        let sel = self.effective_sel();
+                        let (cw, ch, cropped) = bake_composition_bgra(
+                            &mut self.gpu,
+                            self.sw,
+                            self.sh,
+                            &self.desktop_bgra,
+                            sel,
+                            &self.marks,
+                            self.beautify,
+                        );
+                        let tmp_dir = std::env::temp_dir().join("AuraShare_Export");
+                        let _ = std::fs::create_dir_all(&tmp_dir);
+                        let out = tmp_dir.join(format!("AuraShot_{}.png", timestamp_secs()));
+                        save_bgra_png(&out, cw, ch, &cropped).then_some(out)
+                    }
+                    _ => None,
+                };
+                if let Some(p) = share_path {
+                    let _ = aura_os::aura_share::enqueue_share_request(&[p], None, "AuraShot");
+                }
+                if exit_after {
+                    self.hide_and_exit();
+                    return;
+                }
+            }
             ShotAct::QaOpenFolder => {
                 match &mut self.phase {
                     StudioPhase::QuickAccessPhoto { saved_path, img_w, img_h, img_bgra, .. } => {
@@ -2372,16 +2424,17 @@ fn render_editor_ui(
         }
         cx2 += 6.0;
 
-        let actions_r2: [(&str, &str, f32, ShotAct, bool, bool); 9] = [
+        let actions_r2: [(&str, &str, f32, ShotAct, bool, bool); 10] = [
             ("a_sz", size_tier.label(), 36.0, ShotAct::CycleSize, false, false),
-            ("a_bg", beautify.label(), 112.0, ShotAct::CycleBeautify, beautify != BeautifyPreset::None, false),
+            ("a_bg", beautify.label(), 98.0, ShotAct::CycleBeautify, beautify != BeautifyPreset::None, false),
             ("a_und", "↶", 34.0, ShotAct::Undo, false, false),
             ("a_red", "↷", 34.0, ShotAct::Redo, false, false),
             ("a_ocr", "OCR", 52.0, ShotAct::OcrCopy, false, false),
             ("a_pin", "Fijar", 56.0, ShotAct::PinShot, false, false),
-            ("a_sav", "Guardar", 78.0, ShotAct::SavePng, false, false),
-            ("a_cpy", "Copiar ✓", 88.0, ShotAct::CopyShot, true, false),
-            ("a_rgo", "● Grabar", 82.0, ShotAct::StartRecording, false, true),
+            ("a_shr", "Compartir", 76.0, ShotAct::ShareAura, false, false),
+            ("a_sav", "Guardar", 70.0, ShotAct::SavePng, false, false),
+            ("a_cpy", "Copiar ✓", 78.0, ShotAct::CopyShot, true, false),
+            ("a_rgo", "● Grabar", 76.0, ShotAct::StartRecording, false, true),
         ];
         for (id, lbl, iw, act, primary, danger) in actions_r2 {
             let ir = Rect::new(cx2, ry2 + 1.0, iw, 30.0);
@@ -2677,12 +2730,13 @@ fn render_quick_access_photo_ui(
     ctx.fill_rrect(dim_tag, 6.0, theme::rgba(12, 12, 18, 0.84));
     ctx.draw_text_center(&format!("{} × {}", img_w, img_h), dim_tag, TextStyle::Small9Reg, theme::CRISP_WHITE);
 
-    let btns: [(&str, &str, f32, ShotAct, bool, bool); 5] = [
-        ("qa_cpy", "Copiar", 70.0, ShotAct::CopyShot, true, false),
-        ("qa_sav", if saved { "Guardado ✓" } else { "Guardar" }, 84.0, ShotAct::SavePng, false, false),
-        ("qa_pin", "Fijar", 56.0, ShotAct::PinShot, false, false),
-        ("qa_dir", "Carpeta", 68.0, ShotAct::QaOpenFolder, false, false),
-        ("qa_x", "×", 30.0, ShotAct::CloseExit, false, true),
+    let btns: [(&str, &str, f32, ShotAct, bool, bool); 6] = [
+        ("qa_cpy", "Copiar", 56.0, ShotAct::CopyShot, true, false),
+        ("qa_shr", "Compartir", 68.0, ShotAct::ShareAura, false, false),
+        ("qa_sav", if saved { "Guardado" } else { "Guardar" }, 62.0, ShotAct::SavePng, false, false),
+        ("qa_pin", "Fijar", 42.0, ShotAct::PinShot, false, false),
+        ("qa_dir", "Carpeta", 50.0, ShotAct::QaOpenFolder, false, false),
+        ("qa_x", "×", 26.0, ShotAct::CloseExit, false, true),
     ];
     let mut bx = 12.0;
     for (id, lbl, bw, act, prim, dng) in btns {
@@ -2729,11 +2783,12 @@ fn render_quick_access_rec_ui(
         theme::TEXT_TERTIARY,
     );
 
-    let btns: [(&str, &str, f32, ShotAct, bool, bool); 4] = [
-        ("qr_ply", "▶ Reproducir", 104.0, ShotAct::QaPlayVideo, true, false),
-        ("qr_cpy", "Copiar archivo", 104.0, ShotAct::QaCopyFile, false, false),
-        ("qr_dir", "Carpeta", 74.0, ShotAct::QaOpenFolder, false, false),
-        ("qr_x", "×", 30.0, ShotAct::CloseExit, false, true),
+    let btns: [(&str, &str, f32, ShotAct, bool, bool); 5] = [
+        ("qr_ply", "▶ Reprod.", 72.0, ShotAct::QaPlayVideo, true, false),
+        ("qr_shr", "Compartir", 76.0, ShotAct::ShareAura, false, false),
+        ("qr_cpy", "Copiar", 68.0, ShotAct::QaCopyFile, false, false),
+        ("qr_dir", "Carpeta", 64.0, ShotAct::QaOpenFolder, false, false),
+        ("qr_x", "×", 28.0, ShotAct::CloseExit, false, true),
     ];
     let mut bx = 12.0;
     for (id, lbl, bw, act, prim, dng) in btns {
@@ -2765,7 +2820,21 @@ fn render_pinned_ui(
     }
     ctx.stroke_rrect(full, 10.0, theme::VIOLET_LIGHT, 1.6);
 
-    if show_chrome && w >= 180.0 {
+    if show_chrome && w >= 250.0 {
+        let btns: [(&str, &str, f32, ShotAct, bool, bool); 4] = [
+            ("pn_cpy", "Copiar", 54.0, ShotAct::CopyShot, true, false),
+            ("pn_shr", "Compartir", 68.0, ShotAct::ShareAura, false, false),
+            ("pn_sav", "Guardar", 60.0, ShotAct::SavePng, false, false),
+            ("pn_x", "×", 26.0, ShotAct::CloseExit, false, true),
+        ];
+        let mut bx = (w - 224.0).max(8.0);
+        for (id, lbl, bw, act, prim, dng) in btns {
+            let br = Rect::new(bx, 8.0, bw, 24.0);
+            draw_pill_btn(ctx, br, lbl, prim, prim, dng, hovered_id == Some(id));
+            hits.push(Hit { id: id.into(), label: lbl.into(), rect: br, act });
+            bx += bw + 4.0;
+        }
+    } else if show_chrome && w >= 180.0 {
         let btns: [(&str, &str, f32, ShotAct, bool, bool); 3] = [
             ("pn_cpy", "Copiar", 58.0, ShotAct::CopyShot, true, false),
             ("pn_sav", "Guardar", 64.0, ShotAct::SavePng, false, false),

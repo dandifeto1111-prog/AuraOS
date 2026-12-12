@@ -8,6 +8,7 @@ use crate::models::{app_data_dir, ShellSettings};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -196,8 +197,158 @@ fn check_remote_manifest_update(url: &str) -> Option<UpdateInfo> {
     })
 }
 
+static AURASPOTIFY_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+
+pub fn auraspotify_needs_update(installed: &str, remote_tag: &str) -> bool {
+    let remote_clean = remote_tag.trim().trim_start_matches(['v', 'V']);
+    if remote_clean.is_empty() {
+        return false;
+    }
+    parse_semver_tuple(remote_clean) > parse_semver_tuple(installed)
+}
+
+fn check_and_update_auraspotify_once() {
+    let inst_dir = app_data_dir();
+    let version_file = inst_dir.join("auraspotify_version.txt");
+    let exe_path = inst_dir.join("AuraSpotify.exe");
+    let has_local_src = Path::new(r"d:\AuraSpotifast\.git").exists();
+    if !has_local_src && !exe_path.exists() && !version_file.exists() {
+        return;
+    }
+
+    let Some(raw_latest) = fetch_https_text("https://api.github.com/repos/crmne/spotifast/releases/latest") else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_latest.trim_start_matches('\u{FEFF}')) else {
+        return;
+    };
+    let Some(tag_name) = val.get("tag_name").and_then(|v| v.as_str()).map(str::trim) else {
+        return;
+    };
+    if tag_name.is_empty() {
+        return;
+    }
+
+    let installed = std::fs::read_to_string(&version_file)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "0.0.0".to_string());
+    if !auraspotify_needs_update(&installed, tag_name) {
+        return;
+    }
+
+    // Path A: Developer machine with source checkout + PowerShell rebase/build script
+    let script_dev = Path::new(r"d:\AURAOS\scripts\aura_spotifast_autoupdate.ps1");
+    let script_inst = inst_dir.join("aura_spotifast_autoupdate.ps1");
+    let script = if has_local_src && script_dev.exists() {
+        Some(script_dev.to_path_buf())
+    } else if has_local_src && script_inst.exists() {
+        Some(script_inst)
+    } else {
+        None
+    };
+
+    if let Some(script_path) = script {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script_path.to_string_lossy(),
+                "-TargetTag",
+                tag_name,
+            ])
+            .status();
+        return;
+    }
+
+    // Path B: End-user machine without Rust toolchain -> download AuraSpotify-windows-x64.exe from AuraOS release
+    let rel_url = format!(
+        "https://api.github.com/repos/dandifeto1111-prog/AuraOS/releases/tags/auraspotify-{tag_name}"
+    );
+    let Some(rel_raw) = fetch_https_text(&rel_url) else {
+        return;
+    };
+    let Ok(rel_val) = serde_json::from_str::<serde_json::Value>(rel_raw.trim_start_matches('\u{FEFF}')) else {
+        return;
+    };
+    let Some(dl_url) = rel_val
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter().find_map(|item| {
+                let name = item.get("name")?.as_str()?;
+                if name.eq_ignore_ascii_case("AuraSpotify-windows-x64.exe") {
+                    item.get("browser_download_url")
+                        .and_then(|u| u.as_str())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        }) else {
+        return;
+    };
+
+    let new_path = inst_dir.join("AuraSpotify.exe.new");
+    let old_path = inst_dir.join("AuraSpotify.exe.old");
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps_cmd = format!(
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
+            dl_url.replace('\'', "''"),
+            new_path.to_string_lossy().replace('\'', "''")
+        );
+        let Ok(st) = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-Command", &ps_cmd])
+            .status() else {
+            return;
+        };
+        if !st.success() {
+            let _ = std::fs::remove_file(&new_path);
+            return;
+        }
+    }
+    if std::fs::metadata(&new_path).map(|m| m.len()).unwrap_or(0) < 1_000_000 {
+        let _ = std::fs::remove_file(&new_path);
+        return;
+    }
+    if old_path.exists() {
+        let _ = std::fs::remove_file(&old_path);
+    }
+    if exe_path.exists() && std::fs::rename(&exe_path, &old_path).is_err() {
+        let _ = std::fs::remove_file(&new_path);
+        return;
+    }
+    if std::fs::rename(&new_path, &exe_path).is_ok() {
+        let _ = std::fs::write(&version_file, tag_name.trim_start_matches(['v', 'V']));
+    } else if old_path.exists() {
+        let _ = std::fs::rename(&old_path, &exe_path);
+    }
+}
+
+/// Spawns a background watcher every 6h to keep AuraSpotify synced with upstream crmne/spotifast releases.
+pub fn spawn_auraspotify_watcher() {
+    if cfg!(test) || AURASPOTIFY_WATCHER_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(15));
+        loop {
+            check_and_update_auraspotify_once();
+            std::thread::sleep(Duration::from_secs(6 * 3600));
+        }
+    });
+}
+
 /// Spawns a silent background update watcher (checks 8s after start, local dev every 60s, remote every 5 min)
 pub fn spawn_update_watcher(settings: ShellSettings) -> Receiver<UpdateInfo> {
+    spawn_auraspotify_watcher();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(8));
@@ -234,5 +385,18 @@ pub fn trigger_apply_update(info: &UpdateInfo) {
             .arg("--silent-update")
             .current_dir(&inst_dir)
             .spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auraspotify_semver_upgrade_detection() {
+        assert!(auraspotify_needs_update("0.17.3", "v0.18.0"));
+        assert!(auraspotify_needs_update("0.18.0", "v0.18.1"));
+        assert!(!auraspotify_needs_update("0.18.0", "v0.18.0"));
+        assert!(!auraspotify_needs_update("0.18.2", "v0.18.0"));
     }
 }

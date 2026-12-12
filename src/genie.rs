@@ -34,7 +34,7 @@ extern "system" {
 
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowPlacement, GetWindowRect, IsIconic,
-    IsWindow, IsWindowVisible, RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    IsWindow, IsWindowVisible, RegisterClassW, SetWindowPos, ShowWindow,
     HWND_TOPMOST, SHOW_WINDOW_CMD, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_MINIMIZE,
     SW_RESTORE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WNDCLASSW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -994,7 +994,7 @@ impl GenieAnimator {
                     unsafe {
                         if IsWindow(act.target_hwnd).as_bool() {
                             instant_show_no_dwm_anim(act.target_hwnd, SW_RESTORE);
-                            let _ = SetForegroundWindow(act.target_hwnd);
+                            crate::win32_shell::bring_to_front(act.target_hwnd);
                         }
                     }
                 }

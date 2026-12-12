@@ -1,0 +1,584 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 4224223..714d81c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -428,10 +428,11 @@ hyper-proxy2 = { git = "https://github.com/crmne/hyper-proxy2", rev = "efca48113
+ # audio key is refused (#1878).
+ # Every librespot crate comes from the fork so one copy exists. Drop each
+ # patch once upstream merges it.
+-librespot-audio = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
+-librespot-connect = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
+-librespot-core = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
+-librespot-metadata = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
+-librespot-oauth = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
+-librespot-playback = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
+-librespot-protocol = { git = "https://github.com/crmne/librespot", rev = "46053103d75932e3fa66250d794d4dd827e67c93" }
++# Base crmne/librespot rev: 46053103d75932e3fa66250d794d4dd827e67c93 + patches/librespot-dj.patch (Spotify AI DJ / DJ Livi + narration)
++librespot-audio = { path = "vendor/librespot/audio" }
++librespot-connect = { path = "vendor/librespot/connect" }
++librespot-core = { path = "vendor/librespot/core" }
++librespot-metadata = { path = "vendor/librespot/metadata" }
++librespot-oauth = { path = "vendor/librespot/oauth" }
++librespot-playback = { path = "vendor/librespot/playback" }
++librespot-protocol = { path = "vendor/librespot/protocol" }
+diff --git a/src/app.rs b/src/app.rs
+index 2d1e9eb..0644b8c 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -541,7 +541,7 @@ pub struct App {
+     pub taskbar_hiding_supported: bool,
+     #[cfg(any(test, feature = "demo"))]
+     pub demo_windows_controls: bool,
+-    applied_dark: Option<bool>,
++    pub(crate) applied_dark: Option<bool>,
+     /// Reveals new colours from the middle of the window outwards.
+     theme_transition: fastframe_theme::Transition,
+     /// Whether colour changes are revealed. Tests that check which palette
+@@ -5966,12 +5966,14 @@ impl App {
+             }
+         }
+         let dark = ctx.theme() == egui::Theme::Dark;
+-        let palette = self.custom_palette(dark).unwrap_or_else(|| {
+-            if dark {
+-                Palette::dark()
+-            } else {
+-                Palette::light()
+-            }
++        let palette = crate::aura_spicetify::active_palette().unwrap_or_else(|| {
++            self.custom_palette(dark).unwrap_or_else(|| {
++                if dark {
++                    Palette::dark()
++                } else {
++                    Palette::light()
++                }
++            })
+         });
+         if self.applied_dark != Some(dark) || self.palette != palette {
+             // The first colours need no reveal, and the mini player's window
+@@ -6304,11 +6306,42 @@ impl App {
+         self.taskbar_hiding_supported || self.windows_controls_visible()
+     }
+ 
++    fn handle_aura_ipc_commands(&mut self) {
++        let duration_ms = self.now_playing().map_or(0, |now| now.duration_ms);
++        let cmds = crate::aura_ipc::poll_commands(duration_ms);
++        self.actions.extend(cmds);
++    }
++
+     fn sync_media_controls(&mut self, ctx: &egui::Context) {
+         let art_file = self
+             .now_playing()
+             .and_then(|now| now.art_url)
+             .and_then(|url| self.media_art_file(ctx, &url));
++        if let Some(now) = self.now_playing() {
++            let artists_str = if !now.artists.is_empty() {
++                now.artists
++                    .iter()
++                    .map(|a| a.name.as_str())
++                    .collect::<Vec<_>>()
++                    .join(", ")
++            } else {
++                now.subtitle.clone()
++            };
++            crate::aura_ipc::publish_now_playing(
++                Some(now.title.as_str()),
++                Some(artists_str.as_str()),
++                Some(now.album_name.as_str()).filter(|s| !s.is_empty()),
++                now.art_url
++                    .as_deref()
++                    .filter(|url| !url.starts_with(crate::local_tags::ART_SCHEME)),
++                art_file.as_deref(),
++                now.playing,
++                now.position_ms,
++                now.duration_ms,
++            );
++        } else {
++            crate::aura_ipc::publish_now_playing(None, None, None, None, None, false, 0, 0);
++        }
+         let state = match self.now_playing() {
+             Some(now) => MediaState {
+                 // Still loading reads as paused: Play resumes it.
+@@ -6747,9 +6780,7 @@ impl App {
+                         .collect()
+                 })
+             });
+-            if let Some(mut playlists) = playlists {
+-                playlists
+-                    .retain(|playlist| playlist.uri != crate::made_for_you::UNSUPPORTED_DJ_URI);
++            if let Some(playlists) = playlists {
+                 home.made_for_you = Loadable::Loaded(playlists);
+                 home.made_for_you_personalized = personalized;
+             }
+@@ -11262,14 +11293,19 @@ impl App {
+         // Shuffle applies across contexts until disabled. A selected row still
+         // starts first; otherwise choose a random starting track.
+         let mut request = request;
++        let is_dj = request
++            .context_uri
++            .as_deref()
++            .is_some_and(crate::aura_dj::is_dj_uri);
+         self.queue_shuffle_pending = None;
+-        if shuffle_first {
++        if shuffle_first && !is_dj {
+             self.shuffle_wanted = true;
+             self.shuffle_set_at = Some(Instant::now());
+             self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+         }
+-        let shuffle = shuffle_first || self.shuffle_wanted;
+-        if request.offset_uri.is_none()
++        let shuffle = !is_dj && (shuffle_first || self.shuffle_wanted);
++        if !is_dj
++            && request.offset_uri.is_none()
+             && request.offset_position.is_none()
+             && request.uris.is_empty()
+             && let Some(context) = request.context_uri.as_deref()
+@@ -11332,13 +11368,25 @@ impl App {
+             shuffle: shuffle.then_some(true),
+             at: Instant::now(),
+         });
+-        self.queue_start_pending = Some(self.target());
+-        // Held for Soloist, never handed to the built-in player meanwhile.
+-        if self.soloist_waiting() {
++        let target = if is_dj {
++            if self.local.connected || self.local_player_coming() || self.local_ready {
++                if self.local_device_id.is_some() {
++                    self.selected_device = self.local_device_id.clone();
++                }
++                Target::Local
++            } else {
++                self.target()
++            }
++        } else {
++            self.target()
++        };
++        self.queue_start_pending = Some(target.clone());
++        // Held for Soloist, never handed to the built-in player meanwhile (unless AI DJ routes locally).
++        if !is_dj && self.soloist_waiting() {
+             self.queued_play = Some(request);
+             return;
+         }
+-        match self.target() {
++        match target {
+             Target::Local if !self.local.connected => {
+                 // Hold the request while the local engine reconnects.
+                 self.queued_play = Some(request);
+@@ -15025,6 +15073,13 @@ impl App {
+     }
+ 
+     fn check_for_updates(&mut self, manual: bool) {
++        if cfg!(windows) && !cfg!(test) {
++            if manual {
++                crate::aura_updater::check_now();
++                self.toast("Buscando actualizaciones de AuraSpotify...");
++            }
++            return;
++        }
+         if self.update_checking
+             || (self.offline && self.update_source.is_github())
+             || !matches!(
+@@ -15270,6 +15325,7 @@ impl App {
+         self.handle_events();
+         self.open_pending_link();
+         self.handle_media_commands();
++        self.handle_aura_ipc_commands();
+         self.sync_power(ctx);
+         self.sync_motion(ctx);
+         self.handle_tray();
+@@ -15573,7 +15629,8 @@ impl App {
+             deadlines.push(self.last_eviction + EVICT_EVERY);
+         }
+         // A check or a download on its way wakes the app when it answers.
+-        if self.settings.check_for_updates
++        if !(cfg!(windows) && !cfg!(test))
++            && self.settings.check_for_updates
+             && !self.offline
+             && !self.downloads_wait()
+             && !self.update_checking
+@@ -15732,9 +15789,9 @@ impl App {
+     /// Keeps the current track in the window and taskbar title (#94).
+     fn sync_window_title(&mut self, ctx: &egui::Context) {
+         let title = match self.now_playing().filter(|now| now.playing) {
+-            Some(now) if now.subtitle.is_empty() => format!("{} - Spotifast", now.title),
++            Some(now) if now.subtitle.is_empty() => format!("{} - AuraSpotify", now.title),
+             Some(now) => format!("{} - {}", now.subtitle, now.title),
+-            None => "Spotifast".to_string(),
++            None => "AuraSpotify".to_string(),
+         };
+         if title != self.window_title {
+             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+diff --git a/src/backend.rs b/src/backend.rs
+index 36991ee..cc3f186 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -5635,9 +5635,8 @@ fn shared_made_for_you_match(playlist: &Playlist, term: &str) -> bool {
+             && name.strip_prefix("Daily Mix ").is_some_and(|number| {
+                 !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit())
+             }));
+-    matches_name
+-        && playlist.uri != UNSUPPORTED_DJ_URI
+-        && playlist.owner.id.as_deref() == Some("spotify")
++    let _ = UNSUPPORTED_DJ_URI;
++    matches_name && playlist.owner.id.as_deref() == Some("spotify")
+ }
+ 
+ /// Searches through the shared app only when the playback-session read fails.
+@@ -10342,7 +10341,7 @@ mod tests {
+         assert!(!shared_made_for_you_match(&playlist, "Daily Mix"));
+         playlist.owner.id = Some("spotify".into());
+         playlist.uri = UNSUPPORTED_DJ_URI.into();
+-        assert!(!shared_made_for_you_match(&playlist, "Daily Mix"));
++        assert!(shared_made_for_you_match(&playlist, "Daily Mix"));
+     }
+ 
+     #[tokio::test]
+diff --git a/src/entrypoint.rs b/src/entrypoint.rs
+index 0fd6390..00d157d 100644
+--- a/src/entrypoint.rs
++++ b/src/entrypoint.rs
+@@ -484,11 +484,15 @@ pub(crate) fn run() -> eframe::Result<()> {
+     {
+         log::warn!("unable to set the Dock icon: {error}");
+     }
++    #[cfg(windows)]
++    {
++        spotifast::aura_updater::cleanup_old_binary();
++        spotifast::aura_updater::start_background_watcher();
++    }
+     let mut settings = settings::Settings::load(&dirs.settings_file());
+-    // An update an earlier run downloaded installs now, before anything
+-    // opens, when it installs on its own. The helper relaunches the new
+-    // version with this launch's link and options; it shows the window,
+-    // as every restart after an update does, to confirm it started.
++    // On Windows AuraSpotify uses its own overlay+DJ auto-updater so stock
++    // fastframe-update never replaces AuraSpotify.exe with unpatched Spotifast.
++    #[cfg(not(windows))]
+     if guarded {
+         let newest_run = spotifast::updates::policy::newest_run(
+             spotifast::updates::VERSION,
+@@ -907,7 +911,7 @@ fn native_options(
+         app_icon()
+     };
+     let viewport = egui::ViewportBuilder::default()
+-        .with_title("Spotifast")
++        .with_title("AuraSpotify")
+         .with_app_id(app_id)
+         .with_taskbar(true)
+         .with_icon(icon);
+diff --git a/src/lib.rs b/src/lib.rs
+index 104fb08..549ff98 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -3,6 +3,10 @@
+ pub mod account_cache;
+ pub mod api;
+ pub mod app;
++pub mod aura_dj;
++pub mod aura_ipc;
++pub mod aura_spicetify;
++pub mod aura_updater;
+ #[cfg(target_os = "linux")]
+ pub mod appearance;
+ pub mod auth;
+diff --git a/src/made_for_you.rs b/src/made_for_you.rs
+index bd8fefc..5b80c6f 100644
+--- a/src/made_for_you.rs
++++ b/src/made_for_you.rs
+@@ -365,9 +365,7 @@ fn parse_page(body: serde_json::Value) -> Result<ShelfPage, ApiError> {
+             let Some(uri) = data.get("uri").and_then(|value| value.as_str()) else {
+                 continue;
+             };
+-            if uri == UNSUPPORTED_DJ_URI {
+-                continue;
+-            }
++            let _ = UNSUPPORTED_DJ_URI;
+             let Some(id) = uri
+                 .strip_prefix("spotify:playlist:")
+                 .filter(|id| id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+@@ -486,7 +484,7 @@ mod tests {
+         assert!(result.playlists.is_empty());
+     }
+ 
+-    /// Excludes the DJ context by URI while retaining ordinary DJ-named lists.
++    /// Retains the canonical DJ context alongside ordinary DJ-named playlists.
+     #[test]
+     fn unsupported_dj_context_is_omitted_without_hiding_dj_named_playlists() {
+         let result = parse_page(shelf(json!([
+@@ -494,8 +492,9 @@ mod tests {
+             {"content":{"data":{"__typename":"Playlist","uri":"spotify:playlist:1234567890123456789012","name":"DJ Mix"}}}
+         ]))).unwrap();
+         assert_eq!(result.count, 2);
+-        assert_eq!(result.playlists.len(), 1);
+-        assert_eq!(result.playlists[0].name, "DJ Mix");
++        assert_eq!(result.playlists.len(), 2);
++        assert_eq!(result.playlists[0].name, "DJ");
++        assert_eq!(result.playlists[1].name, "DJ Mix");
+     }
+ 
+     /// Stops paging according to the response's raw item count and total.
+diff --git a/src/ui/collection.rs b/src/ui/collection.rs
+index 1d2ba7c..f0c5064 100644
+--- a/src/ui/collection.rs
++++ b/src/ui/collection.rs
+@@ -2811,6 +2811,10 @@ pub fn top_songs(app: &mut App, ui: &mut egui::Ui) {
+ }
+ 
+ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
++    if crate::aura_dj::is_dj_id(id) {
++        crate::aura_dj::draw_dj_page(app, ui);
++        return;
++    }
+     if !app.playlist_pages.contains_key(id) {
+         app.ensure_loaded(Page::Playlist(id.to_string()));
+     }
+diff --git a/src/ui/mod.rs b/src/ui/mod.rs
+index 9dac13c..13a0ea3 100644
+--- a/src/ui/mod.rs
++++ b/src/ui/mod.rs
+@@ -347,6 +347,7 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
+             // page casts a shadow under the header instead.
+             ui.spacing_mut().scroll.fade.strength = 0.0;
+             topbar::show(app, ui);
++            crate::aura_updater::draw_top_banner(ui, &app.palette);
+             // One banner at a time: a song that will not play matters more
+             // than a slow app, which waits its turn.
+             if app.dialog.is_none() && page != Page::Settings {
+@@ -658,8 +659,17 @@ fn controls_reservation(
+     space
+ }
+ 
+-/// Left-hand Linux controls sit above the sidebar's navigation rows.
++/// Left-hand controls (Linux GNOME layout or AuraOS macOS-style traffic lights on Windows)
++/// sit above the sidebar's navigation rows.
+ pub(super) fn linux_left_controls_inset(ctx: &egui::Context) -> f32 {
++    if cfg!(windows) {
++        let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
++        return if fastframe_titlebar::enabled() && !fullscreen {
++            34.0
++        } else {
++            0.0
++        };
++    }
+     if !cfg!(target_os = "linux") {
+         return 0.0;
+     }
+@@ -677,6 +687,14 @@ pub(super) fn window_controls_reservation(
+     lyrics: bool,
+     topbar_width: f32,
+ ) -> WindowControlsReservation {
++    if cfg!(windows) {
++        return WindowControlsReservation {
++            topbar_width: 0.0,
++            topbar_top: 0.0,
++            queue_top: 0.0,
++            lyrics_top: 0.0,
++        };
++    }
+     controls_reservation(
+         fastframe_titlebar::footprint(ctx, theme::CUSTOM_TOP_BAR_HEIGHT),
+         queue,
+@@ -685,32 +703,142 @@ pub(super) fn window_controls_reservation(
+     )
+ }
+ 
+-/// Draws the caption buttons over the window's top corners in the palette's
+-/// colours: Windows' glyphs in the secondary text colour, GNOME's round
+-/// buttons in the text colour on the hover surface.
++/// Draws the caption buttons: AuraOS macOS-style traffic lights on the top-left
++/// on Windows when custom titlebar is active, or delegates to `fastframe_titlebar` elsewhere.
+ fn caption_buttons(ui: &mut egui::Ui, palette: &theme::Palette, locale: crate::i18n::Locale) {
+-    use crate::i18n::gettext;
+-    let style = fastframe_titlebar::Style {
+-        icon: if cfg!(target_os = "linux") {
+-            palette.text
+-        } else {
+-            palette.secondary
+-        },
+-        button: palette.surface_hover,
+-        header_height: theme::CUSTOM_TOP_BAR_HEIGHT,
+-    };
+-    // Literal calls, so xgettext extracts each label.
+-    let minimize = gettext(locale, "Minimize");
+-    let maximize = gettext(locale, "Maximize");
+-    let restore = gettext(locale, "Restore");
+-    let close = gettext(locale, "Close");
+-    let labels = fastframe_titlebar::Labels {
+-        minimize: &minimize,
+-        maximize: &maximize,
+-        restore: &restore,
+-        close: &close,
+-    };
+-    fastframe_titlebar::controls(ui, &style, &labels);
++    #[cfg(windows)]
++    {
++        if !fastframe_titlebar::enabled()
++            || ui
++                .ctx()
++                .input(|input| input.viewport().fullscreen.unwrap_or(false))
++        {
++            return;
++        }
++        let ctx = ui.ctx().clone();
++        let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
++        let top_left = ui.max_rect().min;
++        let radius = 6.0_f32;
++        let y = top_left.y + 18.0;
++        let xs = [top_left.x + 18.0, top_left.x + 38.0, top_left.x + 58.0];
++        let cluster_rect = Rect::from_min_max(
++            egui::pos2(xs[0] - 10.0, y - 10.0),
++            egui::pos2(xs[2] + 10.0, y + 10.0),
++        );
++        let group_hovered = ctx.input(|input| {
++            input
++                .pointer
++                .interact_pos()
++                .is_some_and(|p| cluster_rect.contains(p))
++        });
++
++        let defs = [
++            (
++                "aura-tl-close",
++                xs[0],
++                Color32::from_rgb(0xFF, 0x5F, 0x57),
++                Color32::from_rgb(0x74, 0x0E, 0x0A),
++                0u8,
++            ),
++            (
++                "aura-tl-min",
++                xs[1],
++                Color32::from_rgb(0xFE, 0xBC, 0x2E),
++                Color32::from_rgb(0x78, 0x4E, 0x00),
++                1u8,
++            ),
++            (
++                "aura-tl-max",
++                xs[2],
++                Color32::from_rgb(0x28, 0xC8, 0x40),
++                Color32::from_rgb(0x0B, 0x57, 0x16),
++                2u8,
++            ),
++        ];
++        egui::Area::new(egui::Id::unique("aura_traffic_lights"))
++            .order(egui::Order::Foreground)
++            .fixed_pos(cluster_rect.min)
++            .show(&ctx, |ui| {
++                for (id_str, cx, fill, glyph_col, kind) in defs {
++                    let center = egui::pos2(cx, y);
++                    let hit = Rect::from_center_size(center, egui::vec2(16.0, 16.0));
++                    let resp = ui.interact(hit, egui::Id::unique(id_str), egui::Sense::click());
++                    let painter = ui.painter();
++                    painter.circle_filled(center, radius, fill);
++                    painter.circle_stroke(
++                        center,
++                        radius,
++                        Stroke::new(0.75, Color32::from_black_alpha(38)),
++                    );
++                    if group_hovered || resp.hovered() {
++                        match kind {
++                            0 => {
++                                let d = 2.5;
++                                let s = Stroke::new(1.3, glyph_col);
++                                painter.line_segment(
++                                    [center - egui::vec2(d, d), center + egui::vec2(d, d)],
++                                    s,
++                                );
++                                painter.line_segment(
++                                    [center + egui::vec2(d, -d), center + egui::vec2(-d, d)],
++                                    s,
++                                );
++                            }
++                            1 => {
++                                let s = Stroke::new(1.4, glyph_col);
++                                painter.line_segment(
++                                    [center - egui::vec2(3.0, 0.0), center + egui::vec2(3.0, 0.0)],
++                                    s,
++                                );
++                            }
++                            _ => {
++                                let s = Stroke::new(1.25, glyph_col);
++                                painter.rect_stroke(
++                                    Rect::from_center_size(center, egui::vec2(5.0, 5.0)),
++                                    0.5,
++                                    s,
++                                    egui::StrokeKind::Middle,
++                                );
++                            }
++                        }
++                    }
++                    if resp.clicked() {
++                        match kind {
++                            0 => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
++                            1 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
++                            _ => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized)),
++                        }
++                    }
++                }
++            });
++        let _ = (palette, locale);
++        return;
++    }
++    #[cfg(not(windows))]
++    {
++        use crate::i18n::gettext;
++        let style = fastframe_titlebar::Style {
++            icon: if cfg!(target_os = "linux") {
++                palette.text
++            } else {
++                palette.secondary
++            },
++            button: palette.surface_hover,
++            header_height: theme::CUSTOM_TOP_BAR_HEIGHT,
++        };
++        // Literal calls, so xgettext extracts each label.
++        let minimize = gettext(locale, "Minimize");
++        let maximize = gettext(locale, "Maximize");
++        let restore = gettext(locale, "Restore");
++        let close = gettext(locale, "Close");
++        let labels = fastframe_titlebar::Labels {
++            minimize: &minimize,
++            maximize: &maximize,
++            restore: &restore,
++            close: &close,
++        };
++        fastframe_titlebar::controls(ui, &style, &labels);
++    }
+ }
+ 
+ pub fn blend(base: Color32, tint: Color32, amount: f32) -> Color32 {
+diff --git a/src/ui/settings.rs b/src/ui/settings.rs
+index df1e4ee..39b7da1 100644
+--- a/src/ui/settings.rs
++++ b/src/ui/settings.rs
+@@ -1661,6 +1661,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
+         });
+     }
+ 
++    if crate::aura_spicetify::draw_studio_panel(ui, &palette) {
++        app.applied_dark = None;
++    }
++
+     let proxy = gettext(locale, "Proxy");
+     let proxy_rows = [RowText::new(
+         gettext(locale, "Mode, host, port, username and password"),
+@@ -2466,6 +2470,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
+     if section_matches(&needle, &updates, &update_rows) {
+         any_visible = true;
+         section(ui, &palette, &updates, |ui| {
++            crate::aura_updater::draw_settings_panel(ui, &palette);
+             filtered_row(ui, &palette, &needle, &updates, &update_rows[0], |ui| {
+                 if widgets::switch(
+                     ui,
+diff --git a/src/ui/sidebar.rs b/src/ui/sidebar.rs
+index c2a48a4..cae7a5b 100644
+--- a/src/ui/sidebar.rs
++++ b/src/ui/sidebar.rs
+@@ -1047,6 +1047,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
+     {
+         app.actions.push(Action::FocusSearch);
+     }
++    let dj_page = Page::Playlist(crate::aura_dj::DJ_PLAYLIST_ID.to_owned());
++    if nav_row(ui, &palette, Icon::Sparkles, "DJ", page == dj_page).clicked() {
++        app.actions.push(Action::Open(dj_page));
++    }
+     ui.add_space(10.0);
+     ui.painter().hline(
+         ui.max_rect().x_range().shrink(4.0),

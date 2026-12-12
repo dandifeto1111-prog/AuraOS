@@ -400,9 +400,9 @@ pub fn render_bloom_dock_at(
         hits.push(HitRegion {
             id: "bd_taskview".into(),
             rect: tv_r.inset(-3.0, -4.0),
-            action: Action::ToggleOverview,
-            right_action: Some(Action::ToggleModeWheel),
-            tooltip: Some("Vista de Tareas / Actividades (Alt+Space)".into()),
+            action: Action::ToggleAppSwitcher,
+            right_action: Some(Action::ToggleOverview),
+            tooltip: Some("Cambiar de app (Win+Tab)".into()),
             slider: None,
         });
         x += TILE_STEP;

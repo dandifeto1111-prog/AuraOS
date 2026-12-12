@@ -1,6 +1,6 @@
 [package]
 name = "aura_os"
-version = "6.2.0"
+version = "6.4.0"
 edition = "2021"
 
 [[bin]]
@@ -67,6 +67,21 @@ path = "src/bin/aura_builder.rs"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 windows-core = "0.58"
+localsend-rs = { version = "0.2.0", default-features = false, features = ["https"] }
+mdns-sd = "0.22.1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "fs", "io-util"] }
+prost = "0.14"
+p256 = { version = "0.13", features = ["ecdh"] }
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+aes = "0.8"
+cbc = "0.1"
+cipher = "0.4"
+base64 = "0.22"
+hex = "0.4"
+if-addrs = "0.13"
+windows-capture = "2.0.1"
 
 [dependencies.windows]
 version = "0.58"
@@ -79,12 +94,17 @@ features = [
     "UI_Notifications",
     "UI_Notifications_Management",
     "Devices_Radios",
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
     "Networking_Connectivity",
     "Networking_NetworkOperators",
     "Data_Pdf",
     "Storage",
     "Storage_Streams",
     "Graphics_Imaging",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
     "Media_Control",
     "Media_Ocr",
     "Win32_Foundation",
@@ -117,6 +137,8 @@ features = [
     "Win32_System_Memory",
     "Win32_System_SystemServices",
     "Win32_System_Variant",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
     "Win32_System_Threading",
     "Win32_System_SystemInformation",
     "Win32_System_ProcessStatus",

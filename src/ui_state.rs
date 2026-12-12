@@ -51,6 +51,9 @@ pub enum Action {
     // Top Bar & Global Panels
     ToggleOverview,
     ToggleModeWheel,
+    ToggleAppSwitcher,
+    AppSwitcherStep(isize),
+    AppSwitcherCommit,
     SelectWheelMode(ShellMode),
     ClickModeTab(ShellMode),
     LaunchAuraFiles(Option<String>),
@@ -205,6 +208,31 @@ pub enum Action {
     BloomToggleEdgeShine,
     BloomCycleNotchMode,
     BloomCycleDockMode,
+
+    // v6.3 AuraShare (LocalSend v2.1 + Quick Share)
+    ShareRefreshPeers,
+    ShareSendFilesToPeer(String),
+    SharePickAnyFile,
+    ShareSendClipboardText,
+    ShareClipItem(usize),
+    ShareCancelDraft,
+    ShareAcceptOffer(String),
+    ShareDeclineOffer(String),
+    ShareToggleEnabled,
+    ShareToggleAutoAccept,
+    ShareOpenFolder,
+    ShareOpenControlTab,
+    OpenShareWindow,
+    CloseShareWindow,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShareOutgoingDraft {
+    pub paths: Vec<std::path::PathBuf>,
+    pub text: Option<String>,
+    pub label: String,
+    pub source_app: String,
+    pub created_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -424,6 +452,25 @@ pub struct AppState {
     pub bloom_bri_hud_until: Option<Instant>,
     pub bloom_bri_hud_x: Spring,
     pub bloom_agents: AgentAlertState,
+    pub aura_share_snap: crate::aura_share::ShareSnapshot,
+    pub share_draft: Option<ShareOutgoingDraft>,
+    pub share_win_open: bool,
+    pub share_win_anim: Tween,
+    pub share_win_last_closed: Option<Instant>,
+    pub share_win_x: i32,
+    pub share_win_y: i32,
+    pub share_radar_phase: f32,
+    pub share_active_peer_id: Option<String>,
+    pub share_transfer_flash: Option<(bool, String, Instant)>,
+
+    // Minimalist Rust Win+Tab App Switcher
+    pub switcher_open: bool,
+    pub switcher_items: Vec<RunningWindow>,
+    pub switcher_selected: usize,
+    pub switcher_anim: Spring,
+    pub switcher_pill_x: Spring,
+    pub switcher_scroll_x: f32,
+    pub switcher_last_closed: Option<Instant>,
 }
 
 impl AppState {
@@ -608,6 +655,23 @@ impl AppState {
             bloom_bri_hud_until: None,
             bloom_bri_hud_x: Spring::new(0.0, 460.0, 34.0),
             bloom_agents: AgentAlertState::default(),
+            aura_share_snap: crate::aura_share::ShareSnapshot::default(),
+            share_draft: None,
+            share_win_open: false,
+            share_win_anim: Tween::new(0.0),
+            share_win_last_closed: None,
+            share_win_x: ((sw - 492) / 2).max(16),
+            share_win_y: ((sh - 590) / 2).max(48),
+            share_radar_phase: 0.0,
+            share_active_peer_id: None,
+            share_transfer_flash: None,
+            switcher_open: false,
+            switcher_items: Vec::new(),
+            switcher_selected: 0,
+            switcher_anim: Spring::new(0.0, 520.0, 34.0),
+            switcher_pill_x: Spring::new(0.0, 620.0, 38.0),
+            switcher_scroll_x: 0.0,
+            switcher_last_closed: None,
         }
     }
 

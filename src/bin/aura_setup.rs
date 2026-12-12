@@ -1830,6 +1830,7 @@ fn register_suite_file_associations(install_dir: &Path) {
             set_reg_sz(HKEY_CURRENT_USER, r"Software\Classes\.apk", None, "AuraOS.APK");
         }
     }
+    aura_os::aura_share::register_windows_context_menu(install_dir);
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
@@ -1846,16 +1847,123 @@ fn apply_safe_windows_polish() {
     set_reg_dword(HKEY_CURRENT_USER, adv, "TaskbarMn", 0);
 }
 
+fn patch_apb_script_source(src: &str, low_spec: bool) -> String {
+    let mut out = src.to_string();
+
+    // 1. Guard missing Microsoft Store store.db before calling icacls
+    for flag in ["/deny *S-1-1-0:F", "/grant *S-1-1-0:F"] {
+        let orig = format!(
+            "\"icacls \\\"$Env:LocalAppData\\\\Packages\\\\Microsoft.WindowsStore_8wekyb3d8bbwe\\\\LocalState\\\\store.db\\\" {}\"",
+            flag
+        );
+        let safe = format!(
+            "\"if (Test-Path \\\"$Env:LocalAppData\\\\Packages\\\\Microsoft.WindowsStore_8wekyb3d8bbwe\\\\LocalState\\\\store.db\\\") {{ icacls \\\"$Env:LocalAppData\\\\Packages\\\\Microsoft.WindowsStore_8wekyb3d8bbwe\\\\LocalState\\\\store.db\\\" {} }}\"",
+            flag
+        );
+        out = out.replace(&orig, &safe);
+    }
+
+    // 2. Generous hardware-aware deadlines for slow storage/CPU PCs (DISM/WindowsAI/RemoveEdge)
+    let heavy_secs = if low_spec { 1800 } else { 1200 };
+    let old_guided_fn = "function Get-WinUtilGuidedTimeoutSeconds {\r\n    param(\r\n        [Parameter(Mandatory)][string]$Key,\r\n        [ValidateSet('Auto', 'General', 'Service', 'Task')][string]$Kind = 'Auto'\r\n    )\r\n    if ($Key -eq 'WPFTweaksDiskCleanup') { return 900 }\r\n    $entry = $sync.configs.tweaks.$Key\r\n    if ($Kind -in @('Service', 'Task') -\r\n        or ($Kind -eq 'Auto' -and ($entry.service -or $entry.scheduledTask))) { return 120 }\r\n    return 300\r\n}";
+    let old_guided_lf = old_guided_fn.replace("\r\n", "\n");
+    let old_guided_exact = "    if ($Key -eq 'WPFTweaksDiskCleanup') { return 900 }\r\n    $entry = $sync.configs.tweaks.$Key\r\n    if ($Kind -in @('Service', 'Task') -or\r\n        ($Kind -eq 'Auto' -and ($entry.service -or $entry.scheduledTask))) { return 120 }\r\n    return 300";
+    let old_guided_exact_lf = old_guided_exact.replace("\r\n", "\n");
+    let new_guided = format!(
+        "    if ($Key -in @('WPFTweaksDiskCleanup', 'WPFTweaksWindowsAI', 'WPFTweaksRemoveCopilot', 'WPFTweaksRemoveEdge')) {{ return {} }}\n    $entry = $sync.configs.tweaks.$Key\n    if ($Kind -in @('Service', 'Task') -or\n        ($Kind -eq 'Auto' -and ($entry.service -or $entry.scheduledTask))) {{ return 240 }}\n    return 600",
+        heavy_secs
+    );
+    if out.contains(old_guided_exact) {
+        out = out.replace(old_guided_exact, &new_guided.replace('\n', "\r\n"));
+    } else if out.contains(&old_guided_exact_lf) {
+        out = out.replace(&old_guided_exact_lf, &new_guided);
+    } else if out.contains(&old_guided_lf) {
+        out = out.replace(&old_guided_lf, &new_guided);
+    } else {
+        out = out.replace(
+            "if ($Key -eq 'WPFTweaksDiskCleanup') { return 900 }",
+            &format!(
+                "if ($Key -in @('WPFTweaksDiskCleanup', 'WPFTweaksWindowsAI', 'WPFTweaksRemoveCopilot', 'WPFTweaksRemoveEdge')) {{ return {} }}",
+                heavy_secs
+            ),
+        );
+    }
+
+    // 3. Windows AI worker timeout
+    out = out.replace(
+        "param([ValidateRange(1, 3600)][int]$TimeoutSeconds = 300)",
+        &format!("param([ValidateRange(1, 3600)][int]$TimeoutSeconds = {})", heavy_secs),
+    );
+
+    // 4. Do not abort remaining tweaks when one heavy step hits its deadline
+    for crlf in [true, false] {
+        let sep = if crlf { "\r\n" } else { "\n" };
+        let old_abort = format!(
+            "if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) {{{s}                $message = \"Tiempo de espera agotado en $Key ($TimeoutSeconds s). Plan interrumpido; los pasos restantes no se ejecutaron. Los cambios anteriores se conservan. Windows o un proceso externo podria seguir trabajando; espera a que termine antes de reintentar o reiniciar.\"{s}                $sync.GuidedApplyInterrupted = [pscustomobject]@{{ Key = $Key; TimeoutSeconds = $TimeoutSeconds; Message = $message }}{s}                throw [TimeoutException]::new($message){s}            }}",
+            s = sep
+        );
+        let new_continue = format!(
+            "if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) {{{s}                Write-WinUtilLog -Level 'WARN' -Component 'Guided' -Message \"Tiempo de espera agotado en $Key ($TimeoutSeconds s); continuando con los pasos restantes...\"{s}                Step-WinUtilGuidedJob -Status \"$status (omitido por tiempo)\" -Percent $percent{s}                return{s}            }}",
+            s = sep
+        );
+        out = out.replace(&old_abort, &new_continue);
+    }
+
+    out
+}
+
+pub fn patch_apb_optimizer_script(raw_bytes: &[u8], low_spec: bool) -> Vec<u8> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let Ok(wrapper) = std::str::from_utf8(raw_bytes) else {
+        return raw_bytes.to_vec();
+    };
+    let marker = "FromBase64String(@\"";
+    let Some(m_idx) = wrapper.find(marker) else {
+        return raw_bytes.to_vec();
+    };
+    let b64_start = m_idx + marker.len();
+    let Some(end_rel) = wrapper[b64_start..].find("\"@") else {
+        return raw_bytes.to_vec();
+    };
+    let b64_end = b64_start + end_rel;
+    let compact_b64: String = wrapper[b64_start..b64_end]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let Ok(decoded_bytes) = STANDARD.decode(compact_b64.as_bytes()) else {
+        return raw_bytes.to_vec();
+    };
+    let Ok(decoded_src) = String::from_utf8(decoded_bytes) else {
+        return raw_bytes.to_vec();
+    };
+    let patched_src = patch_apb_script_source(&decoded_src, low_spec);
+    let reencoded = STANDARD.encode(patched_src.as_bytes());
+    let mut wrapped_b64 = String::with_capacity(reencoded.len() + reencoded.len() / 76 + 8);
+    wrapped_b64.push('\n');
+    for chunk in reencoded.as_bytes().chunks(76) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            wrapped_b64.push_str(line);
+            wrapped_b64.push('\n');
+        }
+    }
+    let mut out = String::with_capacity(wrapper.len() + 64);
+    out.push_str(&wrapper[..b64_start]);
+    out.push_str(&wrapped_b64);
+    out.push_str(&wrapper[b64_end..]);
+    out.into_bytes()
+}
+
 fn run_on_demand_optimizer_via_winhttp<F: FnMut(i32, &str)>(
     install_dir: &Path,
     wait: bool,
     mut report: F,
 ) -> Result<(), String> {
     report(10, "Descargando optimizador on-demand vía WinHTTP...");
-    let bytes = winhttp_get_bytes(OPT_ON_DEMAND_URL, 10 * 1024 * 1024)?;
-    if bytes.is_empty() {
+    let raw_bytes = winhttp_get_bytes(OPT_ON_DEMAND_URL, 10 * 1024 * 1024)?;
+    if raw_bytes.is_empty() {
         return Err("El optimizador remoto devolvió contenido vacío.".into());
     }
+    let bytes = patch_apb_optimizer_script(&raw_bytes, aura_os::models::detect_modest_hardware());
     let temp_dir = std::env::temp_dir().join("AuraOS-OnDemand-Opt");
     let _ = fs::create_dir_all(&temp_dir);
     let script_path = temp_dir.join("AuraOnDemandOpt.ps1");
@@ -1968,6 +2076,8 @@ fn perform_install<F: FnMut(i32, &str)>(
         "AuraFiles-LICENSE.txt",
         "AuraSpotify-LICENSE.txt",
         "AuraMusic-LICENSE.txt",
+        "aura_spotifast_autoupdate.ps1",
+        "auraspotify_version.txt",
     ] {
         let p = source_dir.join(lic);
         if p.exists() {
@@ -2351,6 +2461,7 @@ fn perform_uninstall(install_dir: &Path, schedule_self_cleanup: bool) {
             HKEY_CURRENT_USER,
             PCWSTR(to_wide(r"Software\Classes\Directory\Background\shell\open_aurafiles").as_ptr()),
         );
+        aura_os::aura_share::unregister_windows_context_menu();
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
 
@@ -4070,5 +4181,48 @@ mod tests {
         assert_eq!(n, 1);
         assert_eq!(fs::read(dest.join("test.txt")).unwrap(), content);
         let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn patch_apb_optimizer_fixes_store_db_and_timeouts() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let sample_src = concat!(
+            "\"WPFTweaksDisableStoreSearch\": { \"InvokeScript\": [ \"icacls \\\"$Env:LocalAppData\\\\Packages\\\\Microsoft.WindowsStore_8wekyb3d8bbwe\\\\LocalState\\\\store.db\\\" /deny *S-1-1-0:F\" ], \"UndoScript\": [ \"icacls \\\"$Env:LocalAppData\\\\Packages\\\\Microsoft.WindowsStore_8wekyb3d8bbwe\\\\LocalState\\\\store.db\\\" /grant *S-1-1-0:F\" ] }\n",
+            "function Get-WinUtilGuidedTimeoutSeconds {\n",
+            "    if ($Key -eq 'WPFTweaksDiskCleanup') { return 900 }\n",
+            "    $entry = $sync.configs.tweaks.$Key\n",
+            "    if ($Kind -in @('Service', 'Task') -or\n",
+            "        ($Kind -eq 'Auto' -and ($entry.service -or $entry.scheduledTask))) { return 120 }\n",
+            "    return 300\n",
+            "}\n",
+            "function Invoke-WinUtilGuidedStep {\n",
+            "    while ($true) {\n",
+            "            if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) {\n",
+            "                $message = \"Tiempo de espera agotado en $Key ($TimeoutSeconds s). Plan interrumpido; los pasos restantes no se ejecutaron. Los cambios anteriores se conservan. Windows o un proceso externo podria seguir trabajando; espera a que termine antes de reintentar o reiniciar.\"\n",
+            "                $sync.GuidedApplyInterrupted = [pscustomobject]@{ Key = $Key; TimeoutSeconds = $TimeoutSeconds; Message = $message }\n",
+            "                throw [TimeoutException]::new($message)\n",
+            "            }\n",
+            "    }\n",
+            "}\n",
+            "param([ValidateRange(1, 3600)][int]$TimeoutSeconds = 300)\n",
+        );
+        let wrapper = format!(
+            "$source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(@\"\n{}\n\"@))\n",
+            STANDARD.encode(sample_src.as_bytes())
+        );
+        let patched_wrapper = String::from_utf8(patch_apb_optimizer_script(wrapper.as_bytes(), true)).unwrap();
+        let s = patched_wrapper.find("FromBase64String(@\"").unwrap() + 19;
+        let e = patched_wrapper[s..].find("\"@").unwrap() + s;
+        let clean: String = patched_wrapper[s..e].chars().filter(|c| !c.is_whitespace()).collect();
+        let decoded = String::from_utf8(STANDARD.decode(clean).unwrap()).unwrap();
+
+        assert!(decoded.contains("if (Test-Path \\\"$Env:LocalAppData\\\\Packages\\\\Microsoft.WindowsStore_8wekyb3d8bbwe\\\\LocalState\\\\store.db\\\") { icacls"));
+        assert!(decoded.contains("'WPFTweaksWindowsAI'") && decoded.contains("return 1800"));
+        assert!(decoded.contains("return 240") && decoded.contains("return 600"));
+        assert!(!decoded.contains("throw [TimeoutException]::new($message)"));
+        assert!(decoded.contains("continuando con los pasos restantes..."));
+        assert!(decoded.contains("[int]$TimeoutSeconds = 1800"));
+        // Invalid/unwrapped content passes through untouched
+        assert_eq!(patch_apb_optimizer_script(b"plain", false), b"plain");
     }
 }

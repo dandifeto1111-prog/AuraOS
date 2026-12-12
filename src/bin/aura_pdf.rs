@@ -106,6 +106,7 @@ enum PdfAct {
     SelectTool(PdfTool),
     SelectColor(usize),
     UndoAnnot,
+    ShareAura,
 }
 
 #[derive(Clone)]
@@ -609,6 +610,16 @@ impl PdfRuntime {
                     }
                 }
             }
+            PdfAct::ShareAura => {
+                if let Some(p) = self.doc_path.clone() {
+                    match aura_os::aura_share::enqueue_share_request(&[p], None, "AuraPDF") {
+                        Ok(()) => self.set_toast("Compartiendo PDF con AuraShare — elige tu dispositivo"),
+                        Err(e) => self.set_toast(&e),
+                    }
+                } else {
+                    self.set_toast("Guarda o abre un archivo PDF primero para compartirlo");
+                }
+            }
             PdfAct::PrevPage => {
                 if self.cur_page > 0 {
                     self.cur_page -= 1;
@@ -864,6 +875,11 @@ fn render_pdf_ui(
     let open_r = Rect::new(rx - 76.0, 10.0, 76.0, 30.0);
     draw_btn(ctx, open_r, "pdf_open", "Abrir...", None, false, hovered_id, pressed_id);
     hits.push(Hit { id: "pdf_open".into(), label: "Abrir PDF".into(), rect: open_r, act: PdfAct::OpenPdf });
+    rx -= 84.0;
+
+    let sh_r = Rect::new(rx - 82.0, 10.0, 82.0, 30.0);
+    draw_btn(ctx, sh_r, "pdf_share", "Compartir", None, false, hovered_id, pressed_id);
+    hits.push(Hit { id: "pdf_share".into(), label: "Compartir PDF con AuraShare".into(), rect: sh_r, act: PdfAct::ShareAura });
 
     // ==================== ROW 2: STUDIO MARKUP & PAGE TOOLS ====================
     ctx.fill_rrect(Rect::new(0.0, TOP_BAR_H, w, TOOL_BAR_H), 0.0, theme::rgb(17, 17, 24));

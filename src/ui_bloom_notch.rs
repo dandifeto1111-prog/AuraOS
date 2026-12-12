@@ -79,7 +79,7 @@ pub fn target_notch_dims(state: &AppState) -> (f32, f32, f32) {
             }
             BloomNotchPanel::CommandCenter => (414.0, 242.0, 26.0),
             BloomNotchPanel::Calendar => (434.0, 266.0, 28.0),
-            BloomNotchPanel::Devices => (414.0, 242.0, 26.0),
+            BloomNotchPanel::Devices => (432.0, 272.0, 26.0),
             BloomNotchPanel::AuraHub => (446.0, 236.0, 26.0),
         };
     }
@@ -1052,8 +1052,94 @@ fn render_panel_devices(
         dy += 38.0;
     }
 
-    // Right: Live AI Agents Queue + Quick Clipboard Shelf
-    let ag_card = Rect::new(body.x + half_w + 10.0, body.y, half_w, body.h);
+    // Right top: AuraShare Mobile & PC Transfer Card (LocalSend + Quick Share)
+    let sh_card_h = 104.0;
+    let sh_card = Rect::new(body.x + half_w + 10.0, body.y, half_w, sh_card_h);
+    ctx.fill_card(sh_card, 14.0, bp.group_bg, bp.border);
+    let snap = &state.aura_share_snap;
+    ctx.fill_circle(sh_card.x + 14.0, sh_card.y + 16.0, 3.5, if snap.running { theme::EMERALD } else { bp.text_muted });
+    ctx.draw_text(
+        &format!("AURASHARE ({})", snap.peers.len()),
+        Rect::new(sh_card.x + 22.0, sh_card.y + 10.0, sh_card.w - 86.0, 14.0),
+        TextStyle::Small9Reg,
+        bp.text_muted,
+    );
+    let scan_r = Rect::new(sh_card.x + sh_card.w - 60.0, sh_card.y + 7.0, 52.0, 19.0);
+    ctx.fill_rrect(scan_r, 7.0, bp.pill_bg);
+    ctx.draw_text_center("Buscar", scan_r, TextStyle::Small9Reg, bp.accent);
+    hits.push(HitRegion {
+        id: "bn_sh_scan".into(),
+        rect: scan_r,
+        action: Action::ShareRefreshPeers,
+        right_action: Some(Action::ShareOpenControlTab),
+        tooltip: Some("Buscar dispositivos Android/LocalSend · Clic der. abrir panel completo".into()),
+        slider: None,
+    });
+
+    if let Some(offer) = snap.pending.first() {
+        let fname = offer.files.first().map(|(n, _)| n.as_str()).unwrap_or("Archivo");
+        ctx.draw_text(
+            &format!("{} → {}", offer.sender_alias, fname),
+            Rect::new(sh_card.x + 10.0, sh_card.y + 32.0, sh_card.w - 20.0, 15.0),
+            TextStyle::Small10Bold,
+            bp.text,
+        );
+        ctx.draw_text(
+            &format!("{} · {}", offer.protocol.label(), crate::aura_share::format_bytes_short(offer.total_bytes)),
+            Rect::new(sh_card.x + 10.0, sh_card.y + 48.0, sh_card.w - 20.0, 14.0),
+            TextStyle::Small9Reg,
+            bp.accent,
+        );
+        let bw = (sh_card.w - 24.0) * 0.5;
+        let acc_r = Rect::new(sh_card.x + 8.0, sh_card.y + 68.0, bw, 26.0);
+        let dec_r = Rect::new(acc_r.x + bw + 8.0, sh_card.y + 68.0, bw, 26.0);
+        ctx.fill_rrect(acc_r, 8.0, theme::EMERALD);
+        ctx.fill_rrect(dec_r, 8.0, theme::CORAL_BG);
+        ctx.draw_text_center("Aceptar", acc_r, TextStyle::Small9Reg, theme::DARK_INK);
+        ctx.draw_text_center("Rechazar", dec_r, TextStyle::Small9Reg, theme::CORAL);
+        hits.push(HitRegion { id: "bn_sh_acc".into(), rect: acc_r, action: Action::ShareAcceptOffer(offer.id.clone()), right_action: None, tooltip: None, slider: None });
+        hits.push(HitRegion { id: "bn_sh_dec".into(), rect: dec_r, action: Action::ShareDeclineOffer(offer.id.clone()), right_action: None, tooltip: None, slider: None });
+    } else if snap.peers.is_empty() {
+        let sub = if let Some(ref dr) = state.share_draft {
+            format!("Listo: {}", dr.label)
+        } else {
+            snap.status_line.clone()
+        };
+        ctx.draw_text(
+            &sub,
+            Rect::new(sh_card.x + 10.0, sh_card.y + 34.0, sh_card.w - 20.0, 16.0),
+            TextStyle::Small9Reg,
+            if state.share_draft.is_some() { bp.accent } else { bp.text_muted },
+        );
+        let more_r = Rect::new(sh_card.x + 8.0, sh_card.y + 68.0, sh_card.w - 16.0, 26.0);
+        ctx.fill_rrect(more_r, 8.0, bp.pill_bg);
+        let more_lbl = if state.share_draft.is_some() { "Abrir AuraShare para enviar" } else { "Abrir AuraShare y Carpeta" };
+        ctx.draw_text_center(more_lbl, more_r, TextStyle::Small9Reg, bp.accent);
+        hits.push(HitRegion { id: "bn_sh_more".into(), rect: more_r, action: Action::ShareOpenControlTab, right_action: Some(Action::ShareOpenFolder), tooltip: None, slider: None });
+    } else {
+        let mut sy = sh_card.y + 30.0;
+        let has_draft = state.share_draft.is_some();
+        for (i, peer) in snap.peers.iter().take(2).enumerate() {
+            let pr = Rect::new(sh_card.x + 8.0, sy, sh_card.w - 16.0, 32.0);
+            ctx.fill_rrect(pr, 8.0, bp.pill_bg);
+            ctx.draw_text(&peer.alias, Rect::new(pr.x + 8.0, pr.y + 2.0, pr.w - 60.0, 15.0), TextStyle::Small10Bold, bp.text);
+            let sub = if let Some(ref dr) = state.share_draft {
+                format!("Enviar: {}", dr.label)
+            } else {
+                peer.protocol.label().to_string()
+            };
+            ctx.draw_text(&sub, Rect::new(pr.x + 8.0, pr.y + 16.0, pr.w - 60.0, 13.0), TextStyle::Small9Reg, bp.text_muted);
+            let sr = Rect::new(pr.x + pr.w - 52.0, pr.y + 5.0, 46.0, 22.0);
+            ctx.fill_rrect(sr, 7.0, if has_draft { theme::EMERALD } else { bp.accent });
+            ctx.draw_text_center("Enviar", sr, TextStyle::Small9Reg, if has_draft { theme::DARK_INK } else { theme::CRISP_WHITE });
+            hits.push(HitRegion { id: format!("bn_sh_send_{}", i), rect: pr, action: Action::ShareSendFilesToPeer(peer.id.clone()), right_action: None, tooltip: None, slider: None });
+            sy += 35.0;
+        }
+    }
+
+    // Right bottom: Live AI Agents Queue + Quick Clipboard Shelf
+    let ag_card_y = body.y + sh_card_h + 8.0;
+    let ag_card = Rect::new(body.x + half_w + 10.0, ag_card_y, half_w, (body.h - sh_card_h - 8.0).max(76.0));
     ctx.fill_card(ag_card, 14.0, bp.group_bg, bp.border);
     ctx.draw_text("AGENTES EN VIVO", Rect::new(ag_card.x + 12.0, ag_card.y + 10.0, ag_card.w - 78.0, 14.0), TextStyle::Small9Reg, bp.text_muted);
 
@@ -1073,13 +1159,13 @@ fn render_panel_devices(
     if state.bloom_agents.entries.is_empty() {
         ctx.draw_text(
             "Sin sesiones activas.\nConecta Claude Code, Codex u OpenCode.",
-            Rect::new(ag_card.x + 12.0, ay + 4.0, ag_card.w - 24.0, 42.0),
+            Rect::new(ag_card.x + 12.0, ay + 4.0, ag_card.w - 24.0, 38.0),
             TextStyle::Small9Reg,
             bp.text_muted,
         );
-        ay += 54.0;
+        ay += 44.0;
     } else {
-        for (i, e) in state.bloom_agents.entries.iter().rev().take(2).enumerate() {
+        for (i, e) in state.bloom_agents.entries.iter().rev().take(1).enumerate() {
             let r = Rect::new(ag_card.x + 8.0, ay, ag_card.w - 16.0, 34.0);
             ctx.fill_rrect(r, 9.0, bp.pill_bg);
             ctx.draw_text(
@@ -1123,8 +1209,8 @@ fn render_panel_devices(
                 id: format!("bn_clip_{}", i),
                 rect: r,
                 action: Action::PasteClip(i),
-                right_action: None,
-                tooltip: Some("Pegar elemento del historial".into()),
+                right_action: Some(Action::ShareClipItem(i)),
+                tooltip: Some("Clic: pegar · Clic der.: compartir con AuraShare".into()),
                 slider: None,
             });
             ay += 25.0;

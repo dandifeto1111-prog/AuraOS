@@ -760,6 +760,25 @@ fn build_and_stage(
         }
     }
 
+    let autoupdate_script = root.join("scripts").join("aura_spotifast_autoupdate.ps1");
+    if autoupdate_script.exists() {
+        let _ = fs::copy(
+            &autoupdate_script,
+            app_dir.join("aura_spotifast_autoupdate.ps1"),
+        );
+    }
+    let spotifast_ver = fs::read_to_string(r"D:\AuraSpotifast\Cargo.toml")
+        .ok()
+        .and_then(|raw| {
+            raw.lines()
+                .find_map(|l| l.trim().strip_prefix("version"))
+                .and_then(|rest| rest.split('"').nth(1))
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "0.18.0".to_string());
+    let _ = fs::write(app_dir.join("auraspotify_version.txt"), spotifast_ver);
+
     // Remove any obsolete staged .ps1 files from app/
     for legacy_ps1 in ["APBOptimizer.ps1", "restore-windows.ps1"] {
         let _ = fs::remove_file(app_dir.join(legacy_ps1));

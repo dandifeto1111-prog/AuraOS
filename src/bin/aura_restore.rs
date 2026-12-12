@@ -304,6 +304,8 @@ fn clean_directory_shell_keys(shell_path: &str) {
     unsafe {
         let open_aura = format!(r"{}\open_aurafiles", shell_path);
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(to_wide(&open_aura).as_ptr()));
+        let share_aura = format!(r"{}\AuraShare", shell_path);
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(to_wide(&share_aura).as_ptr()));
         if let Some(def) = read_reg_sz(HKEY_CURRENT_USER, shell_path, None) {
             if def.to_lowercase().contains("aura") {
                 delete_reg_value(HKEY_CURRENT_USER, shell_path, None);
@@ -370,6 +372,10 @@ fn clean_registry_and_associations() {
     clean_directory_shell_keys(r"Software\Classes\Folder\shell");
 
     unsafe {
+        let _ = RegDeleteTreeW(
+            HKEY_CURRENT_USER,
+            PCWSTR(to_wide(r"Software\Classes\*\shell\AuraShare").as_ptr()),
+        );
         for prog in [
             "AuraOS.PDF",
             "AuraOS.Photos",

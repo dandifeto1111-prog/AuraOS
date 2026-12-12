@@ -1,0 +1,99 @@
+name: Sync AuraSpotify with Spotifast
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional upstream crmne/spotifast tag (e.g. v0.18.0). Defaults to latest release.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  sync-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout AuraOS
+        uses: actions/checkout@v4
+
+      - name: Determine upstream Spotifast tag & check if already published
+        id: meta
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = "$env:INPUT_TAG".Trim()
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/crmne/spotifast/releases/latest" -Headers @{ "User-Agent" = "AuraOS-CI" }
+            $tag = "$($rel.tag_name)".Trim()
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) { throw "Could not determine upstream tag." }
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          $releaseTag = "auraspotify-$tag"
+          echo "release_tag=$releaseTag" >> $env:GITHUB_OUTPUT
+          $exists = "false"
+          try {
+            $null = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/releases/tags/$releaseTag" -Headers @{ "User-Agent" = "AuraOS-CI"; "Authorization" = "Bearer $env:GH_TOKEN" }
+            $exists = "true"
+          } catch {}
+          echo "exists=$exists" >> $env:GITHUB_OUTPUT
+
+      - name: Setup Rust toolchain
+        if: steps.meta.outputs.exists != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Clone Spotifast, apply AuraOS overlay + librespot AI DJ patch, and build
+        if: steps.meta.outputs.exists != 'true'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          git clone --branch $tag --depth 1 https://github.com/crmne/spotifast spotifast-src
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          $overlayDir = Join-Path $PWD "scripts\auraspotify-overlay"
+          Copy-Item -Force "$overlayDir\src\aura_*.rs" "spotifast-src\src\"
+          Copy-Item -Force "$overlayDir\packaging\windows\spotifast.ico" "spotifast-src\packaging\windows\spotifast.ico"
+          New-Item -ItemType Directory -Force -Path "spotifast-src\patches","spotifast-src\vendor" | Out-Null
+          Copy-Item -Force "$overlayDir\patches\librespot-dj.patch" "spotifast-src\patches\librespot-dj.patch"
+
+          Push-Location spotifast-src
+          git apply --3way "$overlayDir\overlay.patch"
+          if ($LASTEXITCODE -ne 0) { Pop-Location; exit 1 }
+
+          $upstreamCargo = (git show "${tag}:Cargo.toml") -join "`n"
+          if ($upstreamCargo -match 'librespot-core\s*=\s*\{\s*git\s*=\s*"https://github\.com/crmne/librespot"\s*,\s*rev\s*=\s*"([0-9a-fA-F]+)"') {
+            $rev = $Matches[1]
+          } else {
+            throw "Could not find librespot rev in upstream Cargo.toml"
+          }
+
+          git clone https://github.com/crmne/librespot vendor\librespot
+          if ($LASTEXITCODE -ne 0) { Pop-Location; exit 1 }
+          Push-Location vendor\librespot
+          git checkout --force $rev
+          git apply --3way "..\..\patches\librespot-dj.patch"
+          if ($LASTEXITCODE -ne 0) { Pop-Location; Pop-Location; exit 1 }
+          Pop-Location
+
+          cargo build --release --no-default-features --features soloist-native-audio --bin spotifast
+          if ($LASTEXITCODE -ne 0) { Pop-Location; exit 1 }
+          Pop-Location
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Force "spotifast-src\target\release\spotifast.exe" "dist\AuraSpotify-windows-x64.exe"
+
+      - name: Publish AuraSpotify GitHub Release
+        if: steps.meta.outputs.exists != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: "AuraSpotify (${{ steps.meta.outputs.tag }})"
+          body: |
+            Automated build of **AuraSpotify** synced with upstream `crmne/spotifast` `${{ steps.meta.outputs.tag }}`.
+            Includes AuraOS Desktop IPC bridge, Spicetify Theme Studio, macOS-style window controls, and patched `librespot` Spotify AI DJ + TTS narration support.
+          files: dist/AuraSpotify-windows-x64.exe

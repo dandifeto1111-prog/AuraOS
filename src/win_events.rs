@@ -32,8 +32,8 @@ const OBJID_WINDOW: i32 = 0;
 const CHILDID_SELF: i32 = 0;
 
 const MAX_EVENT_QUEUE: usize = 128;
-const MAX_RING_SNAPSHOTS: usize = 8;
-const SNAPSHOT_REFRESH_MS: u64 = 700;
+const MAX_RING_SNAPSHOTS: usize = 3;
+const SNAPSHOT_REFRESH_MS: u64 = 10_000;
 const EVENT_COOLDOWN_MS: u64 = 420;
 const CLOSE_AFTER_MIN_GUARD_MS: u64 = 650;
 const AURA_SUPPRESS_MS: u64 = 750;
@@ -378,7 +378,7 @@ impl WinEventWatcher {
     }
 
     pub fn cache_snapshot(&mut self, hwnd_raw: isize) -> bool {
-        if hwnd_raw == 0 {
+        if hwnd_raw == 0 || !ANIMS_ENABLED.load(Ordering::Relaxed) {
             return false;
         }
         let hw = HWND(hwnd_raw as *mut _);
@@ -408,10 +408,22 @@ impl WinEventWatcher {
         true
     }
 
+    /// Releases cached BGRA buffers for closed windows or snapshots older than 45s.
+    pub fn prune_stale_snapshots(&mut self) {
+        let now = Instant::now();
+        self.snapshots.retain(|s| {
+            let alive = unsafe { IsWindow(HWND(s.hwnd as *mut _)).as_bool() };
+            alive && now.duration_since(s.captured_at) < Duration::from_secs(45)
+        });
+    }
+
     /// Periodically captures or refreshes the current foreground user window in the ring cache.
     pub fn refresh_foreground_snapshot(&mut self) {
+        if !ANIMS_ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
         let now = Instant::now();
-        if now.duration_since(self.last_fg_check) < Duration::from_millis(250) {
+        if now.duration_since(self.last_fg_check) < Duration::from_millis(2500) {
             return;
         }
         self.last_fg_check = now;

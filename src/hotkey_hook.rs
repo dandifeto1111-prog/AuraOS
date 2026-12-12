@@ -8,19 +8,23 @@
 //! - `Win + L`              -> Launches AuraLock.exe (when `set_replace_win_lock(true)`)
 //! Preserves 100% of `Win+Arrows`, `Win+D`, `Win+Shift+S`, `Win+V`, `Win+Tab`, `Win+R`, `Win+G`!
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU32, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentThread, GetCurrentThreadId, OpenMutexW, SetThreadPriority,
+    SYNCHRONIZATION_ACCESS_RIGHTS, THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VIRTUAL_KEY,
-    VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
-    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 pub const SHORTCUT_LAUNCHPAD: usize = 1;
@@ -34,6 +38,8 @@ pub const SHORTCUT_LOCK: usize = 8;
 pub const SHORTCUT_RECORD: usize = 9;
 pub const SHORTCUT_RECORD_DIRECT: usize = 10;
 pub const SHORTCUT_RECORD_PAUSE: usize = 11;
+pub const SHORTCUT_APP_SWITCHER: usize = 12;
+pub const SHORTCUT_APP_SWITCHER_PREV: usize = 13;
 
 pub const MOD_BIT_CTRL: u32 = 1;
 pub const MOD_BIT_SHIFT: u32 = 2;
@@ -42,6 +48,8 @@ pub const MOD_BIT_WIN: u32 = 8;
 
 const VK_F9_DEFAULT: u32 = 0x78;
 const VK_F10_DEFAULT: u32 = 0x79;
+const VK_START_MASK: u16 = 0xE8;
+const AURA_INJECTED_TAG: usize = 0x4155_5241; // 'AURA'
 const KEYBIND_CAPTURE_MUTEX: &str = "AuraOS_KeybindCapture_Active";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +259,8 @@ pub fn format_hotkey(mods: u32, vk: u16) -> Option<String> {
 }
 
 static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static HOOK_RUNNING: AtomicBool = AtomicBool::new(false);
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static TARGET_MSG: AtomicU32 = AtomicU32::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -270,28 +280,101 @@ pub fn set_record_hotkeys(direct_spec: &str, pause_spec: &str) {
     REC_PAUSE_PACKED.store(pause, Ordering::Relaxed);
 }
 
-static WIN_DOWN: AtomicBool = AtomicBool::new(false);
-static WIN_COMBO_USED: AtomicBool = AtomicBool::new(false);
+#[derive(Debug)]
+pub(crate) struct WinTapTracker {
+    down: AtomicBool,
+    combo_used: AtomicBool,
+    down_vk: AtomicU16,
+}
+
+impl WinTapTracker {
+    pub const fn new() -> Self {
+        Self {
+            down: AtomicBool::new(false),
+            combo_used: AtomicBool::new(false),
+            down_vk: AtomicU16::new(VK_LWIN.0),
+        }
+    }
+
+    pub fn on_win_down(&self, vk: u16) {
+        self.down_vk.store(vk, Ordering::SeqCst);
+        if !self.down.swap(true, Ordering::SeqCst) {
+            self.combo_used.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub fn mark_combo_used(&self) {
+        self.combo_used.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.down.load(Ordering::Relaxed)
+    }
+
+    /// Returns `Some(win_vk)` when a solo Windows key tap completed cleanly without another key combo.
+    pub fn on_win_up(&self, vk: u16) -> Option<u16> {
+        let was_down = self.down.swap(false, Ordering::SeqCst);
+        let combo = self.combo_used.swap(false, Ordering::SeqCst);
+        if was_down && !combo {
+            let stored = self.down_vk.load(Ordering::Relaxed);
+            Some(if stored == VK_LWIN.0 || stored == VK_RWIN.0 { stored } else { vk })
+        } else {
+            None
+        }
+    }
+
+    pub fn reset(&self) {
+        self.down.store(false, Ordering::SeqCst);
+        self.combo_used.store(false, Ordering::SeqCst);
+    }
+}
+
+static WIN_TRACKER: WinTapTracker = WinTapTracker::new();
 
 pub fn install(target_hwnd: HWND, custom_msg: u32, enabled: bool) {
     TARGET_HWND.store(target_hwnd.0 as isize, Ordering::SeqCst);
     TARGET_MSG.store(custom_msg, Ordering::SeqCst);
     ENABLED.store(enabled, Ordering::SeqCst);
-    if HOOK_HANDLE.load(Ordering::SeqCst) != 0 {
+    if HOOK_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
-    unsafe {
-        if let Ok(hh) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) {
-            HOOK_HANDLE.store(hh.0 as isize, Ordering::SeqCst);
-        }
+
+    let res = std::thread::Builder::new()
+        .name("AuraOS-HotkeyHook".into())
+        .spawn(|| unsafe {
+            let tid = GetCurrentThreadId();
+            HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+            match SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) {
+                Ok(hh) => {
+                    HOOK_HANDLE.store(hh.0 as isize, Ordering::SeqCst);
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    let raw = HOOK_HANDLE.swap(0, Ordering::SeqCst);
+                    if raw != 0 {
+                        let _ = UnhookWindowsHookEx(HHOOK(raw as *mut _));
+                    }
+                }
+                Err(_) => {
+                    HOOK_HANDLE.store(0, Ordering::SeqCst);
+                }
+            }
+            HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+            HOOK_RUNNING.store(false, Ordering::SeqCst);
+        });
+    if res.is_err() {
+        HOOK_RUNNING.store(false, Ordering::SeqCst);
     }
 }
 
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::SeqCst);
     if !enabled {
-        WIN_DOWN.store(false, Ordering::SeqCst);
-        WIN_COMBO_USED.store(false, Ordering::SeqCst);
+        WIN_TRACKER.reset();
     }
 }
 
@@ -304,47 +387,60 @@ pub fn set_replace_win_lock(enabled: bool) {
 }
 
 pub fn uninstall() {
+    let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
     let raw = HOOK_HANDLE.swap(0, Ordering::SeqCst);
-    if raw != 0 {
+    if raw != 0 && tid == 0 {
         unsafe {
             let _ = UnhookWindowsHookEx(HHOOK(raw as *mut _));
         }
     }
+    HOOK_RUNNING.store(false, Ordering::SeqCst);
 }
 
 fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-/// Sends an unassigned harmless mask key (0xFF) so Explorer cancels opening the Windows Start Menu
-/// when the Windows key is released after a solo tap or AuraOS combo.
+fn make_kbd_input(vk: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: AURA_INJECTED_TAG,
+            },
+        },
+    }
+}
+
+/// Sends an unassigned mask key (`0xE8`) so Explorer cancels opening the Windows Start Menu
+/// during AuraOS Win+<key> combos.
 fn suppress_start_menu_mask() {
     unsafe {
         let inputs = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(0xFF),
-                        wScan: 0,
-                        dwFlags: Default::default(),
-                        time: 0,
-                        dwExtraInfo: 0x4155_5241, // 'AURA'
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(0xFF),
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0x4155_5241,
-                    },
-                },
-            },
+            make_kbd_input(VK_START_MASK, Default::default()),
+            make_kbd_input(VK_START_MASK, KEYEVENTF_KEYUP),
+        ];
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Sends `0xE8` mask down+up immediately followed by synthetic `Win` key-up while the real
+/// `Win UP` is swallowed (`LRESULT(1)`), 100% preventing the native Windows Start Menu.
+fn suppress_start_and_release_win(win_vk: u16) {
+    unsafe {
+        let inputs = [
+            make_kbd_input(VK_START_MASK, Default::default()),
+            make_kbd_input(VK_START_MASK, KEYEVENTF_KEYUP),
+            make_kbd_input(win_vk, KEYEVENTF_KEYUP),
         ];
         let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }
@@ -365,8 +461,12 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         return CallNextHookEx(None, code, wparam, lparam);
     }
     let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-    // Ignore our own injected dummy mask key (0xFF / LLKHF_INJECTED)
-    if (kb.flags.0 & 0x10) != 0 || kb.vkCode == 0xFF {
+    // Ignore our own injected mask / release keys (LLKHF_INJECTED | AURA_INJECTED_TAG)
+    if (kb.flags.0 & 0x10) != 0
+        || kb.dwExtraInfo == AURA_INJECTED_TAG
+        || kb.vkCode == 0xFF
+        || kb.vkCode == VK_START_MASK as u32
+    {
         return CallNextHookEx(None, code, wparam, lparam);
     }
 
@@ -383,7 +483,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         }
     }
 
-    // 1B. PrintScreen (VK_SNAPSHOT = 0x2C) -> Launch AuraShot.exe (<25ms Screen Snipping Studio!)
+    // 1B. PrintScreen (VK_SNAPSHOT = 0x2C) -> Launch AuraShot.exe (bypassed in fullscreen games)
     if is_down && vk == 0x2C && !FULLSCREEN_BYPASS.load(Ordering::Relaxed) {
         post_shortcut(SHORTCUT_SCREENSHOT);
         return LRESULT(1);
@@ -407,7 +507,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         };
         if let Some(id) = action_id {
             if (cur_pack >> 16) & MOD_BIT_WIN != 0 {
-                WIN_COMBO_USED.store(true, Ordering::SeqCst);
+                WIN_TRACKER.mark_combo_used();
                 suppress_start_menu_mask();
             }
             post_shortcut(id);
@@ -415,85 +515,85 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         }
     }
 
-    // Bypass Win-key interception while a fullscreen game is active
-    if FULLSCREEN_BYPASS.load(Ordering::Relaxed) {
-        if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
-            WIN_DOWN.store(false, Ordering::Relaxed);
-            WIN_COMBO_USED.store(false, Ordering::Relaxed);
-        }
-        return CallNextHookEx(None, code, wparam, lparam);
-    }
-
-    // 2. Track Windows key down/up for solo tap -> AuraOS Launchpad + Win+E / Win+I / Win+S
+    // 2. Track Windows key down/up ALWAYS (never skipped on fullscreen-heuristic false positives)
+    //    Solo Win tap -> AuraOS Launchpad (swallows physical Win UP after 0xE8 mask);
+    //    Win + E/I/S/V/L -> AuraOS apps; other Win+<key> combos pass straight through to Windows!
     if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
         if is_down {
-            if !WIN_DOWN.swap(true, Ordering::SeqCst) {
-                WIN_COMBO_USED.store(false, Ordering::SeqCst);
-            }
+            WIN_TRACKER.on_win_down(vk);
             return CallNextHookEx(None, code, wparam, lparam);
         } else if is_up {
-            let was_down = WIN_DOWN.swap(false, Ordering::SeqCst);
-            let combo = WIN_COMBO_USED.swap(false, Ordering::SeqCst);
-            if was_down && !combo {
-                // Solo Windows key tap! Suppress Windows Start Menu & open AuraOS Launchpad!
-                suppress_start_menu_mask();
+            if let Some(win_vk) = WIN_TRACKER.on_win_up(vk) {
                 post_shortcut(SHORTCUT_LAUNCHPAD);
+                suppress_start_and_release_win(win_vk);
+                return LRESULT(1);
             }
             return CallNextHookEx(None, code, wparam, lparam);
         }
-    } else if WIN_DOWN.load(Ordering::Relaxed) {
+    } else if WIN_TRACKER.is_down() {
         if is_down {
             let no_mods = !is_vk_down(VK_CONTROL) && !is_vk_down(VK_SHIFT) && !is_vk_down(VK_MENU);
             if no_mods {
+                if vk == VK_TAB.0 {
+                    WIN_TRACKER.mark_combo_used();
+                    suppress_start_menu_mask();
+                    post_shortcut(SHORTCUT_APP_SWITCHER);
+                    return LRESULT(1);
+                }
                 if vk == b'E' as u16 {
-                    WIN_COMBO_USED.store(true, Ordering::SeqCst);
+                    WIN_TRACKER.mark_combo_used();
                     suppress_start_menu_mask();
                     post_shortcut(SHORTCUT_FILES);
                     return LRESULT(1);
                 }
                 if vk == b'I' as u16 {
-                    WIN_COMBO_USED.store(true, Ordering::SeqCst);
+                    WIN_TRACKER.mark_combo_used();
                     suppress_start_menu_mask();
                     post_shortcut(SHORTCUT_SETTINGS);
                     return LRESULT(1);
                 }
                 if vk == b'S' as u16 {
-                    WIN_COMBO_USED.store(true, Ordering::SeqCst);
+                    WIN_TRACKER.mark_combo_used();
                     suppress_start_menu_mask();
                     post_shortcut(SHORTCUT_OVERVIEW);
                     return LRESULT(1);
                 }
                 if vk == b'V' as u16 {
-                    WIN_COMBO_USED.store(true, Ordering::SeqCst);
+                    WIN_TRACKER.mark_combo_used();
                     suppress_start_menu_mask();
                     post_shortcut(SHORTCUT_CLIPBOARD);
                     return LRESULT(1);
                 }
                 if vk == b'L' as u16 && REPLACE_WIN_LOCK.load(Ordering::Relaxed) {
-                    WIN_COMBO_USED.store(true, Ordering::SeqCst);
+                    WIN_TRACKER.mark_combo_used();
                     suppress_start_menu_mask();
                     post_shortcut(SHORTCUT_LOCK);
                     return LRESULT(1);
                 }
             } else if is_vk_down(VK_SHIFT) && !is_vk_down(VK_CONTROL) && !is_vk_down(VK_MENU) {
+                if vk == VK_TAB.0 {
+                    WIN_TRACKER.mark_combo_used();
+                    suppress_start_menu_mask();
+                    post_shortcut(SHORTCUT_APP_SWITCHER_PREV);
+                    return LRESULT(1);
+                }
                 if vk == b'S' as u16 {
                     // Win + Shift + S -> AuraShot.exe!
-                    WIN_COMBO_USED.store(true, Ordering::SeqCst);
+                    WIN_TRACKER.mark_combo_used();
                     suppress_start_menu_mask();
                     post_shortcut(SHORTCUT_SCREENSHOT);
                     return LRESULT(1);
                 }
                 if vk == b'R' as u16 {
                     // Win + Shift + R -> AuraShot.exe --record!
-                    WIN_COMBO_USED.store(true, Ordering::SeqCst);
+                    WIN_TRACKER.mark_combo_used();
                     suppress_start_menu_mask();
                     post_shortcut(SHORTCUT_RECORD);
                     return LRESULT(1);
                 }
             }
-            // Any other Win+<key> (Win+Arrows, Win+D, Win+Shift+S, Win+V, Win+Tab, Win+R, Win+L):
-            // mark combo used and pass straight through to Windows 100% natively!
-            WIN_COMBO_USED.store(true, Ordering::SeqCst);
+            // Any other Win+<key> (Win+Arrows, Win+D, Win+Tab, Win+R, Win+G): pass through natively!
+            WIN_TRACKER.mark_combo_used();
         }
     }
 
@@ -523,5 +623,30 @@ mod tests {
         assert!(parse_hotkey("Esc").is_none());
         assert!(format_hotkey(MOD_BIT_CTRL, VK_CONTROL.0).is_none());
         assert!(format_hotkey(0, VK_ESCAPE.0).is_none());
+    }
+
+    #[test]
+    fn win_tap_tracker_distinguishes_solo_taps_and_combos() {
+        let tracker = WinTapTracker::new();
+        // Solo Left Win tap opens Launchpad
+        tracker.on_win_down(VK_LWIN.0);
+        assert!(tracker.is_down());
+        assert_eq!(tracker.on_win_up(VK_LWIN.0), Some(VK_LWIN.0));
+        assert!(!tracker.is_down());
+
+        // Win + D combo does not open Launchpad
+        tracker.on_win_down(VK_LWIN.0);
+        tracker.mark_combo_used();
+        assert_eq!(tracker.on_win_up(VK_LWIN.0), None);
+
+        // Subsequent solo Right Win tap recovers cleanly and opens Launchpad
+        tracker.on_win_down(VK_RWIN.0);
+        assert_eq!(tracker.on_win_up(VK_RWIN.0), Some(VK_RWIN.0));
+
+        // Win + Tab / Win + Shift + Tab combo triggers App Switcher without triggering solo-Win Launchpad
+        tracker.on_win_down(VK_LWIN.0);
+        tracker.mark_combo_used();
+        assert_eq!(tracker.on_win_up(VK_LWIN.0), None);
+        assert!(!tracker.is_down());
     }
 }

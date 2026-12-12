@@ -45,6 +45,7 @@ enum NoteAct {
     SaveFile,
     ToggleFind,
     FindNext,
+    ShareAura,
 }
 
 #[derive(Clone)]
@@ -387,6 +388,24 @@ impl NotesRuntime {
                 self.find_open = !self.find_open;
             }
             NoteAct::FindNext => self.find_next(),
+            NoteAct::ShareAura => {
+                if let Some(p) = self.file_path.clone().filter(|p| !self.modified && p.exists()) {
+                    match aura_os::aura_share::enqueue_share_request(&[p], None, "AuraNotes") {
+                        Ok(()) => self.toast = Some(("Compartiendo nota con AuraShare...".into(), Instant::now())),
+                        Err(e) => self.toast = Some((e, Instant::now())),
+                    }
+                } else {
+                    let text = self.lines.join("\n");
+                    if text.trim().is_empty() {
+                        self.toast = Some(("La nota está vacía".into(), Instant::now()));
+                    } else {
+                        match aura_os::aura_share::enqueue_share_request(&[], Some(&text), "AuraNotes") {
+                            Ok(()) => self.toast = Some(("Compartiendo texto con AuraShare...".into(), Instant::now())),
+                            Err(e) => self.toast = Some((e, Instant::now())),
+                        }
+                    }
+                }
+            }
         }
         self.redraw();
     }
@@ -477,10 +496,11 @@ fn render_notes_ui(
     ctx.draw_vector_icon(VectorIcon::FileText, 90.0, 22.0, 13.0, theme::VIOLET_LIGHT);
     ctx.draw_text(&title, Rect::new(104.0, 11.0, (w * 0.42).max(180.0), 22.0), TextStyle::Body12Semi, if modified { theme::AMBER } else { theme::TEXT_PRIMARY });
 
-    // Top-Right Toolbar Pills: Guardar · Buscar · Abrir · Nuevo
+    // Top-Right Toolbar Pills: Guardar · Compartir · Buscar · Abrir · Nuevo
     let mut rx = w - 14.0;
     let btns = [
         ("nt_save", "Guardar", true, NoteAct::SaveFile),
+        ("nt_share", "Compartir", false, NoteAct::ShareAura),
         ("nt_find", "Buscar", false, NoteAct::ToggleFind),
         ("nt_open", "Abrir...", false, NoteAct::OpenFile),
         ("nt_new", "Nuevo", false, NoteAct::NewFile),

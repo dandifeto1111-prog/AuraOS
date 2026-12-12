@@ -117,6 +117,15 @@ impl ShellRuntime {
                     self.open_mode_wheel();
                 }
             }
+            Action::ToggleAppSwitcher => {
+                if self.state.switcher_open || AppState::was_just_closed(self.state.switcher_last_closed) {
+                    self.close_app_switcher();
+                } else {
+                    self.open_or_step_app_switcher(1);
+                }
+            }
+            Action::AppSwitcherStep(delta) => self.open_or_step_app_switcher(delta),
+            Action::AppSwitcherCommit => self.commit_app_switcher(),
             Action::SelectWheelMode(m) => {
                 self.close_mode_wheel();
                 self.execute(Action::ClickModeTab(m));
@@ -492,7 +501,7 @@ impl ShellRuntime {
                     });
                 }
             }
-            Action::FocusWindow(hwnd) => self.handle_focus_window(hwnd),
+            Action::FocusWindow(hwnd) => self.handle_focus_window(hwnd, true),
             Action::KillBackgroundApp(key) => {
                 system::kill_process_by_name(&key);
                 self.state.tray_apps = system::scan_background_tray_apps();
@@ -571,6 +580,7 @@ impl ShellRuntime {
             }
             Action::RestoreWindowsAndExit => {
                 hotkey_hook::uninstall();
+                self.aura_share.shutdown();
                 self.dock_preview.shutdown();
                 self.genie.shutdown();
                 self.window_anims.shutdown();
@@ -669,6 +679,21 @@ impl ShellRuntime {
             | Action::BloomToggleEdgeShine
             | Action::BloomCycleNotchMode
             | Action::BloomCycleDockMode => self.execute_bloom_action(action),
+
+            Action::ShareRefreshPeers
+            | Action::ShareSendFilesToPeer(_)
+            | Action::SharePickAnyFile
+            | Action::ShareSendClipboardText
+            | Action::ShareClipItem(_)
+            | Action::ShareCancelDraft
+            | Action::ShareAcceptOffer(_)
+            | Action::ShareDeclineOffer(_)
+            | Action::ShareToggleEnabled
+            | Action::ShareToggleAutoAccept
+            | Action::ShareOpenFolder
+            | Action::ShareOpenControlTab
+            | Action::OpenShareWindow
+            | Action::CloseShareWindow => self.execute_share_action(action),
         }
     }
 
@@ -1038,7 +1063,11 @@ impl ShellRuntime {
         }
     }
 
-    fn handle_focus_window(&mut self, hwnd: isize) {
+    pub(crate) fn focus_window_from_preview(&mut self, hwnd: isize) {
+        self.handle_focus_window(hwnd, false);
+    }
+
+    fn handle_focus_window(&mut self, hwnd: isize, allow_toggle_minimize: bool) {
         self.close_dock_menu();
         self.dock_preview.hide();
         self.close_all_overlays();
@@ -1053,12 +1082,14 @@ impl ShellRuntime {
             if self.genie.start_restore(&self.gpu, hwnd, gx, gy, is_left) {
                 self.wake_anim_timer();
             } else {
-                win32_shell::toggle_or_focus_window(hwnd);
+                win32_shell::focus_window_foreground(hwnd);
             }
-        } else if !self.state.settings.performance_mode && is_fg {
+        } else if allow_toggle_minimize && !self.state.settings.performance_mode && is_fg {
             self.start_genie_minimize_for(hwnd);
-        } else {
+        } else if allow_toggle_minimize {
             win32_shell::toggle_or_focus_window(hwnd);
+        } else {
+            win32_shell::focus_window_foreground(hwnd);
         }
     }
 
@@ -1395,6 +1426,165 @@ impl ShellRuntime {
                 save_settings(&self.state.settings);
                 self.sync_dock_tight_bounds();
                 self.redraw_dock();
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn stage_share_text(&mut self, text: String, source: &str) {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            self.state.cc_status_toast = Some(("El texto a compartir está vacío".into(), false, Instant::now()));
+            if self.state.cc_open {
+                self.redraw_cc();
+            }
+            return;
+        }
+        let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+        let snippet: String = if trimmed.chars().count() > 38 {
+            format!("{}…", trimmed.chars().take(38).collect::<String>())
+        } else {
+            trimmed.clone()
+        };
+        let label = format!("{}: {}", if is_url { "Enlace" } else { "Texto" }, snippet);
+        self.state.share_draft = Some(crate::ui_state::ShareOutgoingDraft {
+            paths: Vec::new(),
+            text: Some(trimmed),
+            label,
+            source_app: source.to_string(),
+            created_at: Instant::now(),
+        });
+        self.open_share_window();
+    }
+
+    fn execute_share_action(&mut self, action: Action) {
+        match action {
+            Action::ShareRefreshPeers => {
+                self.aura_share.refresh_discovery();
+                self.state.aura_share_snap = self.aura_share.snapshot();
+                self.state.share_transfer_flash = Some((
+                    true,
+                    "Buscando dispositivos Quick Share y LocalSend...".into(),
+                    Instant::now(),
+                ));
+                if self.state.share_win_open { self.redraw_share(); }
+                if self.state.cc_open { self.redraw_cc(); }
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
+            }
+            Action::ShareSendFilesToPeer(peer_id) => {
+                self.state.share_active_peer_id = Some(peer_id.clone());
+                if let Some(draft) = self.state.share_draft.take() {
+                    if let Some(txt) = draft.text {
+                        self.aura_share.send_text(peer_id, txt);
+                        self.state.share_transfer_flash = Some((
+                            true,
+                            format!("Enviando {}...", draft.label),
+                            Instant::now(),
+                        ));
+                    } else if !draft.paths.is_empty() {
+                        self.aura_share.send_files(peer_id, draft.paths);
+                        self.state.share_transfer_flash = Some((
+                            true,
+                            format!("Enviando {}...", draft.label),
+                            Instant::now(),
+                        ));
+                    }
+                    if self.state.share_win_open { self.redraw_share(); }
+                    if self.state.cc_open { self.redraw_cc(); }
+                    if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
+                    return;
+                }
+                self.share_send_target_peer = Some(peer_id);
+                self.spawn_file_picker(
+                    FilePickKind::AuraShareSend,
+                    "Seleccionar archivo para enviar vía AuraShare",
+                    "Todos los archivos (*.*)",
+                    "*.*",
+                );
+            }
+            Action::SharePickAnyFile => {
+                self.spawn_file_picker(
+                    FilePickKind::AuraShareDraft,
+                    "Elegir archivo para compartir en AuraShare",
+                    "Todos los archivos (*.*)",
+                    "*.*",
+                );
+            }
+            Action::ShareSendClipboardText => {
+                if let Some(txt) = win32_shell::read_clipboard_text().filter(|s| !s.trim().is_empty()) {
+                    self.stage_share_text(txt, "Portapapeles");
+                } else {
+                    self.state.share_transfer_flash = Some((
+                        false,
+                        "El portapapeles no tiene texto ni enlaces".into(),
+                        Instant::now(),
+                    ));
+                    self.state.cc_status_toast = Some((
+                        "El portapapeles no tiene texto ni enlaces".into(),
+                        false,
+                        Instant::now(),
+                    ));
+                    if self.state.share_win_open { self.redraw_share(); }
+                    if self.state.cc_open { self.redraw_cc(); }
+                }
+            }
+            Action::ShareClipItem(idx) => {
+                if let Some(item) = self.state.clipboard_items.get(idx).cloned() {
+                    if self.state.clipboard_open {
+                        self.close_clipboard();
+                    }
+                    self.stage_share_text(item.text, "AuraClip");
+                }
+            }
+            Action::ShareCancelDraft => {
+                self.state.share_draft = None;
+                self.state.share_active_peer_id = None;
+                if self.state.share_win_open { self.redraw_share(); }
+                if self.state.cc_open { self.redraw_cc(); }
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
+            }
+            Action::ShareAcceptOffer(oid) => {
+                self.aura_share.accept_offer(&oid);
+                self.state.aura_share_snap = self.aura_share.snapshot();
+                if self.state.share_win_open { self.redraw_share(); }
+                if self.state.cc_open { self.redraw_cc(); }
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
+            }
+            Action::ShareDeclineOffer(oid) => {
+                self.aura_share.decline_offer(&oid);
+                self.state.aura_share_snap = self.aura_share.snapshot();
+                if self.state.share_win_open { self.redraw_share(); }
+                if self.state.cc_open { self.redraw_cc(); }
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
+            }
+            Action::ShareToggleEnabled => {
+                self.state.settings.aura_share_enabled = !self.state.settings.aura_share_enabled;
+                save_settings(&self.state.settings);
+                self.aura_share.update_config(crate::aura_share::ShareServiceConfig::from_shell_settings(&self.state.settings));
+                self.state.aura_share_snap = self.aura_share.snapshot();
+                if self.state.share_win_open { self.redraw_share(); }
+                if self.state.cc_open { self.redraw_cc(); }
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
+            }
+            Action::ShareToggleAutoAccept => {
+                self.state.settings.aura_share_auto_accept = !self.state.settings.aura_share_auto_accept;
+                save_settings(&self.state.settings);
+                self.aura_share.update_config(crate::aura_share::ShareServiceConfig::from_shell_settings(&self.state.settings));
+                self.state.aura_share_snap = self.aura_share.snapshot();
+                if self.state.share_win_open { self.redraw_share(); }
+                if self.state.cc_open { self.redraw_cc(); }
+            }
+            Action::ShareOpenFolder => {
+                let dir = crate::aura_share::resolve_save_dir(&self.state.settings.aura_share_save_dir);
+                self.close_cc();
+                self.close_bloom_notch();
+                win32_shell::launch_aurafiles(Some(&dir.to_string_lossy()));
+            }
+            Action::ShareOpenControlTab | Action::OpenShareWindow => {
+                self.open_share_window();
+            }
+            Action::CloseShareWindow => {
+                self.close_share_window();
             }
             _ => {}
         }

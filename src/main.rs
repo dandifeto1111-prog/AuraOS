@@ -4,6 +4,7 @@
 mod agent_bridge;
 mod apk_engine;
 mod audio;
+mod aura_share;
 mod aura_window;
 mod bloom_agents;
 mod bloom_theme;
@@ -17,6 +18,7 @@ mod math_eval;
 mod models;
 mod motion;
 mod notifications;
+mod quickshare;
 mod radios;
 mod reactbits_shaders;
 mod renderer;
@@ -27,6 +29,8 @@ mod shell_windows;
 mod system;
 mod telemetry_worker;
 mod theme;
+mod ui_app_switcher;
+mod ui_aurashare;
 mod ui_bloom_dock;
 mod ui_bloom_hud;
 mod ui_bloom_notch;
@@ -48,6 +52,7 @@ mod win32_shell;
 mod win_events;
 mod window_anims;
 mod window_styler;
+mod zip_util;
 
 use models::*;
 use radios::RadioStates;
@@ -58,6 +63,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
+use ui_aurashare::{SHARE_HEIGHT, SHARE_WIDTH};
 use ui_calendar::{CAL_HEIGHT, CAL_WIDTH};
 use ui_clipboard::{ClipItem, CLIP_HEIGHT, CLIP_WIDTH, OSD_HEIGHT, OSD_WIDTH};
 use ui_control_center::{CC_MAX_H, CC_WIDTH};
@@ -73,9 +79,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
-    MOD_ALT, MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT,
-    VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
+    MOD_ALT, MOD_CONTROL, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE,
+    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer,
@@ -125,12 +131,14 @@ pub(crate) enum WinKind {
     PowerMenu,
     Calendar,
     Clipboard,
+    AuraShare,
     VolumeOsd,
     NotifyBanner,
     NotifyPanel,
     Launchpad,
     Overview,
     ModeWheel,
+    AppSwitcher,
     Widget(WidgetKind),
 }
 
@@ -152,6 +160,8 @@ pub(crate) enum FilePickKind {
     DevLocal,
     CustomGame,
     CustomWallpaper,
+    AuraShareSend,
+    AuraShareDraft,
 }
 
 pub(crate) struct DesktopWidgetWin {
@@ -211,6 +221,8 @@ pub(crate) struct ShellRuntime {
     pub(crate) net_bg_rx: Receiver<NetBgResult>,
     pub(crate) dev_hub_rx: Option<Receiver<dev_hub::DevHubSnapshot>>,
     pub(crate) file_pick_rx: Option<Receiver<(FilePickKind, Option<String>)>>,
+    pub(crate) share_send_target_peer: Option<String>,
+    pub(crate) aura_share: aura_share::AuraShareService,
 
     pub(crate) hwnd_topbar: HWND,
     pub(crate) hwnd_dock: HWND,
@@ -225,12 +237,14 @@ pub(crate) struct ShellRuntime {
     pub(crate) hwnd_power: HWND,
     pub(crate) hwnd_calendar: HWND,
     pub(crate) hwnd_clipboard: HWND,
+    pub(crate) hwnd_share: HWND,
     pub(crate) hwnd_osd: HWND,
     pub(crate) hwnd_notify: HWND,
     pub(crate) hwnd_notify_panel: HWND,
     pub(crate) hwnd_launchpad: HWND,
     pub(crate) hwnd_overview: HWND,
     pub(crate) hwnd_mode_wheel: HWND,
+    pub(crate) hwnd_switcher: HWND,
 
     pub(crate) surf_topbar: WindowSurface,
     pub(crate) surf_dock: WindowSurface,
@@ -245,18 +259,21 @@ pub(crate) struct ShellRuntime {
     pub(crate) surf_power: WindowSurface,
     pub(crate) surf_calendar: WindowSurface,
     pub(crate) surf_clipboard: WindowSurface,
+    pub(crate) surf_share: WindowSurface,
     pub(crate) surf_osd: WindowSurface,
     pub(crate) surf_notify: WindowSurface,
     pub(crate) surf_notify_panel: WindowSurface,
     pub(crate) surf_launchpad: WindowSurface,
     pub(crate) surf_overview: WindowSurface,
     pub(crate) surf_mode_wheel: WindowSurface,
+    pub(crate) surf_switcher: WindowSurface,
 
     pub(crate) mode_wheel_backdrop: Option<(u64, renderer::DecodedAsset)>,
     pub(crate) mode_wheel_bg_gen: u64,
 
     pub(crate) widget_wins: Vec<DesktopWidgetWin>,
     pub(crate) dragging_widget: Option<(WidgetKind, i32, i32)>,
+    pub(crate) dragging_share: Option<(i32, i32)>,
     pub(crate) snapped_widget: Option<WidgetKind>,
 
     pub(crate) hits_topbar: Vec<HitRegion>,
@@ -269,10 +286,12 @@ pub(crate) struct ShellRuntime {
     pub(crate) hits_power: Vec<HitRegion>,
     pub(crate) hits_calendar: Vec<HitRegion>,
     pub(crate) hits_clipboard: Vec<HitRegion>,
+    pub(crate) hits_share: Vec<HitRegion>,
     pub(crate) hits_notify: Vec<HitRegion>,
     pub(crate) hits_notify_panel: Vec<HitRegion>,
     pub(crate) hits_launchpad: Vec<HitRegion>,
     pub(crate) hits_overview: Vec<HitRegion>,
+    pub(crate) hits_switcher: Vec<HitRegion>,
 
     pub(crate) cc_content_h: f32,
     pub(crate) lp_content_h: f32,
@@ -288,6 +307,7 @@ pub(crate) struct ShellRuntime {
     pub(crate) wm_dock_preview_click: u32,
     pub(crate) wm_genie_minimize: u32,
     pub(crate) wm_win_event: u32,
+    pub(crate) wm_share_request: u32,
     pub(crate) last_dock_hover_exit: Instant,
     pub(crate) mouse_in_dock: bool,
     pub(crate) mouse_in_notch: bool,
@@ -352,6 +372,38 @@ fn main() {
         run_visual_capture(&PathBuf::from(&args[2]));
         return;
     }
+
+    let mut share_cli_invoked = false;
+    if let Some(pos) = args.iter().position(|a| a.eq_ignore_ascii_case("--share")) {
+        share_cli_invoked = true;
+        let paths: Vec<PathBuf> = args[pos + 1..]
+            .iter()
+            .filter(|a| !a.starts_with("--"))
+            .map(PathBuf::from)
+            .collect();
+        if !paths.is_empty() {
+            let _ = aura_share::enqueue_share_request(&paths, None, "Explorer");
+        }
+    } else if let Some(pos) = args.iter().position(|a| a.eq_ignore_ascii_case("--share-text")) {
+        share_cli_invoked = true;
+        let txt = args[pos + 1..].join(" ");
+        if !txt.trim().is_empty() {
+            let _ = aura_share::enqueue_share_request(&[], Some(&txt), "AuraShareCLI");
+        }
+    }
+
+    if share_cli_invoked {
+        let top_w = win32_shell::to_wide("AuraTopBar");
+        let existing = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::FindWindowW(None, PCWSTR(top_w.as_ptr()))
+        };
+        if let Ok(hw) = existing {
+            if !hw.is_invalid() {
+                return;
+            }
+        }
+    }
+
     let is_boot = args.iter().any(|a| a.eq_ignore_ascii_case("--boot"));
 
     if !win32_shell::acquire_single_instance_mutex("AuraShell_SingleInstance_Mutex_v3") {
@@ -508,6 +560,9 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
     let clip_x = (sw - CLIP_WIDTH as i32) / 2;
     let clip_y = ((sh - CLIP_HEIGHT as i32) / 2).max(top_h + 16);
     let hwnd_clipboard = create_layered_window(&cls_name, "AuraClipboard", clip_x, clip_y, CLIP_WIDTH as i32, CLIP_HEIGHT as i32, true, false)?;
+    let sh_x = ((sw - SHARE_WIDTH as i32) / 2).max(16);
+    let sh_y = ((sh - SHARE_HEIGHT as i32) / 2).max(top_h + 16);
+    let hwnd_share = create_layered_window(&cls_name, "AuraShare", sh_x, sh_y, SHARE_WIDTH as i32, SHARE_HEIGHT as i32, false, false)?;
     let osd_x = (sw - OSD_WIDTH as i32) / 2;
     let osd_y = sh - 138;
     let hwnd_osd = create_layered_window(&cls_name, "AuraOSD", osd_x, osd_y, OSD_WIDTH as i32, OSD_HEIGHT as i32, true, true)?;
@@ -519,6 +574,7 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
     let hwnd_launchpad = create_layered_window(&cls_name, "AuraLaunchpad", 0, top_h, sw, body_h, true, false)?;
     let hwnd_overview = create_layered_window(&cls_name, "AuraOverview", 0, top_h, sw, body_h, true, false)?;
     let hwnd_mode_wheel = create_layered_window(&cls_name, "AuraModeWheel", 0, 0, sw, sh, true, false)?;
+    let hwnd_switcher = create_layered_window(&cls_name, "AuraAppSwitcher", 0, 0, 320, ui_app_switcher::SWITCHER_H as i32, true, false)?;
 
     // Create 6 modular interactive draggable Desktop Widget windows (HWND_BOTTOM)!
     let widget_specs = [
@@ -594,12 +650,14 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
     let surf_power = WindowSurface::new(&gpu, hwnd_power, 2, 2)?;
     let surf_calendar = WindowSurface::new(&gpu, hwnd_calendar, 2, 2)?;
     let surf_clipboard = WindowSurface::new(&gpu, hwnd_clipboard, 2, 2)?;
+    let surf_share = WindowSurface::new(&gpu, hwnd_share, 2, 2)?;
     let surf_osd = WindowSurface::new(&gpu, hwnd_osd, 2, 2)?;
     let surf_notify = WindowSurface::new(&gpu, hwnd_notify, 2, 2)?;
     let surf_notify_panel = WindowSurface::new(&gpu, hwnd_notify_panel, 2, 2)?;
     let surf_launchpad = WindowSurface::new(&gpu, hwnd_launchpad, 2, 2)?;
     let surf_overview = WindowSurface::new(&gpu, hwnd_overview, 2, 2)?;
     let surf_mode_wheel = WindowSurface::new(&gpu, hwnd_mode_wheel, 2, 2)?;
+    let surf_switcher = WindowSurface::new(&gpu, hwnd_switcher, 2, 2)?;
 
     let wm_act = unsafe {
         let m = win32_shell::to_wide("WM_AURASHELL_V3_ACTIVATE");
@@ -623,6 +681,10 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
     };
     let wm_win_event = unsafe {
         let m = win32_shell::to_wide("WM_AURAOS_WIN_EVENT");
+        RegisterWindowMessageW(PCWSTR(m.as_ptr()))
+    };
+    let wm_share_request = unsafe {
+        let m = win32_shell::to_wide(aura_share::WM_AURAOS_SHARE_REQUEST_NAME);
         RegisterWindowMessageW(PCWSTR(m.as_ptr()))
     };
 
@@ -651,12 +713,14 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
         hwnd_power,
         hwnd_calendar,
         hwnd_clipboard,
+        hwnd_share,
         hwnd_osd,
         hwnd_notify,
         hwnd_notify_panel,
         hwnd_launchpad,
         hwnd_overview,
         hwnd_mode_wheel,
+        hwnd_switcher,
     ] {
         win_events.register_ignored_hwnd(hw.0 as isize);
     }
@@ -672,6 +736,14 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
     notifications::apply_windows_toast_sound_suppression(suppress_init);
     let notify_bridge = notifications::NotificationBridge::spawn(suppress_init);
     let bloom_agent_rx = bloom_agents::spawn_agent_bridge();
+    let aura_share = aura_share::AuraShareService::spawn(aura_share::ShareServiceConfig::from_shell_settings(&upd_settings));
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(dir) = exe_path.parent().map(|d| d.to_path_buf()) {
+            std::thread::spawn(move || {
+                aura_share::register_windows_context_menu(&dir);
+            });
+        }
+    }
     let (net_bg_tx, net_bg_rx) = mpsc::channel();
     let mut rt = ShellRuntime {
         gpu,
@@ -699,6 +771,8 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
         net_bg_rx,
         dev_hub_rx: Some(dh_rx),
         file_pick_rx: None,
+        share_send_target_peer: None,
+        aura_share,
         hwnd_topbar,
         hwnd_dock,
         hwnd_notch,
@@ -712,12 +786,14 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
         hwnd_power,
         hwnd_calendar,
         hwnd_clipboard,
+        hwnd_share,
         hwnd_osd,
         hwnd_notify,
         hwnd_notify_panel,
         hwnd_launchpad,
         hwnd_overview,
         hwnd_mode_wheel,
+        hwnd_switcher,
         surf_topbar,
         surf_dock,
         surf_notch,
@@ -731,16 +807,19 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
         surf_power,
         surf_calendar,
         surf_clipboard,
+        surf_share,
         surf_osd,
         surf_notify,
         surf_notify_panel,
         surf_launchpad,
         surf_overview,
         surf_mode_wheel,
+        surf_switcher,
         mode_wheel_backdrop: None,
         mode_wheel_bg_gen: 0,
         widget_wins,
         dragging_widget: None,
+        dragging_share: None,
         snapped_widget: None,
         hits_topbar: Vec::new(),
         hits_dock: Vec::new(),
@@ -752,10 +831,12 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
         hits_power: Vec::new(),
         hits_calendar: Vec::new(),
         hits_clipboard: Vec::new(),
+        hits_share: Vec::new(),
         hits_notify: Vec::new(),
         hits_notify_panel: Vec::new(),
         hits_launchpad: Vec::new(),
         hits_overview: Vec::new(),
+        hits_switcher: Vec::new(),
         cc_content_h: 600.0,
         lp_content_h: 600.0,
         notify_panel_content_h: 0.0,
@@ -770,6 +851,7 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
         wm_dock_preview_click: wm_preview_click,
         wm_genie_minimize: wm_genie_min,
         wm_win_event,
+        wm_share_request,
         last_dock_hover_exit: Instant::now(),
         mouse_in_dock: false,
         mouse_in_notch: false,
@@ -807,6 +889,7 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
     rt.apply_ui_shell_style();
     rt.sync_widget_windows_visibility();
     rt.redraw_all_widgets();
+    rt.drain_share_ipc_queue();
     unsafe {
         SetTimer(hwnd_topbar, TIMER_ANIM, 16, None);
         SetTimer(hwnd_topbar, TIMER_FAST, 120, None);
@@ -1067,6 +1150,8 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             rt.redraw_all_widgets();
             if rt.state.overview_open { rt.redraw_overview(); }
             if rt.state.cc_open { rt.redraw_cc(); }
+            rt.aura_share.update_config(aura_share::ShareServiceConfig::from_shell_settings(&rt.state.settings));
+            rt.state.aura_share_snap = rt.aura_share.snapshot();
             rt.wake_anim_timer();
             return true;
         }
@@ -1076,7 +1161,13 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             rt.wake_anim_timer();
             match wparam.0 {
-                hotkey_hook::SHORTCUT_LAUNCHPAD => rt.execute(Action::ToggleLaunchpad),
+                hotkey_hook::SHORTCUT_LAUNCHPAD => {
+                    if rt.state.launchpad_open {
+                        rt.close_launchpad();
+                    } else {
+                        rt.open_launchpad();
+                    }
+                }
                 hotkey_hook::SHORTCUT_TASKS => rt.execute(Action::LaunchAuraTasks),
                 hotkey_hook::SHORTCUT_FILES => rt.execute(Action::LaunchAuraFiles(None)),
                 hotkey_hook::SHORTCUT_SETTINGS => rt.execute(Action::LaunchAuraSettings(None)),
@@ -1093,6 +1184,8 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 hotkey_hook::SHORTCUT_RECORD_DIRECT => rt.execute(Action::ToggleDirectRecord),
                 hotkey_hook::SHORTCUT_RECORD_PAUSE => rt.execute(Action::TogglePauseRecord),
                 hotkey_hook::SHORTCUT_LOCK => rt.execute(Action::LaunchAuraLock),
+                hotkey_hook::SHORTCUT_APP_SWITCHER => rt.execute(Action::AppSwitcherStep(1)),
+                hotkey_hook::SHORTCUT_APP_SWITCHER_PREV => rt.execute(Action::AppSwitcherStep(-1)),
                 _ => {}
             }
             return true;
@@ -1103,7 +1196,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             if wparam.0 == 1 {
                 rt.close_window_with_anim(target_hwnd);
             } else {
-                rt.execute(Action::FocusWindow(target_hwnd));
+                rt.focus_window_from_preview(target_hwnd);
             }
             return true;
         }
@@ -1116,6 +1209,10 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         }
         if msg == rt.wm_win_event && rt.wm_win_event != 0 {
             rt.process_win_events();
+            return true;
+        }
+        if msg == rt.wm_share_request && rt.wm_share_request != 0 {
+            rt.drain_share_ipc_queue();
             return true;
         }
 
@@ -1198,6 +1295,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         WinKind::NotifyPanel => rt.close_notify_panel(),
                         WinKind::Launchpad => rt.close_launchpad(),
                         WinKind::ModeWheel => rt.close_mode_wheel(),
+                        WinKind::AppSwitcher => rt.close_app_switcher(),
                         WinKind::Overview => {
                             if !rt.state.add_modal.open {
                                 rt.close_overview();
@@ -1211,6 +1309,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             0x0215 | 0x001F => {
                 // WM_CAPTURECHANGED / WM_CANCELMODE: release any stuck widget drag or slider capture!
                 rt.dragging_widget = None;
+                rt.dragging_share = None;
                 rt.snapped_widget = None;
                 rt.state.active_slider = None;
                 rt.state.pressed_id = None;
@@ -1244,6 +1343,26 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     if prev_snap != rt.snapped_widget {
                         rt.redraw_widget(dwk);
                     }
+                    return true;
+                }
+
+                if let Some((off_x, off_y)) = rt.dragging_share {
+                    let (cx, cy) = win32_shell::cursor_pos();
+                    let sw = SHARE_WIDTH as i32;
+                    let sh = SHARE_HEIGHT as i32;
+                    let nx = (cx - off_x).clamp(8, (rt.screen_w - sw - 8).max(8));
+                    let ny = (cy - off_y).clamp(8, (rt.screen_h - sh - 8).max(8));
+                    rt.state.share_win_x = nx;
+                    rt.state.share_win_y = ny;
+                    let _ = SetWindowPos(
+                        rt.hwnd_share,
+                        windows::Win32::UI::WindowsAndMessaging::HWND_TOP,
+                        nx,
+                        ny,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
                     return true;
                 }
 
@@ -1311,6 +1430,9 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         rt.redraw_widget(wk);
                     }
                 }
+                if rt.dragging_share.take().is_some() {
+                    let _ = ReleaseCapture();
+                }
                 if rt.state.active_slider.is_some() {
                     rt.apply_slider_drag(px, py);
                     return true;
@@ -1357,6 +1479,20 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     rt.state.hovered_id = new_hov;
                     rt.redraw_dock();
                     return true;
+                }
+
+                if kind == WinKind::AppSwitcher {
+                    if let Some(hit) = &new_hov_hit {
+                        if let Some(idx_s) = hit.id.strip_prefix("sw_card_").or_else(|| hit.id.strip_prefix("sw_close_")) {
+                            if let Ok(idx) = idx_s.parse::<usize>() {
+                                if idx < rt.state.switcher_items.len() && rt.state.switcher_selected != idx {
+                                    rt.state.switcher_selected = idx;
+                                    rt.state.switcher_pill_x.set_target(idx as f32 * ui_app_switcher::card_slot_step());
+                                    rt.wake_anim_timer();
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if new_hov != rt.state.hovered_id {
@@ -1452,6 +1588,10 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         rt.dragging_widget = Some((wk, cx - cfg.x, cy - cfg.y));
                         SetCapture(hwnd);
                     }
+                } else if kind == WinKind::AuraShare {
+                    let (cx, cy) = win32_shell::cursor_pos();
+                    rt.dragging_share = Some((cx - rt.state.share_win_x, cy - rt.state.share_win_y));
+                    SetCapture(hwnd);
                 }
                 true
             }
@@ -1464,6 +1604,9 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     if had_snap {
                         rt.redraw_widget(dwk);
                     }
+                }
+                if rt.dragging_share.take().is_some() {
+                    let _ = ReleaseCapture();
                 }
                 if rt.state.active_slider.is_some() {
                     rt.state.active_slider = None;
@@ -1574,6 +1717,10 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     return true;
                 }
                 if vk == VK_ESCAPE.0 {
+                    if kind == WinKind::AuraShare {
+                        rt.close_share_window();
+                        return true;
+                    }
                     if rt.state.add_modal.open {
                         rt.execute(Action::CancelModal);
                     } else if ov_active && !rt.state.search_query.is_empty() {
@@ -1584,6 +1731,31 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         rt.redraw_launchpad();
                     } else {
                         rt.close_all_overlays();
+                    }
+                    return true;
+                }
+                if kind == WinKind::AppSwitcher || rt.state.switcher_open {
+                    if vk == VK_TAB.0 {
+                        let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+                        rt.execute(Action::AppSwitcherStep(if shift { -1 } else { 1 }));
+                    } else if vk == VK_RIGHT.0 || vk == VK_DOWN.0 {
+                        rt.execute(Action::AppSwitcherStep(1));
+                    } else if vk == VK_LEFT.0 || vk == VK_UP.0 {
+                        rt.execute(Action::AppSwitcherStep(-1));
+                    } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                        rt.execute(Action::AppSwitcherCommit);
+                    } else if vk == VK_DELETE.0 {
+                        if let Some(win) = rt.state.switcher_items.get(rt.state.switcher_selected).cloned() {
+                            rt.execute(Action::CloseWindowGraceful(win.hwnd));
+                            rt.state.switcher_items.retain(|w| w.hwnd != win.hwnd);
+                            if rt.state.switcher_items.is_empty() {
+                                rt.close_app_switcher();
+                            } else {
+                                rt.state.switcher_selected = rt.state.switcher_selected.min(rt.state.switcher_items.len() - 1);
+                                rt.state.switcher_pill_x.set_target(rt.state.switcher_selected as f32 * ui_app_switcher::card_slot_step());
+                                rt.redraw_app_switcher();
+                            }
+                        }
                     }
                     return true;
                 }
@@ -2180,4 +2352,78 @@ fn run_visual_capture(out_dir: &PathBuf) {
             ui_bloom_notch::render_bloom_notch(ctx, &state, nw as f32, nh as f32, &mut h);
         });
     }
+
+    // 16. Capture v6.4 Dedicated AirDrop + Quick Share Window!
+    state.bloom_notch_open = false;
+    state.share_win_open = true;
+    state.share_win_anim.snap(1.0);
+    state.share_radar_phase = 0.35;
+    state.share_draft = Some(ui_state::ShareOutgoingDraft {
+        paths: vec![PathBuf::from("C:\\Fotos\\AuraShot_clip.mp4")],
+        text: None,
+        label: "AuraShot_clip.mp4".into(),
+        source_app: "AuraFiles".into(),
+        created_at: Instant::now(),
+    });
+    state.aura_share_snap = aura_share::ShareSnapshot {
+        enabled: true,
+        running: true,
+        quickshare_active: true,
+        ble_advertising: true,
+        ls_port: 53317,
+        qs_port: 54912,
+        alias: "DANDEPC".into(),
+        save_dir: PathBuf::from("C:\\Users\\Danilo\\Downloads\\AuraShare"),
+        auto_accept: false,
+        status_line: "Visible para todos".into(),
+        peers: vec![
+            aura_share::SharePeer {
+                id: "qs:pixel".into(),
+                alias: "Pixel de Danilo".into(),
+                device_model: "Android".into(),
+                ip: "192.168.1.45".into(),
+                port: 44123,
+                protocol: aura_share::ShareProtocol::QuickShare,
+                fingerprint: String::new(),
+                is_https: false,
+                last_seen_ms: 0,
+                ls_device: None,
+                qs_fullname: None,
+            },
+            aura_share::SharePeer {
+                id: "ls:galaxy".into(),
+                alias: "Galaxy Tab S9".into(),
+                device_model: "Tablet".into(),
+                ip: "192.168.1.62".into(),
+                port: 53317,
+                protocol: aura_share::ShareProtocol::LocalSend,
+                fingerprint: String::new(),
+                is_https: true,
+                last_seen_ms: 0,
+                ls_device: None,
+                qs_fullname: None,
+            },
+        ],
+        pending: Vec::new(),
+        progress: Some(aura_share::ShareProgress {
+            label: "Enviando a Pixel de Danilo".into(),
+            bytes_done: 14_800_000,
+            total_bytes: 20_000_000,
+            is_sending: true,
+        }),
+        history: vec![aura_share::ShareHistoryItem {
+            name: "captura_fortnite.mp4".into(),
+            path: None,
+            size: 42_500_000,
+            peer_name: "Pixel de Danilo".into(),
+            incoming: true,
+            protocol: aura_share::ShareProtocol::QuickShare,
+        }],
+    };
+    state.share_active_peer_id = Some("qs:pixel".into());
+    let _ = gpu.render_to_png(SHARE_WIDTH as u32, SHARE_HEIGHT as u32, &out_dir.join("v64_aurashare_window.png"), |ctx| {
+        let mut h = Vec::new();
+        ctx.fill_rrect(Rect::new(0.0, 0.0, SHARE_WIDTH, SHARE_HEIGHT), 0.0, theme::rgba(10, 12, 20, 1.0));
+        ui_aurashare::render_aurashare(ctx, &state, &mut h);
+    });
 }

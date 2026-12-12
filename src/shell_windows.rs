@@ -7,6 +7,7 @@ use crate::motion::CubicBezier;
 use crate::notifications;
 use crate::renderer::WindowSurface;
 use crate::telemetry_worker::TelemetryCmd;
+use crate::ui_aurashare::{self, SHARE_HEIGHT, SHARE_WIDTH};
 use crate::ui_calendar::{CAL_HEIGHT, CAL_WIDTH};
 use crate::ui_clipboard::{ClipItem, CLIP_HEIGHT, CLIP_WIDTH, OSD_HEIGHT, OSD_WIDTH};
 use crate::ui_control_center::{CC_MAX_H, CC_WIDTH};
@@ -16,7 +17,7 @@ use crate::ui_state::HitRegion;
 use crate::ui_topbar::TOPBAR_HEIGHT;
 use crate::ui_widgets::widget_window_dims;
 use crate::{
-    ui_bloom_dock, ui_bloom_hud, ui_bloom_notch, ui_calendar, ui_clipboard,
+    ui_app_switcher, ui_bloom_dock, ui_bloom_hud, ui_bloom_notch, ui_calendar, ui_clipboard,
     ui_control_center, ui_dock, ui_launchpad, ui_mode_wheel, ui_notifications, ui_overview,
     ui_power_menu, ui_state, ui_topbar, ui_widgets, win32_shell, window_styler, ShellRuntime,
     WinKind,
@@ -26,8 +27,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    SetWindowPos, ShowWindow, HWND_BOTTOM, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE,
+    SetWindowPos, ShowWindow, HWND_BOTTOM, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
 };
 
 #[inline]
@@ -122,12 +123,14 @@ impl ShellRuntime {
         if hwnd == self.hwnd_power { return Some(WinKind::PowerMenu); }
         if hwnd == self.hwnd_calendar { return Some(WinKind::Calendar); }
         if hwnd == self.hwnd_clipboard { return Some(WinKind::Clipboard); }
+        if hwnd == self.hwnd_share { return Some(WinKind::AuraShare); }
         if hwnd == self.hwnd_osd { return Some(WinKind::VolumeOsd); }
         if hwnd == self.hwnd_notify { return Some(WinKind::NotifyBanner); }
         if hwnd == self.hwnd_notify_panel { return Some(WinKind::NotifyPanel); }
         if hwnd == self.hwnd_launchpad { return Some(WinKind::Launchpad); }
         if hwnd == self.hwnd_overview { return Some(WinKind::Overview); }
         if hwnd == self.hwnd_mode_wheel { return Some(WinKind::ModeWheel); }
+        if hwnd == self.hwnd_switcher { return Some(WinKind::AppSwitcher); }
         self.widget_wins
             .iter()
             .find(|w| w.hwnd == hwnd)
@@ -149,8 +152,10 @@ impl ShellRuntime {
             WinKind::PowerMenu => &self.hits_power,
             WinKind::Calendar => &self.hits_calendar,
             WinKind::Clipboard => &self.hits_clipboard,
+            WinKind::AuraShare => &self.hits_share,
             WinKind::Launchpad => &self.hits_launchpad,
             WinKind::Overview => &self.hits_overview,
+            WinKind::AppSwitcher => &self.hits_switcher,
             WinKind::Widget(wk) => self
                 .widget_wins
                 .iter()
@@ -174,12 +179,14 @@ impl ShellRuntime {
             WinKind::PowerMenu => self.redraw_power(),
             WinKind::Calendar => self.redraw_calendar(),
             WinKind::Clipboard => self.redraw_clipboard(),
+            WinKind::AuraShare => self.redraw_share(),
             WinKind::VolumeOsd => self.redraw_osd(),
             WinKind::NotifyBanner => self.redraw_notify(),
             WinKind::NotifyPanel => self.redraw_notify_panel(),
             WinKind::Launchpad => self.redraw_launchpad(),
             WinKind::Overview => self.redraw_overview(),
             WinKind::ModeWheel => self.redraw_mode_wheel(),
+            WinKind::AppSwitcher => self.redraw_app_switcher(),
             WinKind::Widget(wk) => self.redraw_widget(wk),
         }
     }
@@ -469,6 +476,7 @@ impl ShellRuntime {
         self.close_power();
         self.close_calendar();
         self.close_clipboard();
+        self.close_share_window();
         self.close_notify_panel();
         self.close_launchpad();
         if let Some(p) = panel {
@@ -871,6 +879,12 @@ impl ShellRuntime {
         let state = &self.state;
         let hits = &mut self.hits_clipboard;
         self.surf_clipboard.draw(&mut self.gpu, |ctx| ui_clipboard::render_clipboard(ctx, state, hits));
+    }
+
+    pub(crate) fn redraw_share(&mut self) {
+        let state = &self.state;
+        let hits = &mut self.hits_share;
+        self.surf_share.draw(&mut self.gpu, |ctx| ui_aurashare::render_aurashare(ctx, state, hits));
     }
 
     pub(crate) fn redraw_osd(&mut self) {
@@ -1380,6 +1394,7 @@ impl ShellRuntime {
             || self.state.power_open
             || self.state.calendar_open
             || self.state.clipboard_open
+            || self.state.share_win_open
             || self.state.launchpad_open;
         self.state.overview_open = false;
         self.state.overview_settings_view = false;
@@ -1405,18 +1420,24 @@ impl ShellRuntime {
         self.state.calendar_anim.snap(0.0);
         self.state.clipboard_open = false;
         self.state.clipboard_anim.snap(0.0);
+        self.state.share_win_open = false;
+        self.state.share_win_anim.snap(0.0);
         self.state.notify_panel_open = false;
         self.state.notify_panel_anim.snap(0.0);
         self.state.launchpad_open = false;
         self.state.launchpad_anim.snap(0.0);
+        self.state.switcher_open = false;
+        self.state.switcher_anim.snap(0.0);
 
         hide_and_trim(self.hwnd_overview, &mut self.surf_overview, &self.gpu);
         hide_and_trim(self.hwnd_cc, &mut self.surf_cc, &self.gpu);
         hide_and_trim(self.hwnd_power, &mut self.surf_power, &self.gpu);
         hide_and_trim(self.hwnd_calendar, &mut self.surf_calendar, &self.gpu);
         hide_and_trim(self.hwnd_clipboard, &mut self.surf_clipboard, &self.gpu);
+        hide_and_trim(self.hwnd_share, &mut self.surf_share, &self.gpu);
         hide_and_trim(self.hwnd_notify_panel, &mut self.surf_notify_panel, &self.gpu);
         hide_and_trim(self.hwnd_launchpad, &mut self.surf_launchpad, &self.gpu);
+        hide_and_trim(self.hwnd_switcher, &mut self.surf_switcher, &self.gpu);
         self.surf_mode_wheel.clear_bitmap_cache();
         hide_and_trim(self.hwnd_mode_wheel, &mut self.surf_mode_wheel, &self.gpu);
         if any_was_open {
@@ -1434,8 +1455,10 @@ impl ShellRuntime {
         self.close_power();
         self.close_calendar();
         self.close_clipboard();
+        self.close_share_window();
         self.close_notify_panel();
         self.close_launchpad();
+        self.close_app_switcher();
         self.wake_anim_timer();
     }
 
@@ -1446,6 +1469,7 @@ impl ShellRuntime {
         self.close_power();
         self.close_calendar();
         self.close_clipboard();
+        self.close_share_window();
         self.close_notify_panel();
         self.close_launchpad();
 
@@ -1523,6 +1547,7 @@ impl ShellRuntime {
         self.close_power();
         self.close_calendar();
         self.close_clipboard();
+        self.close_share_window();
         self.close_notify_panel();
         self.close_launchpad();
         let top_px = if self.state.settings.is_bloom_mode() { 0 } else { TOPBAR_HEIGHT as i32 };
@@ -1644,6 +1669,53 @@ impl ShellRuntime {
         self.wake_anim_timer();
     }
 
+    pub(crate) fn open_share_window(&mut self) {
+        self.close_dock_menu();
+        self.close_bloom_notch();
+        self.close_overview();
+        self.close_mode_wheel();
+        self.close_cc();
+        self.close_power();
+        self.close_calendar();
+        self.close_clipboard();
+        self.close_notify_panel();
+        self.close_launchpad();
+
+        let sw = SHARE_WIDTH as i32;
+        let sh = SHARE_HEIGHT as i32;
+        let x = self.state.share_win_x.clamp(12, (self.screen_w - sw - 12).max(12));
+        let y = self.state.share_win_y.clamp(12, (self.screen_h - sh - 12).max(12));
+        self.state.share_win_x = x;
+        self.state.share_win_y = y;
+
+        unsafe {
+            let _ = SetWindowPos(self.hwnd_share, windows::Win32::UI::WindowsAndMessaging::HWND_TOP, x, y, sw, sh, SWP_NOACTIVATE);
+        }
+        self.surf_share.ensure_size(&self.gpu, SHARE_WIDTH as u32, SHARE_HEIGHT as u32);
+        self.aura_share.refresh_discovery();
+        self.state.aura_share_snap = self.aura_share.snapshot();
+        if !self.state.share_win_open {
+            self.state.share_win_open = true;
+            self.state.share_win_anim.snap(0.08);
+            self.state.share_win_anim.animate_to(1.0, 180.0, CubicBezier::EASE_OUT);
+        } else {
+            self.state.share_win_anim.snap(1.0);
+        }
+        self.wake_anim_timer();
+        self.redraw_share();
+        win32_shell::bring_to_front(self.hwnd_share);
+    }
+
+    pub(crate) fn close_share_window(&mut self) {
+        if !self.state.share_win_open {
+            return;
+        }
+        self.state.share_win_open = false;
+        self.state.share_win_last_closed = Some(Instant::now());
+        self.state.share_win_anim.animate_to(0.0, 130.0, CubicBezier::EASE_OUT);
+        self.wake_anim_timer();
+    }
+
     pub(crate) fn poll_clipboard_history(&mut self) {
         let seq = ui_clipboard::get_clipboard_seq();
         if seq == self.state.last_clip_seq {
@@ -1685,6 +1757,7 @@ impl ShellRuntime {
         self.close_power();
         self.close_calendar();
         self.close_clipboard();
+        self.close_share_window();
         self.close_notify_panel();
         self.close_launchpad();
         let top_y = if self.state.settings.is_bloom_mode() { 46 } else { TOPBAR_HEIGHT as i32 + 6 };
@@ -1736,6 +1809,7 @@ impl ShellRuntime {
         self.close_cc();
         self.close_calendar();
         self.close_clipboard();
+        self.close_share_window();
         self.close_notify_panel();
         self.close_launchpad();
         let top_y = if self.state.settings.is_bloom_mode() { 46 } else { TOPBAR_HEIGHT as i32 + 6 };
@@ -1766,6 +1840,9 @@ impl ShellRuntime {
     }
 
     pub(crate) fn open_launchpad(&mut self) {
+        if self.hidden_for_fullscreen {
+            self.hidden_for_fullscreen = false;
+        }
         self.close_dock_menu();
         self.close_bloom_notch();
         self.close_overview();
@@ -1777,7 +1854,8 @@ impl ShellRuntime {
         let top_px = if self.state.settings.is_bloom_mode() { 0 } else { TOPBAR_HEIGHT as i32 };
         let body_h = (self.screen_h - top_px).max(400) as u32;
         unsafe {
-            let _ = SetWindowPos(self.hwnd_launchpad, HWND_TOPMOST, 0, top_px, self.screen_w, body_h as i32, SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.hwnd_launchpad, HWND_TOPMOST, 0, top_px, self.screen_w, body_h as i32, SWP_SHOWWINDOW);
+            let _ = ShowWindow(self.hwnd_launchpad, SW_SHOW);
         }
         self.surf_launchpad.ensure_size(&self.gpu, self.screen_w as u32, body_h);
         self.state.launchpad_query.clear();
@@ -1803,6 +1881,153 @@ impl ShellRuntime {
         self.redraw_dock();
     }
 
+    pub(crate) fn redraw_app_switcher(&mut self) {
+        let w = self.surf_switcher.width as f32;
+        let h = self.surf_switcher.height as f32;
+        let st = &self.state;
+        let mut raw_hits = Vec::new();
+        self.surf_switcher.draw(&mut self.gpu, |ctx| {
+            raw_hits = ui_app_switcher::render_app_switcher(
+                ctx,
+                &st.settings,
+                &st.switcher_items,
+                st.switcher_selected,
+                st.switcher_anim.value,
+                st.switcher_pill_x.value,
+                st.switcher_scroll_x,
+                st.hovered_id.as_deref(),
+                w,
+                h,
+            );
+        });
+        self.hits_switcher = raw_hits
+            .into_iter()
+            .map(|h| HitRegion {
+                id: h.id,
+                rect: h.rect,
+                action: match h.kind {
+                    ui_app_switcher::SwitcherHitKind::Focus(hwnd) => ui_state::Action::FocusWindow(hwnd),
+                    ui_app_switcher::SwitcherHitKind::Close(hwnd) => {
+                        ui_state::Action::CloseWindowGraceful(hwnd)
+                    }
+                },
+                right_action: None,
+                tooltip: None,
+                slider: None,
+            })
+            .collect();
+    }
+
+    pub(crate) fn open_or_step_app_switcher(&mut self, delta: isize) {
+        if self.state.switcher_open {
+            let len = self.state.switcher_items.len();
+            if len > 0 {
+                let next = ui_app_switcher::step_index(self.state.switcher_selected, len, delta);
+                self.state.switcher_selected = next;
+                let step = ui_app_switcher::card_slot_step();
+                let target_x = next as f32 * step;
+                if self.state.settings.performance_mode {
+                    self.state.switcher_pill_x.snap(target_x);
+                } else {
+                    self.state.switcher_pill_x.set_target(target_x);
+                }
+                let view_w = (self.surf_switcher.width as f32 - ui_app_switcher::SWITCHER_PAD_X * 2.0).max(ui_app_switcher::SWITCHER_CARD_W);
+                let max_scroll = (len as f32 * step - ui_app_switcher::SWITCHER_CARD_GAP - view_w).max(0.0);
+                if target_x < self.state.switcher_scroll_x {
+                    self.state.switcher_scroll_x = target_x;
+                } else if target_x + ui_app_switcher::SWITCHER_CARD_W > self.state.switcher_scroll_x + view_w {
+                    self.state.switcher_scroll_x = (target_x + ui_app_switcher::SWITCHER_CARD_W - view_w).clamp(0.0, max_scroll);
+                }
+                self.wake_anim_timer();
+                self.redraw_app_switcher();
+            }
+            win32_shell::bring_to_front(self.hwnd_switcher);
+            unsafe { let _ = SetFocus(self.hwnd_switcher); }
+            return;
+        }
+
+        self.close_dock_menu();
+        self.dock_preview.hide();
+        self.close_bloom_notch();
+        self.close_overview();
+        self.close_mode_wheel();
+        self.close_cc();
+        self.close_power();
+        self.close_calendar();
+        self.close_clipboard();
+        self.close_share_window();
+        self.close_notify_panel();
+        self.close_launchpad();
+
+        let fresh = win32_shell::get_open_user_windows();
+        let fg = win32_shell::get_active_user_hwnd();
+        let items = ui_app_switcher::ordered_windows(&fresh, fg);
+        let len = items.len();
+        let sel = if len <= 1 {
+            0
+        } else if delta < 0 {
+            len - 1
+        } else {
+            1
+        };
+
+        let (sx, sy, sw, sh) = ui_app_switcher::compute_switcher_bounds(len, self.screen_w, self.screen_h);
+        unsafe {
+            let _ = SetWindowPos(self.hwnd_switcher, HWND_TOPMOST, sx, sy, sw, sh, SWP_NOACTIVATE);
+        }
+        self.surf_switcher.ensure_size(&self.gpu, sw as u32, sh as u32);
+        let icon_paths: Vec<String> = items.iter().filter(|w| !w.exe_path.is_empty()).map(|w| w.exe_path.clone()).collect();
+        self.gpu.prewarm_icons(icon_paths);
+
+        let step = ui_app_switcher::card_slot_step();
+        let target_x = sel as f32 * step;
+        self.state.open_windows = fresh;
+        self.state.switcher_items = items;
+        self.state.switcher_selected = sel;
+        self.state.switcher_scroll_x = 0.0;
+        self.state.switcher_open = true;
+        if self.state.settings.performance_mode {
+            self.state.switcher_anim.snap(1.0);
+            self.state.switcher_pill_x.snap(target_x);
+        } else {
+            self.state.switcher_anim.snap(0.08);
+            self.state.switcher_anim.set_target(1.0);
+            self.state.switcher_pill_x.snap(target_x);
+        }
+        self.wake_anim_timer();
+        self.redraw_app_switcher();
+        win32_shell::bring_to_front(self.hwnd_switcher);
+        unsafe { let _ = SetFocus(self.hwnd_switcher); }
+    }
+
+    pub(crate) fn commit_app_switcher(&mut self) {
+        let target = self
+            .state
+            .switcher_items
+            .get(self.state.switcher_selected)
+            .map(|w| w.hwnd);
+        self.close_app_switcher();
+        if let Some(hwnd) = target {
+            self.focus_window_from_preview(hwnd);
+        }
+    }
+
+    pub(crate) fn close_app_switcher(&mut self) {
+        if !self.state.switcher_open {
+            return;
+        }
+        self.state.switcher_open = false;
+        self.state.switcher_last_closed = Some(Instant::now());
+        self.hits_switcher.clear();
+        if self.state.settings.performance_mode {
+            self.state.switcher_anim.snap(0.0);
+            hide_and_trim(self.hwnd_switcher, &mut self.surf_switcher, &self.gpu);
+        } else {
+            self.state.switcher_anim.set_target(0.0);
+        }
+        self.wake_anim_timer();
+    }
+
     /// Periodic watchdog hiding any overlay HWNDs whose animations already completed.
     pub(crate) fn hide_idle_overlays_watchdog(&mut self) {
         if !self.state.notify_panel_open && !self.state.notify_panel_anim.is_moving() {
@@ -1815,6 +2040,9 @@ impl ShellRuntime {
         }
         if !self.state.launchpad_open && !self.state.launchpad_anim.is_moving() {
             hide_if_visible_and_trim(self.hwnd_launchpad, &mut self.surf_launchpad, &self.gpu);
+        }
+        if !self.state.switcher_open && !self.state.switcher_anim.is_moving() {
+            hide_if_visible_and_trim(self.hwnd_switcher, &mut self.surf_switcher, &self.gpu);
         }
         if !self.state.overview_open && !self.state.overview_anim.is_moving() {
             hide_if_visible_and_trim(self.hwnd_overview, &mut self.surf_overview, &self.gpu);
@@ -1830,6 +2058,9 @@ impl ShellRuntime {
         }
         if !self.state.clipboard_open && !self.state.clipboard_anim.is_moving() {
             hide_if_visible_and_trim(self.hwnd_clipboard, &mut self.surf_clipboard, &self.gpu);
+        }
+        if !self.state.share_win_open && !self.state.share_win_anim.is_moving() {
+            hide_if_visible_and_trim(self.hwnd_share, &mut self.surf_share, &self.gpu);
         }
         if !self.state.mode_wheel_open
             && !self.state.mode_wheel_anim.is_moving()
