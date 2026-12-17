@@ -65,6 +65,7 @@ extern "system" {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellWinEventKind {
     Foreground,
+    DesktopForeground,
     MinimizeStart,
     MinimizeEnd,
     WindowShow,
@@ -475,7 +476,7 @@ impl WinEventWatcher {
         let mut out = Vec::with_capacity(raw_events.len());
         for ev in raw_events {
             let kind_tag = match ev.kind {
-                ShellWinEventKind::Foreground => 1u8,
+                ShellWinEventKind::Foreground | ShellWinEventKind::DesktopForeground => 1u8,
                 ShellWinEventKind::MinimizeStart => 2u8,
                 ShellWinEventKind::MinimizeEnd => 3u8,
                 ShellWinEventKind::WindowShow => 4u8,
@@ -484,7 +485,7 @@ impl WinEventWatcher {
 
             let hw = HWND(ev.hwnd as *mut _);
 
-            if ev.kind != ShellWinEventKind::Foreground {
+            if !matches!(ev.kind, ShellWinEventKind::Foreground | ShellWinEventKind::DesktopForeground) {
                 if let Some(prev) = self.recent_cooldowns.get(&(ev.hwnd, kind_tag)) {
                     if now.duration_since(*prev) < Duration::from_millis(EVENT_COOLDOWN_MS) {
                         if ev.kind == ShellWinEventKind::MinimizeStart {
@@ -492,6 +493,22 @@ impl WinEventWatcher {
                         }
                         continue;
                     }
+                }
+            }
+
+            if ev.kind == ShellWinEventKind::Foreground {
+                let mut cbuf = [0u16; 64];
+                let clen = unsafe { GetClassNameW(hw, &mut cbuf) };
+                let cls = String::from_utf16_lossy(&cbuf[..clen.max(0) as usize]);
+                if matches!(
+                    cls.as_str(),
+                    "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32"
+                ) {
+                    out.push(ShellWinEvent {
+                        kind: ShellWinEventKind::DesktopForeground,
+                        hwnd: ev.hwnd,
+                    });
+                    continue;
                 }
             }
 
@@ -512,7 +529,9 @@ impl WinEventWatcher {
                 ShellWinEventKind::WindowShow => {
                     !self.has_snapshot(ev.hwnd) && is_animatable_user_window(hw, false)
                 }
-                ShellWinEventKind::Foreground => is_animatable_user_window(hw, false),
+                ShellWinEventKind::Foreground | ShellWinEventKind::DesktopForeground => {
+                    is_animatable_user_window(hw, false)
+                }
             };
 
             if !valid {

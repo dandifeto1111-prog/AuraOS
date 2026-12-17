@@ -17,9 +17,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, GDI_REGION_TYPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowLongW, IsWindow, IsZoomed, PostMessageW, ShowWindow, GWL_EXSTYLE,
-    GWL_STYLE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_THICKFRAME,
+    GetForegroundWindow, GetWindowLongW, IsIconic, IsWindow, IsZoomed, PostMessageW, ShowWindow,
+    GWL_EXSTYLE, GWL_STYLE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 // COLORREF is 0x00BBGGRR on Windows!
@@ -42,6 +42,7 @@ fn is_aura_own_process(proc_name: &str) -> bool {
         || low == "auralock"
         || low == "auratasks"
         || low == "aurapdf"
+        || low == "pdfcraft"
         || low == "aurashot"
         || low == "auraspotify"
         || low == "auramusic"
@@ -56,7 +57,7 @@ fn is_eligible_standard_window(hwnd: HWND, proc_name: &str) -> bool {
         return false;
     }
     unsafe {
-        if !IsWindow(hwnd).as_bool() {
+        if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return false;
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;

@@ -485,7 +485,11 @@ impl ApkRuntime {
         self.worker_rx = Some(rx);
 
         std::thread::spawn(move || {
-            if !rt_info.ready || !rt_info.adb_available || rt_info.kind == RuntimeKind::WsaMissing {
+            if !rt_info.ready
+                || !rt_info.adb_available
+                || rt_info.kind == RuntimeKind::WsaMissing
+                || rt_info.kind == RuntimeKind::WsaCorrupted
+            {
                 match apk_engine::provision_wsa_and_adb(&cancel, |p| {
                     let _ = tx.send(WorkerEvent::DownloadProgress {
                         step: p.step_index,
@@ -504,9 +508,9 @@ impl ApkRuntime {
                 }
             }
 
-            if rt_info.kind == RuntimeKind::WsaMissing {
+            if rt_info.kind == RuntimeKind::WsaMissing || rt_info.kind == RuntimeKind::WsaCorrupted {
                 let _ = tx.send(WorkerEvent::Failed(
-                    "No se detectó WSA tras la instalación. Si Windows activó Virtualización, reinicia tu PC una vez.".into(),
+                    "No se detectó WSA íntegro tras reparar. Si Windows activó Virtualización, reinicia tu PC una vez.".into(),
                 ));
                 return;
             }
@@ -915,6 +919,8 @@ fn render_installer_body(
             "Windows Subsystem for Android listo — Abre apps como ventanas nativas".to_string(),
             if rt.wsa_connected {
                 "ADB conectado en 127.0.0.1:58526 · Instalación en 1 clic.".to_string()
+            } else if rt.wsa_unauthorized {
+                "WSA activo · Falta autorizar ADB: al pulsar Instalar, acepta «Permitir» en el aviso de WSA.".to_string()
             } else {
                 "Si es la primera vez, activa «Modo de desarrollador» en Ajustes WSA.".to_string()
             },
@@ -926,6 +932,10 @@ fn render_installer_body(
         RuntimeKind::AdbDevice => (
             rt.label.clone(),
             "Dispositivo ADB conectado directamente.".to_string(),
+        ),
+        RuntimeKind::WsaCorrupted => (
+            "WSA dañado o incompleto — Faltan archivos del subsistema en Windows".to_string(),
+            "Repara automáticamente hacia %LOCALAPPDATA%\\AuraWSA conservando tus apps y datos.".to_string(),
         ),
         RuntimeKind::WsaMissing => (
             "WSA no instalado aún · Se descargará e instalará automáticamente".to_string(),
@@ -997,6 +1007,17 @@ fn render_installer_body(
                 ctx.draw_text_center("Descargar ADB (~6 MB) e Instalar", inst_r, TextStyle::Body12Semi, theme::DARK_INK);
                 hits.push(Hit { id: "btn_install".into(), rect: inst_r, act: ApkAct::InstallAndLaunch });
             }
+            RuntimeKind::WsaCorrupted => {
+                let ref_r = Rect::new(card.x + 24.0, card.y + card.h - 54.0, 148.0, 36.0);
+                ctx.fill_card(ref_r, 10.0, if hov == Some("btn_ref") { p.elevated_hover } else { p.elevated }, p.border);
+                ctx.draw_text_center("Re-verificar WSA", ref_r, TextStyle::Body11Med, p.text_primary);
+                hits.push(Hit { id: "btn_ref".into(), rect: ref_r, act: ApkAct::RefreshWsa });
+
+                let inst_r = Rect::new(card.x + card.w - 274.0, card.y + card.h - 54.0, 250.0, 36.0);
+                ctx.fill_rrect(inst_r, 10.0, if hov == Some("btn_install") { theme::rgba(52, 211, 153, 1.0) } else { theme::EMERALD });
+                ctx.draw_text_center("Reparar WSA e Instalar", inst_r, TextStyle::Body12Semi, theme::DARK_INK);
+                hits.push(Hit { id: "btn_install".into(), rect: inst_r, act: ApkAct::InstallAndLaunch });
+            }
             RuntimeKind::WsaMissing => {
                 let ref_r = Rect::new(card.x + 24.0, card.y + card.h - 54.0, 148.0, 36.0);
                 ctx.fill_card(ref_r, 10.0, if hov == Some("btn_ref") { p.elevated_hover } else { p.elevated }, p.border);
@@ -1051,6 +1072,8 @@ fn render_manager_body(
             RuntimeKind::Wsa => {
                 if rt.wsa_connected {
                     "WSA + ADB (127.0.0.1:58526) activo · Ventanas nativas de Windows · Arrastra un .apk aquí".into()
+                } else if rt.wsa_unauthorized {
+                    "WSA activo · Falta autorizar ADB: al pulsar Instalar, acepta «Permitir» en el aviso de WSA.".into()
                 } else {
                     "WSA instalado · Abre apps como ventanas nativas · Activa Modo desarrollador para instalar APKs".into()
                 }
@@ -1059,6 +1082,9 @@ fn render_manager_body(
                 "WSA detectado en tu PC · Solo falta descargar adb.exe (~6 MB) para instalar archivos .apk".into()
             }
             RuntimeKind::AdbDevice => "Dispositivo ADB conectado · Arrastra cualquier archivo .apk aquí".into(),
+            RuntimeKind::WsaCorrupted => {
+                "Faltan archivos de registro o sistema en WSA · Pulsa «Reparar WSA Auto» para restaurarlo".into()
+            }
             RuntimeKind::WsaMissing => {
                 "Descarga e instala WSA automáticamente sin abrir navegador · Arrastra un .apk aquí".into()
             }
@@ -1088,6 +1114,17 @@ fn render_manager_body(
                 ctx.fill_rrect(pr, 10.0, theme::EMERALD);
                 ctx.draw_text_center("Descargar ADB (~6 MB)", pr, TextStyle::Body11Med, theme::DARK_INK);
                 hits.push(Hit { id: "mgr_adb".into(), rect: pr, act: ApkAct::ProvisionAdb });
+            }
+            RuntimeKind::WsaCorrupted => {
+                let rr = Rect::new(rc.x + rc.w - 318.0, rc.y + 25.0, 118.0, 34.0);
+                ctx.fill_card(rr, 10.0, if hov == Some("mgr_ref") { p.elevated_hover } else { p.elevated }, p.border);
+                ctx.draw_text_center("Re-verificar", rr, TextStyle::Body11Med, p.text_primary);
+                hits.push(Hit { id: "mgr_ref".into(), rect: rr, act: ApkAct::RefreshWsa });
+
+                let gr = Rect::new(rc.x + rc.w - 192.0, rc.y + 25.0, 174.0, 34.0);
+                ctx.fill_rrect(gr, 10.0, if hov == Some("mgr_wsa_auto") { theme::rgba(52, 211, 153, 1.0) } else { theme::EMERALD });
+                ctx.draw_text_center("Reparar WSA Auto", gr, TextStyle::Body11Med, theme::DARK_INK);
+                hits.push(Hit { id: "mgr_wsa_auto".into(), rect: gr, act: ApkAct::ProvisionWsaAndAdb });
             }
             RuntimeKind::WsaMissing => {
                 let rr = Rect::new(rc.x + rc.w - 318.0, rc.y + 25.0, 118.0, 34.0);

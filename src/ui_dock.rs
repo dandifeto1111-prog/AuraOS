@@ -5,7 +5,7 @@
 //!   (`SW_HIDE` when tucked -> ZERO click-blocking transparent air!).
 //! - Crisp embedded squircle icons for ALL 8 AuraOS binaries + native Windows apps!
 
-use crate::models::app_data_dir;
+use crate::models::{app_data_dir, CustomItemsStore};
 use crate::renderer::{DrawCtx, Rect};
 use crate::theme::{self, VectorIcon};
 use crate::ui_state::{Action, AppState, HitRegion};
@@ -92,39 +92,72 @@ pub(crate) fn build_middle_entries(state: &AppState) -> Vec<DockEntry> {
         });
     }
 
-    let fav_keys = ["auraspotify", "auramusic", "auratube", "antigravity", "edge", "chrome", "discord", "spotify", "steam"];
-    let mut added_pinned = 0usize;
-    for app in &state.all_apps {
-        if added_pinned >= 6 {
-            break;
+    if state.custom_items.dock_pins_initialized {
+        for (idx, pin) in state.custom_items.pinned_dock_apps.iter().enumerate() {
+            let already = middle.iter().any(|m| {
+                CustomItemsStore::dock_pin_matches(pin, &m.target, &m.process_name)
+                    || CustomItemsStore::dock_pin_matches(pin, &m.icon_path, &m.title)
+            });
+            if already {
+                continue;
+            }
+            let icon = if pin.icon_path.trim().is_empty() {
+                pin.target.clone()
+            } else {
+                pin.icon_path.clone()
+            };
+            let fb = aura_fallback_icon(&pin.name);
+            middle.push(DockEntry {
+                id: format!("dock_pin_{}", idx),
+                title: pin.name.clone(),
+                process_name: pin.name.clone(),
+                tooltip: format!("{} · Clic: abrir · Clic der.: personalizar", pin.name),
+                icon_path: icon,
+                target: pin.target.clone(),
+                fallback: if fb == VectorIcon::Code { VectorIcon::Sparkle } else { fb },
+                is_running: false,
+                is_active: false,
+                is_minimized: false,
+                hwnd: 0,
+                pid: 0,
+                action: Action::LaunchTarget(pin.target.clone()),
+            });
         }
-        let low = app.name.to_lowercase();
-        if !fav_keys.iter().any(|k| low.contains(k)) {
-            continue;
+    } else {
+        let fav_keys = ["auraspotify", "auramusic", "auratube", "antigravity", "edge", "chrome", "discord", "spotify", "steam"];
+        let mut added_pinned = 0usize;
+        for app in &state.all_apps {
+            if added_pinned >= 6 {
+                break;
+            }
+            let low = app.name.to_lowercase();
+            if !fav_keys.iter().any(|k| low.contains(k)) {
+                continue;
+            }
+            let already = middle.iter().any(|m| {
+                let mt = m.tooltip.to_lowercase();
+                fav_keys.iter().any(|k| low.contains(k) && mt.contains(k))
+            });
+            if already {
+                continue;
+            }
+            middle.push(DockEntry {
+                id: format!("dock_pin_{}", added_pinned),
+                title: app.name.clone(),
+                process_name: app.name.clone(),
+                tooltip: format!("{} · Clic: abrir · Clic der.: personalizar", app.name),
+                icon_path: app.icon_path.clone(),
+                target: app.target.clone(),
+                fallback: VectorIcon::Sparkle,
+                is_running: false,
+                is_active: false,
+                is_minimized: false,
+                hwnd: 0,
+                pid: 0,
+                action: Action::LaunchTarget(app.target.clone()),
+            });
+            added_pinned += 1;
         }
-        let already = middle.iter().any(|m| {
-            let mt = m.tooltip.to_lowercase();
-            fav_keys.iter().any(|k| low.contains(k) && mt.contains(k))
-        });
-        if already {
-            continue;
-        }
-        middle.push(DockEntry {
-            id: format!("dock_pin_{}", added_pinned),
-            title: app.name.clone(),
-            process_name: app.name.clone(),
-            tooltip: app.name.clone(),
-            icon_path: app.icon_path.clone(),
-            target: app.target.clone(),
-            fallback: VectorIcon::Sparkle,
-            is_running: false,
-            is_active: false,
-            is_minimized: false,
-            hwnd: 0,
-            pid: 0,
-            action: Action::LaunchTarget(app.target.clone()),
-        });
-        added_pinned += 1;
     }
     middle
 }
@@ -558,8 +591,8 @@ pub fn render_dock(
         id: "dock_launchpad".into(),
         rect: lp_rect.inset(-4.0, -4.0),
         action: Action::ToggleLaunchpad,
-        right_action: None,
-        tooltip: Some("Todas las aplicaciones (Tecla Win)".into()),
+        right_action: Some(Action::PickCustomDockApp),
+        tooltip: Some("Todas las apps (Tecla Win) · Clic der.: añadir app al Dock".into()),
         slider: None,
     });
 
@@ -633,19 +666,197 @@ fn draw_dock_tile(
     }
 }
 
-pub const DOCK_MENU_W: f32 = 252.0;
+pub const DOCK_MENU_W: f32 = 264.0;
+
+struct DockMenuItem {
+    id: &'static str,
+    label: String,
+    icon: VectorIcon,
+    action: Action,
+    is_danger: bool,
+    separator_before: bool,
+}
+
+fn resolve_menu_pin_identity(state: &AppState, menu: &crate::ui_state::DockContextMenu) -> (String, String, String) {
+    let raw_target = if !menu.target.trim().is_empty() {
+        menu.target.trim().to_string()
+    } else {
+        menu.exe_path.trim().to_string()
+    };
+    let icon_path = if !menu.exe_path.trim().is_empty() {
+        menu.exe_path.trim().to_string()
+    } else {
+        raw_target.clone()
+    };
+    let raw_stem = crate::models::normalize_dock_stem(&raw_target);
+    let proc_stem = crate::models::normalize_dock_stem(&menu.process_name);
+    let friendly_name = state
+        .all_apps
+        .iter()
+        .find(|a| {
+            (!raw_target.is_empty() && a.target.eq_ignore_ascii_case(&raw_target))
+                || (!raw_stem.is_empty() && crate::models::normalize_dock_stem(&a.target) == raw_stem)
+                || (!proc_stem.is_empty() && crate::models::normalize_dock_stem(&a.target) == proc_stem)
+        })
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| {
+            if !menu.is_running && !menu.title.trim().is_empty() {
+                menu.title.trim().to_string()
+            } else if !menu.process_name.trim().is_empty() {
+                menu.process_name.trim().to_string()
+            } else {
+                menu.title.trim().to_string()
+            }
+        });
+    (friendly_name, raw_target, icon_path)
+}
+
+fn build_dock_menu_items(state: &AppState, menu: &crate::ui_state::DockContextMenu) -> Vec<DockMenuItem> {
+    let mut items: Vec<DockMenuItem> = Vec::new();
+    let hdr_title = if menu.process_name.is_empty() {
+        menu.title.as_str()
+    } else {
+        menu.process_name.as_str()
+    };
+    let parent_dir = std::path::Path::new(&menu.exe_path)
+        .parent()
+        .map(|d| d.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty());
+
+    let is_builtin_files = menu.process_name.eq_ignore_ascii_case("AuraFiles");
+    let (pin_name, pin_target, pin_icon) = resolve_menu_pin_identity(state, menu);
+    let pin_idx = state
+        .custom_items
+        .find_dock_pin_index(&pin_target, &menu.process_name)
+        .or_else(|| state.custom_items.find_dock_pin_index(&pin_target, &pin_name));
+
+    if menu.is_running {
+        let focus_lbl = if menu.is_minimized {
+            "Restaurar ventana".to_string()
+        } else {
+            "Enfocar ventana".to_string()
+        };
+        items.push(DockMenuItem { id: "dm_focus", label: focus_lbl, icon: VectorIcon::Maximize, action: Action::FocusWindow(menu.hwnd), is_danger: false, separator_before: false });
+        items.push(DockMenuItem { id: "dm_min", label: "Minimizar".into(), icon: VectorIcon::Close, action: Action::MinimizeWindow(menu.hwnd), is_danger: false, separator_before: false });
+        if !menu.target.is_empty() {
+            items.push(DockMenuItem { id: "dm_new", label: "Nueva instancia".into(), icon: VectorIcon::Plus, action: Action::LaunchTarget(menu.target.clone()), is_danger: false, separator_before: false });
+        }
+        if let Some(dir) = parent_dir {
+            items.push(DockMenuItem { id: "dm_loc", label: "Abrir ubicación en AuraFiles".into(), icon: VectorIcon::Folder, action: Action::LaunchAuraFiles(Some(dir)), is_danger: false, separator_before: false });
+        }
+
+        let mut need_sep = true;
+        if !is_builtin_files && !pin_target.is_empty() {
+            if pin_idx.is_some() {
+                items.push(DockMenuItem {
+                    id: "dm_unpin",
+                    label: "Quitar del Dock".into(),
+                    icon: VectorIcon::Trash,
+                    action: Action::UnpinDockApp { target: pin_target.clone(), name: pin_name.clone() },
+                    is_danger: false,
+                    separator_before: need_sep,
+                });
+            } else {
+                items.push(DockMenuItem {
+                    id: "dm_pin",
+                    label: "Fijar en el Dock".into(),
+                    icon: VectorIcon::Plus,
+                    action: Action::PinDockApp { name: pin_name.clone(), target: pin_target.clone(), icon_path: pin_icon.clone() },
+                    is_danger: false,
+                    separator_before: need_sep,
+                });
+            }
+            need_sep = false;
+        }
+        items.push(DockMenuItem {
+            id: "dm_add_custom",
+            label: "Añadir app personalizada...".into(),
+            icon: VectorIcon::Sparkle,
+            action: Action::PickCustomDockApp,
+            is_danger: false,
+            separator_before: need_sep,
+        });
+
+        items.push(DockMenuItem { id: "dm_tasks", label: "Abrir en AuraTasks".into(), icon: VectorIcon::Settings, action: Action::LaunchAuraTasks, is_danger: false, separator_before: true });
+        items.push(DockMenuItem { id: "dm_close", label: "Cerrar ventana".into(), icon: VectorIcon::Close, action: Action::CloseWindowGraceful(menu.hwnd), is_danger: false, separator_before: true });
+        items.push(DockMenuItem {
+            id: "dm_kill",
+            label: "Finalizar tarea (Forzar cierre)".into(),
+            icon: VectorIcon::Power,
+            action: Action::ForceKillWindowPid(menu.pid, hdr_title.to_string()),
+            is_danger: true,
+            separator_before: false,
+        });
+    } else {
+        items.push(DockMenuItem { id: "dm_open", label: "Abrir aplicación".into(), icon: VectorIcon::Play, action: Action::LaunchTarget(menu.target.clone()), is_danger: false, separator_before: false });
+        items.push(DockMenuItem { id: "dm_admin", label: "Ejecutar como Administrador".into(), icon: VectorIcon::Lock, action: Action::RunTargetAsAdmin(menu.target.clone()), is_danger: false, separator_before: false });
+        if let Some(dir) = parent_dir {
+            items.push(DockMenuItem { id: "dm_loc", label: "Abrir ubicación en AuraFiles".into(), icon: VectorIcon::Folder, action: Action::LaunchAuraFiles(Some(dir)), is_danger: false, separator_before: false });
+        }
+
+        let mut need_sep = true;
+        if let Some(idx) = pin_idx {
+            if idx > 0 {
+                items.push(DockMenuItem {
+                    id: "dm_move_prev",
+                    label: "Mover antes".into(),
+                    icon: VectorIcon::ChevronLeft,
+                    action: Action::MoveDockPin { target: pin_target.clone(), name: pin_name.clone(), delta: -1 },
+                    is_danger: false,
+                    separator_before: need_sep,
+                });
+                need_sep = false;
+            }
+            if idx + 1 < state.custom_items.pinned_dock_apps.len() {
+                items.push(DockMenuItem {
+                    id: "dm_move_next",
+                    label: "Mover después".into(),
+                    icon: VectorIcon::ChevronRight,
+                    action: Action::MoveDockPin { target: pin_target.clone(), name: pin_name.clone(), delta: 1 },
+                    is_danger: false,
+                    separator_before: need_sep,
+                });
+                need_sep = false;
+            }
+            items.push(DockMenuItem {
+                id: "dm_unpin",
+                label: "Quitar del Dock".into(),
+                icon: VectorIcon::Trash,
+                action: Action::UnpinDockApp { target: pin_target, name: pin_name },
+                is_danger: false,
+                separator_before: need_sep,
+            });
+            need_sep = false;
+        }
+        items.push(DockMenuItem {
+            id: "dm_add_custom",
+            label: "Añadir app personalizada...".into(),
+            icon: VectorIcon::Plus,
+            action: Action::PickCustomDockApp,
+            is_danger: false,
+            separator_before: need_sep,
+        });
+        items.push(DockMenuItem {
+            id: "dm_reset_pins",
+            label: "Restaurar accesos predeterminados".into(),
+            icon: VectorIcon::Refresh,
+            action: Action::ResetDefaultDockPins,
+            is_danger: false,
+            separator_before: false,
+        });
+    }
+    items
+}
 
 pub fn dock_menu_height(state: &AppState) -> f32 {
     let Some(m) = &state.dock_menu else { return 160.0 };
-    if m.is_running {
-        266.0
-    } else {
-        154.0
-    }
+    let items = build_dock_menu_items(state, m);
+    let sep_count = items.iter().filter(|it| it.separator_before).count();
+    44.0 + items.len() as f32 * 31.0 + sep_count as f32 * 7.0 + 10.0
 }
 
 /// Renders the native AuraOS Dock/Taskbar Right-Click Context Menu including
-/// "Finalizar tarea (Forzar cierre)" (like Task Manager) directly from the Taskbar!
+/// Dock pin/unpin/reorder customization and "Finalizar tarea (Forzar cierre)"!
 pub fn render_dock_context_menu(
     ctx: &mut DrawCtx<'_>,
     state: &AppState,
@@ -686,51 +897,16 @@ pub fn render_dock_context_menu(
     ctx.draw_line(14.0, y, w - 14.0, y, p.border, 1.0);
     y += 6.0;
 
-    let mut items: Vec<(&'static str, String, VectorIcon, Action, bool)> = Vec::new();
-    let parent_dir = std::path::Path::new(&menu.exe_path)
-        .parent()
-        .map(|d| d.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty());
+    let items = build_dock_menu_items(state, menu);
 
-    if menu.is_running {
-        let focus_lbl = if menu.is_minimized {
-            "Restaurar ventana".to_string()
-        } else {
-            "Enfocar ventana".to_string()
-        };
-        items.push(("dm_focus", focus_lbl, VectorIcon::Maximize, Action::FocusWindow(menu.hwnd), false));
-        items.push(("dm_min", "Minimizar".into(), VectorIcon::Close, Action::MinimizeWindow(menu.hwnd), false));
-        if !menu.target.is_empty() {
-            items.push(("dm_new", "Nueva instancia".into(), VectorIcon::Plus, Action::LaunchTarget(menu.target.clone()), false));
-        }
-        if let Some(dir) = parent_dir {
-            items.push(("dm_loc", "Abrir ubicación en AuraFiles".into(), VectorIcon::Folder, Action::LaunchAuraFiles(Some(dir)), false));
-        }
-        items.push(("dm_tasks", "Abrir en AuraTasks".into(), VectorIcon::Settings, Action::LaunchAuraTasks, false));
-        items.push(("dm_close", "Cerrar ventana".into(), VectorIcon::Close, Action::CloseWindowGraceful(menu.hwnd), false));
-        items.push((
-            "dm_kill",
-            "Finalizar tarea (Forzar cierre)".into(),
-            VectorIcon::Power,
-            Action::ForceKillWindowPid(menu.pid, hdr_title.to_string()),
-            true,
-        ));
-    } else {
-        items.push(("dm_open", "Abrir aplicación".into(), VectorIcon::Play, Action::LaunchTarget(menu.target.clone()), false));
-        items.push(("dm_admin", "Ejecutar como Administrador".into(), VectorIcon::Lock, Action::RunTargetAsAdmin(menu.target.clone()), false));
-        if let Some(dir) = parent_dir {
-            items.push(("dm_loc", "Abrir ubicación en AuraFiles".into(), VectorIcon::Folder, Action::LaunchAuraFiles(Some(dir)), false));
-        }
-    }
-
-    for (id, lbl, icon, act, is_danger) in items {
-        if id == "dm_close" {
+    for item in items {
+        if item.separator_before {
             ctx.draw_line(14.0, y + 2.0, w - 14.0, y + 2.0, p.border, 1.0);
             y += 7.0;
         }
         let rr = Rect::new(10.0, y, w - 20.0, 29.0);
-        let hov = state.hovered_id.as_deref() == Some(id);
-        let bg = if is_danger {
+        let hov = state.hovered_id.as_deref() == Some(item.id);
+        let bg = if item.is_danger {
             if hov { theme::CORAL } else { theme::CORAL_BG }
         } else if hov {
             p.elevated_hover
@@ -738,22 +914,22 @@ pub fn render_dock_context_menu(
             theme::rgba(0, 0, 0, 0.0)
         };
         ctx.fill_rrect(rr, 9.0, bg);
-        let fg = if is_danger {
+        let fg = if item.is_danger {
             if hov { theme::CRISP_WHITE } else { theme::CORAL }
         } else {
             p.text_primary
         };
-        ctx.draw_vector_icon(icon, rr.x + 15.0, rr.y + 14.5, 11.5, if is_danger { fg } else if hov { p.accent_light } else { p.text_secondary });
+        ctx.draw_vector_icon(item.icon, rr.x + 15.0, rr.y + 14.5, 11.5, if item.is_danger { fg } else if hov { p.accent_light } else { p.text_secondary });
         ctx.draw_text(
-            &lbl,
+            &item.label,
             Rect::new(rr.x + 30.0, rr.y, rr.w - 36.0, 29.0),
-            if is_danger { crate::renderer::TextStyle::Body11Med } else { crate::renderer::TextStyle::Body11Reg },
+            if item.is_danger { crate::renderer::TextStyle::Body11Med } else { crate::renderer::TextStyle::Body11Reg },
             fg,
         );
         hits.push(HitRegion {
-            id: id.into(),
+            id: item.id.into(),
             rect: rr,
-            action: act,
+            action: item.action,
             right_action: None,
             tooltip: None,
             slider: None,

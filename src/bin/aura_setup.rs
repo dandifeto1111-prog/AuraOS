@@ -203,6 +203,8 @@ struct InstallOptions {
     preserve_existing_settings: bool,
     apply_hardware_profile_to_settings: bool,
     selected_modules: HashSet<String>,
+    explicit_source_dir: Option<PathBuf>,
+    is_update_mode: bool,
 }
 
 // ==================== PURE-RUST CRC32 + RFC 1951 DEFLATE/ZIP READER ====================
@@ -1233,6 +1235,8 @@ fn build_recommended_options(
         preserve_existing_settings: already_installed,
         apply_hardware_profile_to_settings: !already_installed,
         selected_modules,
+        explicit_source_dir: None,
+        is_update_mode: false,
     };
     if !already_installed {
         apply_tier_to_options(&mut opts, hw.recommended_tier);
@@ -1274,33 +1278,86 @@ fn resolve_local_source_dir(install_dir: &Path) -> Option<PathBuf> {
     resolve_adjacent_source_dir(install_dir).or_else(|| resolve_manifest_source_dir(install_dir))
 }
 
-fn ensure_payload_ready<F: FnMut(i32, &str)>(
-    install_dir: &Path,
-    mut report: F,
-) -> Result<PathBuf, String> {
-    if let Some(local) = resolve_adjacent_source_dir(install_dir) {
-        return Ok(local);
-    }
+fn running_inside_dir(dir: &Path) -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| same_path(d, dir)))
+        .unwrap_or(false)
+}
 
+fn should_skip_embedded_payload_for_self_update(is_update_mode: bool, running_in_install_dir: bool) -> bool {
+    is_update_mode && running_in_install_dir
+}
+
+fn resolve_explicit_source_dir(explicit: Option<&Path>, install_dir: &Path) -> Option<PathBuf> {
+    let dir = explicit?;
+    for cand in [dir.to_path_buf(), dir.join("app")] {
+        if !same_path(&cand, install_dir) && cand.join("AuraShell.exe").exists() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn extract_embedded_payload_to_temp<F: FnMut(i32, &str)>(report: &mut F) -> Result<Option<PathBuf>, String> {
     if let Some(zip_bytes) = read_embedded_payload_zip() {
         report(10, "Extrayendo paquete integrado AuraOS...");
         let emb_dir = std::env::temp_dir().join("AuraOS-Embedded-Payload");
         let _ = fs::remove_dir_all(&emb_dir);
         extract_zip_bytes_to_dir(&zip_bytes, &emb_dir, false)?;
         if emb_dir.join("AuraShell.exe").exists() {
-            return Ok(emb_dir);
+            return Ok(Some(emb_dir));
         }
         if emb_dir.join("app").join("AuraShell.exe").exists() {
-            return Ok(emb_dir.join("app"));
+            return Ok(Some(emb_dir.join("app")));
         }
     }
+    Ok(None)
+}
 
-    if let Some(local) = resolve_manifest_source_dir(install_dir) {
+fn ensure_payload_ready<F: FnMut(i32, &str)>(
+    opts: &InstallOptions,
+    mut report: F,
+) -> Result<PathBuf, String> {
+    let install_dir = &opts.install_dir;
+    if let Some(explicit) = resolve_explicit_source_dir(opts.explicit_source_dir.as_deref(), install_dir) {
+        return Ok(explicit);
+    }
+
+    if let Some(local) = resolve_adjacent_source_dir(install_dir) {
         return Ok(local);
     }
 
+    let running_in_install_dir = running_inside_dir(install_dir);
+    let checked_manifest_first = opts.is_update_mode || running_in_install_dir;
+    if checked_manifest_first {
+        if let Some(local) = resolve_manifest_source_dir(install_dir) {
+            return Ok(local);
+        }
+    }
+
+    if !should_skip_embedded_payload_for_self_update(opts.is_update_mode, running_in_install_dir) {
+        if let Some(emb) = extract_embedded_payload_to_temp(&mut report)? {
+            return Ok(emb);
+        }
+    }
+
+    if !checked_manifest_first {
+        if let Some(local) = resolve_manifest_source_dir(install_dir) {
+            return Ok(local);
+        }
+    }
+
     report(8, "Consultando última versión de AuraOS en GitHub...");
-    let json_bytes = winhttp_get_bytes(LATEST_RELEASE_API_URL, 2 * 1024 * 1024)?;
+    let json_bytes = match winhttp_get_bytes(LATEST_RELEASE_API_URL, 2 * 1024 * 1024) {
+        Ok(b) => b,
+        Err(e) => {
+            if let Ok(Some(emb)) = extract_embedded_payload_to_temp(&mut report) {
+                return Ok(emb);
+            }
+            return Err(e);
+        }
+    };
     let val: serde_json::Value =
         serde_json::from_slice(&json_bytes).map_err(|e| format!("JSON release invalid: {}", e))?;
     let mut zip_url = String::new();
@@ -1318,11 +1375,22 @@ fn ensure_payload_ready<F: FnMut(i32, &str)>(
         }
     }
     if zip_url.is_empty() {
+        if let Ok(Some(emb)) = extract_embedded_payload_to_temp(&mut report) {
+            return Ok(emb);
+        }
         return Err("No se encontró archivo .zip en la última Release de GitHub.".into());
     }
 
     report(12, "Descargando paquete AuraOS desde GitHub...");
-    let zip_data = winhttp_get_bytes(&zip_url, 512 * 1024 * 1024)?;
+    let zip_data = match winhttp_get_bytes(&zip_url, 768 * 1024 * 1024) {
+        Ok(d) => d,
+        Err(e) => {
+            if let Ok(Some(emb)) = extract_embedded_payload_to_temp(&mut report) {
+                return Ok(emb);
+            }
+            return Err(e);
+        }
+    };
     let ext_dir = std::env::temp_dir().join("AuraOS-Setup-Download");
     let _ = fs::remove_dir_all(&ext_dir);
     report(18, "Descomprimiendo paquete oficial AuraOS (Pure Rust)...");
@@ -1789,8 +1857,8 @@ fn register_suite_file_associations(install_dir: &Path) {
     let pdf = install_dir.join("AuraPDF.exe");
     if pdf.exists() {
         let ico = icon_ref(install_dir, "AuraPDF", &pdf);
-        register_prog_id("AuraOS.PDF", "Documento PDF (AuraPDF)", &pdf, &ico);
-        register_ext_assoc(".pdf", "AuraOS.PDF", "Abrir y editar en AuraPDF", &pdf, &ico);
+        register_prog_id("AuraOS.PDF", "Documento PDF (AuraPDF · PdfCraft)", &pdf, &ico);
+        register_ext_assoc(".pdf", "AuraOS.PDF", "Abrir y editar en AuraPDF (PdfCraft)", &pdf, &ico);
     }
     let photos = install_dir.join("AuraPhotos.exe");
     if photos.exists() {
@@ -2029,7 +2097,7 @@ fn perform_install<F: FnMut(i32, &str)>(
         }
     }
 
-    let source_dir = ensure_payload_ready(install_dir, &mut report)?;
+    let source_dir = ensure_payload_ready(opts, &mut report)?;
     report(20, "Deteniendo instancias previas de AuraOS...");
     stop_running_aura_apps();
 
@@ -2074,6 +2142,7 @@ fn perform_install<F: FnMut(i32, &str)>(
     }
     for lic in [
         "AuraFiles-LICENSE.txt",
+        "AuraPDF-LICENSE.txt",
         "AuraSpotify-LICENSE.txt",
         "AuraMusic-LICENSE.txt",
         "aura_spotifast_autoupdate.ps1",
@@ -2082,6 +2151,19 @@ fn perform_install<F: FnMut(i32, &str)>(
         let p = source_dir.join(lic);
         if p.exists() {
             let _ = copy_file_with_retry(&p, &install_dir.join(lic));
+        }
+    }
+    let src_models = source_dir.join("models");
+    if chosen.contains("AuraPDF") && src_models.is_dir() {
+        let dst_models = install_dir.join("models");
+        let _ = fs::create_dir_all(&dst_models);
+        if let Ok(rd) = fs::read_dir(&src_models) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    let _ = copy_file_with_retry(&p, &dst_models.join(ent.file_name()));
+                }
+            }
         }
     }
 
@@ -2170,6 +2252,14 @@ fn perform_install<F: FnMut(i32, &str)>(
         v3_obj.insert("performance_mode".into(), serde_json::json!(is_light));
         v3_obj.insert("theme_scheme".into(), serde_json::json!("Auto"));
         v3_obj.insert("clock_widget_style".into(), serde_json::json!("Vertical"));
+        v3_obj.insert(
+            "bloom_status_left".into(),
+            serde_json::json!(["weather"]),
+        );
+        v3_obj.insert(
+            "bloom_status_right".into(),
+            serde_json::json!(["battery", "cpu"]),
+        );
     } else if opts.apply_hardware_profile_to_settings {
         v3_obj.insert("performance_mode".into(), serde_json::json!(is_light));
         v3_obj.insert(
@@ -2245,7 +2335,7 @@ fn perform_install<F: FnMut(i32, &str)>(
             let shortcuts: &[(&str, &str, &str, &str)] = &[
                 ("AuraShell.lnk", "AuraShell.exe", "", "Iniciar entorno AuraOS"),
                 ("AuraFiles.lnk", "AuraFiles.exe", "", "Gestor de Archivos AuraFiles"),
-                ("AuraPDF Studio.lnk", "AuraPDF.exe", "", "Visor y Editor PDF AuraPDF"),
+                ("AuraPDF Studio.lnk", "AuraPDF.exe", "", "Visor y Editor PDF Nativo (PdfCraft)"),
                 ("AuraPhotos Studio.lnk", "AuraPhotos.exe", "", "Visor GPU AuraPhotos"),
                 ("AuraShot Capturas.lnk", "AuraShot.exe", "", "Captura y OCR WinRT AuraShot"),
                 ("AuraPlayer.lnk", "AuraPlayer.exe", "", "Reproductor Multimedia AuraPlayer"),
@@ -2506,11 +2596,45 @@ fn perform_uninstall(install_dir: &Path, schedule_self_cleanup: bool) {
     }
 
     if schedule_self_cleanup && install_dir.exists() {
-        let running_in_dir = std::env::current_exe()
-            .ok()
+        let keep_legacy_wsa = install_dir.join("android").join("wsa").exists();
+        let current_exe = std::env::current_exe().ok();
+        let running_in_dir = current_exe
+            .as_ref()
             .and_then(|p| p.parent().map(|d| same_path(d, install_dir)))
             .unwrap_or(false);
-        if running_in_dir {
+        if keep_legacy_wsa {
+            let self_name = current_exe
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string());
+            if let Ok(entries) = fs::read_dir(install_dir) {
+                for ent in entries.flatten() {
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    if name.eq_ignore_ascii_case("android") {
+                        continue;
+                    }
+                    if running_in_dir && self_name.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&name)) {
+                        continue;
+                    }
+                    let path = ent.path();
+                    if path.is_dir() {
+                        let _ = fs::remove_dir_all(&path);
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+            if running_in_dir {
+                if let Some(exe) = current_exe {
+                    let exe_s = exe.to_string_lossy().replace('"', "");
+                    let cmd = format!("ping -n 3 127.0.0.1 >nul & del /f /q \"{}\"", exe_s);
+                    let _ = std::process::Command::new("cmd.exe")
+                        .args(["/c", &cmd])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
+            }
+        } else if running_in_dir {
             let dir_s = install_dir.to_string_lossy().replace('"', "");
             let cmd = format!("ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir_s);
             let _ = std::process::Command::new("cmd.exe")
@@ -3413,7 +3537,7 @@ fn render_step2_modules(
         ("AuraRestore", "Restauración nativa de Windows", true),
         ("AuraFiles", "Gestor de Archivos + Analizador de Disco", false),
         ("AuraTasks", "Administrador de Tareas GPU", false),
-        ("AuraPDF", "Visor y editor PDF nativo", false),
+        ("AuraPDF", "Visor y editor PDF nativo (PdfCraft)", false),
         ("AuraPhotos", "Visor y editor de imágenes GPU", false),
         ("AuraPlayer", "Reproductor multimedia ligero", false),
         ("AuraNotes", "Bloc de notas y código", false),
@@ -3985,10 +4109,14 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut install_dir = default_install_dir();
+    let mut explicit_source_dir: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
         if args[i].eq_ignore_ascii_case("--install-dir") && i + 1 < args.len() {
             install_dir = PathBuf::from(&args[i + 1]);
+            i += 2;
+        } else if args[i].eq_ignore_ascii_case("--source-dir") && i + 1 < args.len() {
+            explicit_source_dir = Some(PathBuf::from(&args[i + 1]));
             i += 2;
         } else {
             i += 1;
@@ -4041,6 +4169,23 @@ fn main() {
         }
     }
 
+    if let Some(pos) = args.iter().position(|a| a.eq_ignore_ascii_case("--capture")) {
+        let out = args
+            .get(pos + 1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("aurasetup.png"));
+        let step = args
+            .get(pos + 2)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        run_capture(&out, step, &install_dir);
+        return;
+    }
+
+    if !win32_shell::acquire_single_instance_mutex("AuraOS_Setup_SingleInstance_v1") {
+        return;
+    }
+
     if has_flag("--configure-boot") {
         configure_instant_boot(&install_dir);
         return;
@@ -4070,6 +4215,8 @@ fn main() {
         let hw = scan_hardware(&install_dir);
         let already = install_dir.join("AuraShell.exe").exists();
         let mut opts = build_recommended_options(&hw, &install_dir, already);
+        opts.is_update_mode = true;
+        opts.explicit_source_dir = explicit_source_dir;
         opts.run_optimizer_opt_in = false;
         opts.launch_after = true;
         if let Err(e) = perform_install(&opts, |_, _| {}) {
@@ -4082,6 +4229,7 @@ fn main() {
     if has_flag("--install") {
         let hw = scan_hardware(&install_dir);
         let mut opts = build_recommended_options(&hw, &install_dir, false);
+        opts.explicit_source_dir = explicit_source_dir;
         opts.run_optimizer_opt_in = has_flag("--with-optimizer") || has_flag("--run-optimizer");
         opts.launch_after = false;
         match perform_install(&opts, |pct, msg| println!("[{}%] {}", pct, msg)) {
@@ -4091,19 +4239,6 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        return;
-    }
-
-    if let Some(pos) = args.iter().position(|a| a.eq_ignore_ascii_case("--capture")) {
-        let out = args
-            .get(pos + 1)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("aurasetup.png"));
-        let step = args
-            .get(pos + 2)
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
-        run_capture(&out, step, &install_dir);
         return;
     }
 
@@ -4224,5 +4359,13 @@ mod tests {
         assert!(decoded.contains("[int]$TimeoutSeconds = 1800"));
         // Invalid/unwrapped content passes through untouched
         assert_eq!(patch_apb_optimizer_script(b"plain", false), b"plain");
+    }
+
+    #[test]
+    fn self_update_skips_stale_embedded_payload() {
+        assert!(should_skip_embedded_payload_for_self_update(true, true));
+        assert!(!should_skip_embedded_payload_for_self_update(true, false));
+        assert!(!should_skip_embedded_payload_for_self_update(false, true));
+        assert!(!should_skip_embedded_payload_for_self_update(false, false));
     }
 }

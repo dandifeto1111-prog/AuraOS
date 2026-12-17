@@ -1017,7 +1017,7 @@ fn render_creative_studio_bento(ctx: &mut DrawCtx<'_>, state: &AppState, area: R
         ("studio_tool_spotify", "AuraSpotify", "Spotify nativo + Spicetify", VectorIcon::MusicNote, theme::EMERALD, Action::LaunchAuraApp("AuraSpotify.exe")),
         ("studio_tool_music", "AuraMusic", "YouTube Music + letras", VectorIcon::MusicNote, theme::CORAL, Action::LaunchAuraApp("AuraMusic.exe")),
         ("studio_tool_tube", "AuraTube", "YouTube ligero + PiP", VectorIcon::Play, theme::BLUE, Action::LaunchAuraApp("AuraTube.exe")),
-        ("studio_tool_pdf", "AuraPDF Studio", "Lector & editor PDF", VectorIcon::FileText, theme::AMBER, Action::LaunchAuraPdf),
+        ("studio_tool_pdf", "AuraPDF", "PdfCraft · Editor PDF", VectorIcon::FileText, theme::AMBER, Action::LaunchAuraPdf),
         ("studio_tool_notes", "AuraNotes", "Notas y código rápido", VectorIcon::Code, theme::EMERALD, Action::LaunchAuraApp("AuraNotes.exe")),
     ];
     let t_gap = 10.0f32;

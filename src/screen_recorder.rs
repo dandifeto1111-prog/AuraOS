@@ -16,14 +16,14 @@ use std::sync::{mpsc, Arc, Barrier, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::core::{Interface, GUID, PCWSTR, VARIANT};
+use windows::core::{implement, IUnknown, Interface, GUID, PCWSTR, VARIANT};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
-use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{BOOL, HWND, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, E_NOTIMPL, HANDLE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
@@ -59,17 +59,18 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMF2DBuffer, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFSample,
-    IMFSinkWriter, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
-    MFMediaType_Audio, MFMediaType_Video, MFAudioFormat_AAC, MFAudioFormat_PCM, MFStartup,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
-    MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    ICodecAPI, IMF2DBuffer, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes,
+    IMFDXGIDeviceManager, IMFMediaBuffer, IMFSample, IMFSinkWriter, IMFTrackedSample, IMFTransform,
+    MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+    MFCreateVideoSampleFromSurface, MFMediaType_Audio, MFMediaType_Video, MFAudioFormat_AAC,
+    MFAudioFormat_PCM, MFStartup, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
     MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMaxBitRate,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, MFSTARTUP_NOSOCKET,
-    MF_LOW_LATENCY, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
-    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, MFT_FRIENDLY_NAME_Attribute,
+    MFSTARTUP_NOSOCKET, MF_LOW_LATENCY, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
+    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
@@ -87,7 +88,9 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+    CreateWaitableTimerExW, GetCurrentThread, SetThreadPriority, SetWaitableTimer,
+    WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, THREAD_PRIORITY_ABOVE_NORMAL,
+    THREAD_PRIORITY_HIGHEST, TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -110,7 +113,8 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
     GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const KSDATAFORMAT_SUBTYPE_PCM: GUID =
     GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
-const GPU_NV12_RING_SIZE: usize = 10;
+const GPU_NV12_POOL_INIT: usize = 16;
+const GPU_NV12_POOL_MAX: usize = 32;
 
 #[link(name = "winmm")]
 extern "system" {
@@ -132,6 +136,67 @@ impl Drop for HighResTimerGuard {
         if self.0 {
             unsafe {
                 let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+struct HighResWaitableTimer(Option<HANDLE>);
+
+impl HighResWaitableTimer {
+    fn new() -> Self {
+        let h = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .ok()
+            .filter(|h| !h.is_invalid())
+        };
+        Self(h)
+    }
+
+    fn sleep_until_ns(&self, clock: &PauseClock, target_ns: u64, stop: &AtomicBool) {
+        loop {
+            if stop.load(Ordering::Acquire) || clock.is_paused() {
+                return;
+            }
+            let active_now = clock.active_ns();
+            if active_now >= target_ns {
+                return;
+            }
+            let rem_ns = target_ns - active_now;
+            if rem_ns > 1_200_000 {
+                let chunk_ns = (rem_ns - 600_000).min(14_000_000);
+                if let Some(h) = self.0 {
+                    let due_100ns = -((chunk_ns / 100).max(1) as i64);
+                    unsafe {
+                        if SetWaitableTimer(h, &due_100ns, 0, None, None, false).is_ok() {
+                            let _ = WaitForSingleObject(h, 20);
+                            continue;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_nanos(chunk_ns));
+            } else if rem_ns > 600_000 {
+                std::thread::yield_now();
+            } else {
+                while clock.active_ns() < target_ns && !stop.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for HighResWaitableTimer {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            unsafe {
+                let _ = CloseHandle(h);
             }
         }
     }
@@ -597,6 +662,7 @@ pub struct ScreenRecorderHandle {
     frames_written: Arc<AtomicU64>,
     audio_peak_bits: Arc<AtomicU32>,
     gpu_zero_copy_active: Arc<AtomicBool>,
+    tracked_releases: Arc<AtomicU64>,
     gpu_status: Arc<Mutex<String>>,
     error: Arc<Mutex<Option<String>>>,
     video_thread: Option<JoinHandle<()>>,
@@ -630,6 +696,7 @@ impl ScreenRecorderHandle {
         let frames_written = Arc::new(AtomicU64::new(0));
         let audio_peak_bits = Arc::new(AtomicU32::new(0));
         let gpu_zero_copy_active = Arc::new(AtomicBool::new(false));
+        let tracked_releases = Arc::new(AtomicU64::new(0));
         let gpu_status = Arc::new(Mutex::new(String::new()));
         let error = Arc::new(Mutex::new(None));
 
@@ -661,6 +728,7 @@ impl ScreenRecorderHandle {
                     frames_written,
                     audio_peak_bits,
                     gpu_zero_copy_active,
+                    tracked_releases,
                     gpu_status,
                     error,
                     video_thread: Some(vt),
@@ -678,7 +746,7 @@ impl ScreenRecorderHandle {
                 let _com_start = ComMtaGuard::enter();
                 ensure_mf_initialized()?;
 
-                let (writer, video_stream, audio_stream, video_is_nv12, dxgi_sink_dev) =
+                let (writer, video_stream, audio_stream, video_is_nv12, dxgi_sink_dev, enc_name) =
                     setup_mf_sink_writer(&cfg, out_w, out_h)?;
 
                 let d3d_for_video = match dxgi_sink_dev.as_ref() {
@@ -688,7 +756,7 @@ impl ScreenRecorderHandle {
                     }),
                     None => {
                         if let Ok(mut gs) = gpu_status.lock() {
-                            *gs = "no_dxgi_sink_dev".into();
+                            *gs = format!("no_dxgi_sink_dev | enc={}", enc_name);
                         }
                         None
                     }
@@ -779,9 +847,11 @@ impl ScreenRecorderHandle {
                 let err_v = Arc::clone(&error);
                 let pending_v = Arc::clone(&pending_video);
                 let zc_v = Arc::clone(&gpu_zero_copy_active);
+                let tr_v = Arc::clone(&tracked_releases);
                 let gs_v = Arc::clone(&gpu_status);
                 let barrier_v = Arc::clone(&start_barrier);
                 let cfg_v = cfg.clone();
+                let enc_v = enc_name;
                 let vt = std::thread::Builder::new()
                     .name("AuraShot-VidCap".into())
                     .spawn(move || {
@@ -791,11 +861,13 @@ impl ScreenRecorderHandle {
                             out_h,
                             video_is_nv12,
                             d3d_for_video,
+                            &enc_v,
                             mux_tx,
                             &pending_v,
                             &stop_v,
                             &clock_v,
                             &zc_v,
+                            &tr_v,
                             &gs_v,
                             &barrier_v,
                         ) {
@@ -818,6 +890,7 @@ impl ScreenRecorderHandle {
                     frames_written,
                     audio_peak_bits,
                     gpu_zero_copy_active,
+                    tracked_releases,
                     gpu_status,
                     error,
                     video_thread: Some(vt),
@@ -833,6 +906,10 @@ impl ScreenRecorderHandle {
 
     pub fn is_gpu_zero_copy(&self) -> bool {
         self.gpu_zero_copy_active.load(Ordering::Acquire)
+    }
+
+    pub fn tracked_nv12_releases(&self) -> u64 {
+        self.tracked_releases.load(Ordering::Acquire)
     }
 
     pub fn gpu_status_msg(&self) -> String {
@@ -878,14 +955,20 @@ impl ScreenRecorderHandle {
         self.dxgi_sink_dev = None;
         self._timer_guard = None;
         self.mf_started = false;
+        let frames = self.frames_written();
+        let size_bytes = std::fs::metadata(&self.cfg.output_path).map(|m| m.len()).unwrap_or(0);
         if let Some(err) = self.last_error() {
+            let _ = std::fs::remove_file(&self.cfg.output_path);
             return Err(err);
         }
-        let size_bytes = std::fs::metadata(&self.cfg.output_path).map(|m| m.len()).unwrap_or(0);
+        if frames == 0 || size_bytes == 0 {
+            let _ = std::fs::remove_file(&self.cfg.output_path);
+            return Err(format!("Grabación vacía (frames={}, size={}B)", frames, size_bytes));
+        }
         Ok(RecordingResult {
             path: self.cfg.output_path.clone(),
             duration_ms,
-            frames: self.frames_written(),
+            frames,
             size_bytes,
             width: self.width,
             height: self.height,
@@ -968,11 +1051,48 @@ fn configure_realtime_h264_encoder(writer: &IMFSinkWriter, stream_idx: u32, fps:
     }
 }
 
-fn setup_mf_sink_writer(
+fn query_h264_encoder_name(writer: &IMFSinkWriter, stream_idx: u32) -> String {
+    unsafe {
+        let mut raw_mft: *mut std::ffi::c_void = std::ptr::null_mut();
+        if writer
+            .GetServiceForStream(stream_idx, &GUID::zeroed(), &IMFTransform::IID, &mut raw_mft)
+            .is_ok()
+            && !raw_mft.is_null()
+        {
+            let mft = IMFTransform::from_raw(raw_mft);
+            if let Ok(attrs) = mft.GetAttributes() {
+                let mut buf = [0u16; 256];
+                let mut len = 0u32;
+                if attrs
+                    .GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, Some(&mut len))
+                    .is_ok()
+                {
+                    let n = (len as usize).min(buf.len());
+                    let s = String::from_utf16_lossy(&buf[..n])
+                        .trim_matches('\0')
+                        .trim()
+                        .to_string();
+                    if !s.is_empty() {
+                        return s;
+                    }
+                }
+            }
+        }
+    }
+    "unknown".to_string()
+}
+
+fn is_hardware_encoder_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("nvidia") || low.contains("amd") || low.contains("intel") || low.contains("hardware")
+}
+
+fn setup_mf_sink_writer_inner(
     cfg: &RecordingConfig,
     out_w: u32,
     out_h: u32,
-) -> Result<(IMFSinkWriter, u32, Option<u32>, bool, Option<DxgiSinkDevice>), String> {
+    with_colorimetry: bool,
+) -> Result<(IMFSinkWriter, u32, Option<u32>, bool, Option<DxgiSinkDevice>, String), String> {
     let fps = cfg.fps;
     let wpath = crate::win32_shell::to_wide(&cfg.output_path.to_string_lossy());
 
@@ -1013,14 +1133,16 @@ fn setup_mf_sink_writer(
         let _ = mt_out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
         let _ = mt_out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264);
         let _ = mt_out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate);
-        let _ = mt_out.SetUINT32(&MF_MT_MPEG2_PROFILE, EAV_ENC_H264_PROFILE_HIGH);
         let _ = mt_out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
         let _ = mt_out.SetUINT64(&MF_MT_FRAME_SIZE, ((out_w as u64) << 32) | (out_h as u64));
         let _ = mt_out.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1);
         let _ = mt_out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1);
-        let _ = mt_out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-        let _ = mt_out.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-        let _ = mt_out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        if with_colorimetry {
+            let _ = mt_out.SetUINT32(&MF_MT_MPEG2_PROFILE, EAV_ENC_H264_PROFILE_HIGH);
+            let _ = mt_out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = mt_out.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            let _ = mt_out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        }
         let idx = writer
             .AddStream(&mt_out)
             .map_err(|e| format!("AddStream H264 falló: 0x{:08x}", e.code().0 as u32))?;
@@ -1033,9 +1155,11 @@ fn setup_mf_sink_writer(
         let _ = mt_nv12.SetUINT64(&MF_MT_FRAME_SIZE, ((out_w as u64) << 32) | (out_h as u64));
         let _ = mt_nv12.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1);
         let _ = mt_nv12.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1);
-        let _ = mt_nv12.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-        let _ = mt_nv12.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-        let _ = mt_nv12.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        if with_colorimetry {
+            let _ = mt_nv12.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = mt_nv12.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            let _ = mt_nv12.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        }
 
         if writer.SetInputMediaType(idx, &mt_nv12, None).is_ok() {
             (idx, true)
@@ -1054,6 +1178,11 @@ fn setup_mf_sink_writer(
         }
     };
     configure_realtime_h264_encoder(&writer, vid_idx, fps, bitrate);
+
+    let pre_enc = query_h264_encoder_name(&writer, vid_idx);
+    if with_colorimetry && dxgi_dev_bundle.is_some() && !is_hardware_encoder_name(&pre_enc) && pre_enc != "unknown" {
+        return Err(format!("fallback_retry_no_colorimetry:{}", pre_enc));
+    }
 
     let aud_idx = if cfg.record_system_audio || cfg.record_mic_audio {
         unsafe {
@@ -1096,13 +1225,28 @@ fn setup_mf_sink_writer(
             .BeginWriting()
             .map_err(|e| format!("BeginWriting falló: 0x{:08x}", e.code().0 as u32))?;
     }
+    let final_enc = query_h264_encoder_name(&writer, vid_idx);
 
     let dxgi_sink_dev = dxgi_dev_bundle.map(|(dev, ctx, mgr)| DxgiSinkDevice {
         _dev: dev,
         _ctx: ctx,
         _mgr: mgr,
     });
-    Ok((writer, vid_idx, aud_idx, is_nv12, dxgi_sink_dev))
+    Ok((writer, vid_idx, aud_idx, is_nv12, dxgi_sink_dev, final_enc))
+}
+
+fn setup_mf_sink_writer(
+    cfg: &RecordingConfig,
+    out_w: u32,
+    out_h: u32,
+) -> Result<(IMFSinkWriter, u32, Option<u32>, bool, Option<DxgiSinkDevice>, String), String> {
+    match setup_mf_sink_writer_inner(cfg, out_w, out_h, true) {
+        Ok(res) => Ok(res),
+        Err(e) if e.starts_with("fallback_retry_no_colorimetry:") => {
+            setup_mf_sink_writer_inner(cfg, out_w, out_h, false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 struct ClickRipple {
@@ -1597,15 +1741,38 @@ impl Drop for WgcGpuSource {
     }
 }
 
+#[implement(IMFAsyncCallback)]
+struct Nv12SlotReleaser {
+    slot: usize,
+    free_slots: Arc<Mutex<VecDeque<usize>>>,
+    release_count: Arc<AtomicU64>,
+}
+
+impl IMFAsyncCallback_Impl for Nv12SlotReleaser_Impl {
+    fn GetParameters(&self, _pdwflags: *mut u32, _pdwqueue: *mut u32) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Invoke(&self, _pasyncresult: Option<&IMFAsyncResult>) -> windows::core::Result<()> {
+        self.release_count.fetch_add(1, Ordering::Release);
+        if let Ok(mut q) = self.free_slots.lock() {
+            q.push_back(self.slot);
+        }
+        Ok(())
+    }
+}
+
 /// True Zero-Copy GPU capture + color conversion + scaling pipeline:
-/// Desktop Duplication (or Windows.Graphics.Capture fallback on E_ACCESSDENIED/games)
-/// -> VRAM BGRA texture -> `ID3D11VideoProcessor` -> NV12 ring texture -> `MFCreateDXGISurfaceBuffer`.
-/// Zero 8.3 MB/frame PCIe readbacks and zero CPU BGRA->NV12 loops!
+/// Same-device WGC / Desktop Duplication
+/// -> VRAM BGRA texture -> `ID3D11VideoProcessor` -> Tracked NV12 surface pool (`IMFTrackedSample`).
 struct GpuNv12Capture {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
+    video_dev: ID3D11VideoDevice,
     video_ctx: ID3D11VideoContext,
+    vp_enum: ID3D11VideoProcessorEnumerator,
     vp: ID3D11VideoProcessor,
+    nv12_desc: D3D11_TEXTURE2D_DESC,
     source: Option<GpuCaptureSource>,
     source_is_wgc: bool,
     capture_cursor: bool,
@@ -1617,7 +1784,11 @@ struct GpuNv12Capture {
     patch_buf: Vec<u8>,
     nv12_textures: Vec<ID3D11Texture2D>,
     nv12_views: Vec<ID3D11VideoProcessorOutputView>,
-    ring_idx: usize,
+    nv12_callbacks: Vec<IMFAsyncCallback>,
+    free_nv12_slots: Arc<Mutex<VecDeque<usize>>>,
+    tracked_releases: Arc<AtomicU64>,
+    fallback_ring_idx: usize,
+    frame_counter: u32,
     src_box: D3D11_BOX,
     rx: i32,
     ry: i32,
@@ -1643,6 +1814,7 @@ impl GpuNv12Capture {
         out_h: u32,
         fps: u32,
         capture_cursor: bool,
+        tracked_releases: Arc<AtomicU64>,
     ) -> Result<Self, String> {
         unsafe {
             let video_dev: ID3D11VideoDevice = dev
@@ -1780,33 +1952,16 @@ impl GpuNv12Capture {
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
-            let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                },
-            };
-            let mut nv12_textures = Vec::with_capacity(GPU_NV12_RING_SIZE);
-            let mut nv12_views = Vec::with_capacity(GPU_NV12_RING_SIZE);
-            for _ in 0..GPU_NV12_RING_SIZE {
-                let mut tex = None;
-                dev.CreateTexture2D(&nv12_desc, None, Some(&mut tex))
-                    .map_err(|e| format!("CreateTexture2D nv12: {}", e))?;
-                let tex = tex.ok_or_else(|| "nv12 tex nulo".to_string())?;
-                let mut ov = None;
-                video_dev
-                    .CreateVideoProcessorOutputView(&tex, &vp_enum, &ov_desc, Some(&mut ov))
-                    .map_err(|e| format!("CreateVideoProcessorOutputView nv12: {}", e))?;
-                let ov = ov.ok_or_else(|| "nv12 view nulo".to_string())?;
-                nv12_textures.push(tex);
-                nv12_views.push(ov);
-            }
 
+            let free_nv12_slots = Arc::new(Mutex::new(VecDeque::with_capacity(GPU_NV12_POOL_MAX)));
             let mut cap = Self {
                 dev,
                 ctx,
+                video_dev,
                 video_ctx,
+                vp_enum,
                 vp,
+                nv12_desc,
                 source: None,
                 source_is_wgc: false,
                 capture_cursor,
@@ -1816,9 +1971,13 @@ impl GpuNv12Capture {
                 in_comp,
                 cursor_stage,
                 patch_buf: vec![0u8; 96 * 96 * 4],
-                nv12_textures,
-                nv12_views,
-                ring_idx: 0,
+                nv12_textures: Vec::with_capacity(GPU_NV12_POOL_MAX),
+                nv12_views: Vec::with_capacity(GPU_NV12_POOL_MAX),
+                nv12_callbacks: Vec::with_capacity(GPU_NV12_POOL_MAX),
+                free_nv12_slots,
+                tracked_releases,
+                fallback_ring_idx: 0,
+                frame_counter: 0,
                 src_box: D3D11_BOX {
                     left: 0,
                     top: 0,
@@ -1837,14 +1996,59 @@ impl GpuNv12Capture {
                 last_good_reinit: Instant::now() - Duration::from_secs(5),
                 first_lost_at: None,
             };
+            for _ in 0..GPU_NV12_POOL_INIT {
+                let slot = cap.alloc_nv12_slot()?;
+                if let Ok(mut q) = cap.free_nv12_slots.lock() {
+                    q.push_back(slot);
+                }
+            }
             cap.init_source()?;
             Ok(cap)
         }
     }
 
+    fn alloc_nv12_slot(&mut self) -> Result<usize, String> {
+        unsafe {
+            let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut tex = None;
+            self.dev
+                .CreateTexture2D(&self.nv12_desc, None, Some(&mut tex))
+                .map_err(|e| format!("CreateTexture2D nv12: {}", e))?;
+            let tex = tex.ok_or_else(|| "nv12 tex nulo".to_string())?;
+            let mut ov = None;
+            self.video_dev
+                .CreateVideoProcessorOutputView(&tex, &self.vp_enum, &ov_desc, Some(&mut ov))
+                .map_err(|e| format!("CreateVideoProcessorOutputView nv12: {}", e))?;
+            let ov = ov.ok_or_else(|| "nv12 view nulo".to_string())?;
+
+            let slot = self.nv12_textures.len();
+            let cb: IMFAsyncCallback = Nv12SlotReleaser {
+                slot,
+                free_slots: Arc::clone(&self.free_nv12_slots),
+                release_count: Arc::clone(&self.tracked_releases),
+            }
+            .into();
+            self.nv12_textures.push(tex);
+            self.nv12_views.push(ov);
+            self.nv12_callbacks.push(cb);
+            Ok(slot)
+        }
+    }
+
+    fn release_nv12_slot(&self, slot: usize) {
+        if let Ok(mut q) = self.free_nv12_slots.lock() {
+            q.push_back(slot);
+        }
+    }
+
     fn backend_label(&self) -> &'static str {
         match self.source {
-            Some(GpuCaptureSource::WinCapture(_)) => "gpu_win_capture_nv12",
+            Some(GpuCaptureSource::WinCapture(_)) => "gpu_wgc_zero_copy_nv12",
             Some(GpuCaptureSource::Wgc(_)) => "gpu_wgc_nv12",
             Some(GpuCaptureSource::Dxgi(_)) => "gpu_dxgi_nv12",
             None => if self.source_is_wgc { "gpu_wgc_nv12" } else { "gpu_dxgi_nv12" },
@@ -2111,14 +2315,21 @@ impl GpuNv12Capture {
                         self.rh,
                     );
                 }
-                &self.in_comp
+                self.in_comp.clone()
             } else {
-                &self.in_clean
+                self.in_clean.clone()
             };
 
-            let slot = self.ring_idx % self.nv12_textures.len();
-            let frame_num = self.ring_idx as u32;
-            self.ring_idx = self.ring_idx.wrapping_add(1);
+            let slot = {
+                let popped = self.free_nv12_slots.lock().ok().and_then(|mut q| q.pop_front());
+                match popped {
+                    Some(s) => s,
+                    None if self.nv12_textures.len() < GPU_NV12_POOL_MAX => self.alloc_nv12_slot()?,
+                    None => return Ok(None),
+                }
+            };
+            let frame_num = self.frame_counter;
+            self.frame_counter = self.frame_counter.wrapping_add(1);
 
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: BOOL(1),
@@ -2132,6 +2343,7 @@ impl GpuNv12Capture {
                 .VideoProcessorBlt(&self.vp, &self.nv12_views[slot], frame_num, &streams);
             ManuallyDrop::drop(&mut streams[0].pInputSurface);
             if let Err(e) = blt_res {
+                self.release_nv12_slot(slot);
                 return Err(format!("VideoProcessorBlt:0x{:08x}", e.code().0 as u32));
             }
             self.ctx.Flush();
@@ -2149,9 +2361,60 @@ impl GpuNv12Capture {
                 .unwrap_or((self.out_w * self.out_h * 3) / 2);
             mbuf.SetCurrentLength(len)
                 .map_err(|e| format!("SetCurrentLength:0x{:08x}", e.code().0 as u32))?;
+
+            if let Ok(sample) = MFCreateVideoSampleFromSurface(Option::<&IUnknown>::None) {
+                if sample.AddBuffer(&mbuf).is_ok() {
+                    if let Ok(tracked) = sample.cast::<IMFTrackedSample>() {
+                        if tracked.SetAllocator(&self.nv12_callbacks[slot], None).is_ok() {
+                            let _ = sample.SetSampleTime(ts_100ns);
+                            let _ = sample.SetSampleDuration(dur_100ns);
+                            return Ok(Some(sample));
+                        }
+                    }
+                }
+            }
+
+            self.release_nv12_slot(slot);
+
+            // Fallback on environments without IMFTrackedSample/evr.dll support
+            let fb_slot = self.fallback_ring_idx % self.nv12_textures.len();
+            self.fallback_ring_idx = self.fallback_ring_idx.wrapping_add(1);
+            let fb_buf = if fb_slot == slot {
+                mbuf
+            } else {
+                let mut fb_streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: BOOL(1),
+                    OutputIndex: 0,
+                    InputFrameOrField: frame_num,
+                    pInputSurface: ManuallyDrop::new(Some(input_view.clone())),
+                    ..Default::default()
+                }];
+                let _ = self.video_ctx.VideoProcessorBlt(
+                    &self.vp,
+                    &self.nv12_views[fb_slot],
+                    frame_num,
+                    &fb_streams,
+                );
+                ManuallyDrop::drop(&mut fb_streams[0].pInputSurface);
+                self.ctx.Flush();
+                let b = MFCreateDXGISurfaceBuffer(
+                    &ID3D11Texture2D::IID,
+                    &self.nv12_textures[fb_slot],
+                    0,
+                    false,
+                )
+                .map_err(|e| format!("MFCreateDXGISurfaceBuffer fb:0x{:08x}", e.code().0 as u32))?;
+                let blen = b
+                    .cast::<IMF2DBuffer>()
+                    .and_then(|b2d| b2d.GetContiguousLength())
+                    .unwrap_or((self.out_w * self.out_h * 3) / 2);
+                b.SetCurrentLength(blen)
+                    .map_err(|e| format!("SetCurrentLength fb:0x{:08x}", e.code().0 as u32))?;
+                b
+            };
             let sample = MFCreateSample()
                 .map_err(|e| format!("MFCreateSample:0x{:08x}", e.code().0 as u32))?;
-            let _ = sample.AddBuffer(&mbuf);
+            let _ = sample.AddBuffer(&fb_buf);
             let _ = sample.SetSampleTime(ts_100ns);
             let _ = sample.SetSampleDuration(dur_100ns);
             Ok(Some(sample))
@@ -2512,11 +2775,13 @@ fn run_mp4_video_loop(
     out_h: u32,
     use_nv12: bool,
     d3d_sink: Option<SendD3dDevice>,
+    enc_name: &str,
     mux_tx: mpsc::SyncSender<MuxMsg>,
     pending_video: &AtomicUsize,
     stop: &AtomicBool,
     clock: &PauseClock,
     gpu_zero_copy_active: &AtomicBool,
+    tracked_releases: &Arc<AtomicU64>,
     gpu_status: &Mutex<String>,
     start_barrier: &Barrier,
 ) -> Result<(), String> {
@@ -2540,24 +2805,25 @@ fn run_mp4_video_loop(
                 out_h,
                 cfg.fps,
                 cfg.capture_cursor,
+                Arc::clone(tracked_releases),
             ) {
                 Ok(mut c) => match c.prime_first_frame(Duration::from_millis(350)) {
                     Ok(()) => {
                         if let Ok(mut gs) = gpu_status.lock() {
-                            *gs = c.backend_label().into();
+                            *gs = format!("{} | enc={}", c.backend_label(), enc_name);
                         }
                         Some(c)
                     }
                     Err(e) => {
                         if let Ok(mut gs) = gpu_status.lock() {
-                            *gs = format!("gpu_prime_err({}): {}", c.backend_label(), e);
+                            *gs = format!("gpu_prime_err({}): {} | enc={}", c.backend_label(), e, enc_name);
                         }
                         None
                     }
                 },
                 Err(e) => {
                     if let Ok(mut gs) = gpu_status.lock() {
-                        *gs = format!("gpu_init_err: {}", e);
+                        *gs = format!("gpu_init_err: {} | enc={}", e, enc_name);
                     }
                     None
                 }
@@ -2566,7 +2832,7 @@ fn run_mp4_video_loop(
         }
     } else {
         if let Ok(mut gs) = gpu_status.lock() {
-            *gs = "use_nv12=false".into();
+            *gs = format!("use_nv12=false | enc={}", enc_name);
         }
         None
     };
@@ -2587,6 +2853,7 @@ fn run_mp4_video_loop(
 
     let cursor_drawer = if cfg.capture_cursor { CursorOverlayDrawer::new() } else { None };
     let mut ripples = ClickRippleState::default();
+    let waitable_timer = HighResWaitableTimer::new();
 
     // Sync exact t=0 QPC origin with audio capture thread after hardware pipelines are ready
     start_barrier.wait();
@@ -2608,6 +2875,11 @@ fn run_mp4_video_loop(
     };
     let mut has_cached_frame = false;
     let mut frame_idx: u64 = 0;
+    let mut last_ts_100ns: i64 = -1;
+    let mut last_dur_100ns: i64 = cfr_frame_ts_and_dur_100ns(0, cfg.fps).1;
+    let mut pending_send: Option<(IMFSample, i64)> = None;
+
+    const MAX_PENDING_VIDEO: usize = 12;
 
     while !stop.load(Ordering::Acquire) {
         if clock.is_paused() {
@@ -2618,17 +2890,9 @@ fn run_mp4_video_loop(
         let target_ns = cfr_frame_slot_ns(frame_idx, cfg.fps);
         let active_now = clock.active_ns();
         if active_now < target_ns {
-            let rem = target_ns - active_now;
-            if rem > 3_000_000 {
-                std::thread::sleep(Duration::from_nanos((rem - 2_000_000).min(14_000_000)));
+            waitable_timer.sleep_until_ns(clock, target_ns, stop);
+            if stop.load(Ordering::Acquire) || clock.is_paused() {
                 continue;
-            } else if rem > 250_000 {
-                std::thread::yield_now();
-                continue;
-            } else {
-                while clock.active_ns() < target_ns && !stop.load(Ordering::Acquire) {
-                    std::hint::spin_loop();
-                }
             }
         } else if active_now > target_ns.saturating_add(frame_dur_ns * 3) {
             // Transient OS stall catch-up: jump CFR slot grid forward so video never drifts behind audio
@@ -2638,9 +2902,18 @@ fn run_mp4_video_loop(
             }
         }
 
-        let (ts_100ns, dur_100ns) = cfr_frame_ts_and_dur_100ns(frame_idx, cfg.fps);
+        // Apply backpressure BEFORE acquiring/blitting GPU NV12 surfaces so no GPU work or timestamps are dropped
+        if pending_video.load(Ordering::Acquire) >= MAX_PENDING_VIDEO {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
 
-        if let Some(ref mut gcap) = gpu_cap {
+        let (raw_ts_100ns, dur_100ns) = cfr_frame_ts_and_dur_100ns(frame_idx, cfg.fps);
+        let ts_100ns = raw_ts_100ns.max(last_ts_100ns + 1);
+        last_ts_100ns = ts_100ns;
+        last_dur_100ns = dur_100ns;
+
+        let acquired_sample: Option<IMFSample> = if let Some(ref mut gcap) = gpu_cap {
             match gcap.acquire_nv12_sample(
                 cursor_drawer.as_ref(),
                 &mut ripples,
@@ -2648,17 +2921,7 @@ fn run_mp4_video_loop(
                 ts_100ns,
                 dur_100ns,
             ) {
-                Ok(Some(sample)) => {
-                    if pending_video.load(Ordering::Acquire) < 4 {
-                        pending_video.fetch_add(1, Ordering::AcqRel);
-                        if mux_tx.send(MuxMsg::Video(SendSample(sample))).is_err() {
-                            pending_video.fetch_sub(1, Ordering::AcqRel);
-                            break;
-                        }
-                    }
-                    frame_idx += 1;
-                    continue;
-                }
+                Ok(Some(sample)) => Some(sample),
                 Ok(None) => {
                     std::thread::sleep(Duration::from_millis(2));
                     continue;
@@ -2666,7 +2929,7 @@ fn run_mp4_video_loop(
                 Err(e) => {
                     // Graceful downgrade to staging/GDI if DXGI Surface Buffer or GPU VP failed
                     if let Ok(mut gs) = gpu_status.lock() {
-                        *gs = format!("gpu_runtime_err: {}", e);
+                        *gs = format!("gpu_runtime_err: {} | enc={}", e, enc_name);
                     }
                     gpu_cap = None;
                     gpu_zero_copy_active.store(false, Ordering::Release);
@@ -2675,57 +2938,62 @@ fn run_mp4_video_loop(
                     if dxgi_cap.is_none() && gdi_fallback.is_none() {
                         gdi_fallback = PersistentCaptureSurface::new(rw, rh).ok();
                     }
-                }
-            }
-        }
-
-        let mut need_convert = true;
-        let bgra_opt: Option<*const u8> = if let Some(ref mut dxgi) = dxgi_cap {
-            match dxgi.acquire_bgra(0, cursor_drawer.as_ref(), &mut ripples, cfg.highlight_clicks) {
-                DxgiGrabOutcome::FrameUpdated => Some(dxgi.bgra.as_ptr()),
-                DxgiGrabOutcome::TimeoutNoChange => {
-                    if has_cached_frame {
-                        need_convert = false;
-                        None
-                    } else if dxgi.has_first_frame {
-                        Some(dxgi.bgra.as_ptr())
-                    } else {
-                        std::thread::sleep(Duration::from_millis(2));
-                        continue;
-                    }
-                }
-                DxgiGrabOutcome::ReinitNeeded => {
-                    if gdi_fallback.is_none() {
-                        gdi_fallback = PersistentCaptureSurface::new(rw, rh).ok();
-                    }
-                    gdi_fallback
-                        .as_mut()
-                        .map(|g| g.capture(rx, ry, cfg.capture_cursor, cfg.highlight_clicks).as_ptr())
+                    None
                 }
             }
         } else {
-            gdi_fallback
-                .as_mut()
-                .map(|g| g.capture(rx, ry, cfg.capture_cursor, cfg.highlight_clicks).as_ptr())
+            None
         };
 
-        if need_convert {
-            let Some(bgra_ptr) = bgra_opt else {
-                std::thread::sleep(Duration::from_millis(2));
-                continue;
-            };
-            let bgra_slice = unsafe {
-                std::slice::from_raw_parts(bgra_ptr, (rw as usize) * (rh as usize) * 4)
-            };
-            if use_nv12 {
-                bgra_to_nv12(bgra_slice, rw, rh, &mut cached_encoded_frame, out_w, out_h);
+        let sample_to_queue = if let Some(s) = acquired_sample {
+            s
+        } else {
+            let mut need_convert = true;
+            let bgra_opt: Option<*const u8> = if let Some(ref mut dxgi) = dxgi_cap {
+                match dxgi.acquire_bgra(0, cursor_drawer.as_ref(), &mut ripples, cfg.highlight_clicks) {
+                    DxgiGrabOutcome::FrameUpdated => Some(dxgi.bgra.as_ptr()),
+                    DxgiGrabOutcome::TimeoutNoChange => {
+                        if has_cached_frame {
+                            need_convert = false;
+                            None
+                        } else if dxgi.has_first_frame {
+                            Some(dxgi.bgra.as_ptr())
+                        } else {
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                    }
+                    DxgiGrabOutcome::ReinitNeeded => {
+                        if gdi_fallback.is_none() {
+                            gdi_fallback = PersistentCaptureSurface::new(rw, rh).ok();
+                        }
+                        gdi_fallback
+                            .as_mut()
+                            .map(|g| g.capture(rx, ry, cfg.capture_cursor, cfg.highlight_clicks).as_ptr())
+                    }
+                }
             } else {
-                copy_topdown_to_bottomup(bgra_slice, &mut cached_encoded_frame, out_w as usize, out_h as usize);
-            }
-            has_cached_frame = true;
-        }
+                gdi_fallback
+                    .as_mut()
+                    .map(|g| g.capture(rx, ry, cfg.capture_cursor, cfg.highlight_clicks).as_ptr())
+            };
 
-        if pending_video.load(Ordering::Acquire) < 4 {
+            if need_convert {
+                let Some(bgra_ptr) = bgra_opt else {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                let bgra_slice = unsafe {
+                    std::slice::from_raw_parts(bgra_ptr, (rw as usize) * (rh as usize) * 4)
+                };
+                if use_nv12 {
+                    bgra_to_nv12(bgra_slice, rw, rh, &mut cached_encoded_frame, out_w, out_h);
+                } else {
+                    copy_topdown_to_bottomup(bgra_slice, &mut cached_encoded_frame, out_w as usize, out_h as usize);
+                }
+                has_cached_frame = true;
+            }
+
             unsafe {
                 let Ok(mbuf): Result<IMFMediaBuffer, _> = MFCreateMemoryBuffer(sample_bytes) else {
                     continue;
@@ -2748,14 +3016,33 @@ fn run_mp4_video_loop(
                 let _ = sample.AddBuffer(&mbuf);
                 let _ = sample.SetSampleTime(ts_100ns);
                 let _ = sample.SetSampleDuration(dur_100ns);
-                pending_video.fetch_add(1, Ordering::AcqRel);
-                if mux_tx.send(MuxMsg::Video(SendSample(sample))).is_err() {
-                    pending_video.fetch_sub(1, Ordering::AcqRel);
-                    break;
-                }
+                sample
+            }
+        };
+
+        // 1-frame deferred duration stamping: stretch prev sample cleanly across any skipped CFR slot so zero timestamp holes occur
+        if let Some((prev_sample, prev_ts)) = pending_send.replace((sample_to_queue, ts_100ns)) {
+            let exact_dur = (ts_100ns - prev_ts).max(1);
+            unsafe {
+                let _ = prev_sample.SetSampleDuration(exact_dur);
+            }
+            pending_video.fetch_add(1, Ordering::AcqRel);
+            if mux_tx.send(MuxMsg::Video(SendSample(prev_sample))).is_err() {
+                pending_video.fetch_sub(1, Ordering::AcqRel);
+                break;
             }
         }
         frame_idx += 1;
+    }
+
+    if let Some((last_sample, _)) = pending_send.take() {
+        unsafe {
+            let _ = last_sample.SetSampleDuration(last_dur_100ns.max(1));
+        }
+        pending_video.fetch_add(1, Ordering::AcqRel);
+        if mux_tx.send(MuxMsg::Video(SendSample(last_sample))).is_err() {
+            pending_video.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     drop(gpu_cap);
@@ -3731,7 +4018,7 @@ mod tests {
 
         let cfg = RecordingConfig {
             output_path: tmp.clone(),
-            region: (0, 0, 1280, 720),
+            region: (0, 0, 1920, 1080),
             max_height: None,
             format: RecordingFormat::Mp4,
             fps: 60,
@@ -3744,7 +4031,9 @@ mod tests {
         let handle = ScreenRecorderHandle::start(cfg).expect("start 60fps handle");
         std::thread::sleep(Duration::from_millis(1800));
         let zero_copy = handle.is_gpu_zero_copy();
+        let tracked_releases = handle.tracked_nv12_releases();
         let gpu_msg = handle.gpu_status_msg();
+        println!("PRE_FINALIZE: zero_copy={} tracked_releases={} gpu_status='{}'", zero_copy, tracked_releases, gpu_msg);
         let res = handle.stop_and_finalize().expect("stop_and_finalize 60fps");
 
         let mut vid_ts: Vec<i64> = Vec::new();
@@ -3806,14 +4095,15 @@ mod tests {
         let start_delta_ms = (first_v_ms - first_a_ms).abs();
         let end_delta_ms = (last_v_ms - last_a_ms).abs();
         println!(
-            "LIVE_60FPS_BENCHMARK: gpu_zero_copy={} gpu_status='{}' frames={} vid_samples={} aud_samples={} max_gap_ms={:.2} start_delta_ms={:.2} end_delta_ms={:.2} size={}B",
-            zero_copy, gpu_msg, res.frames, vid_ts.len(), aud_ts.len(), max_gap_ms, start_delta_ms, end_delta_ms, res.size_bytes
+            "LIVE_60FPS_BENCHMARK: gpu_zero_copy={} tracked_releases={} gpu_status='{}' frames={} vid_samples={} aud_samples={} max_gap_ms={:.2} start_delta_ms={:.2} end_delta_ms={:.2} size={}B",
+            zero_copy, tracked_releases, gpu_msg, res.frames, vid_ts.len(), aud_ts.len(), max_gap_ms, start_delta_ms, end_delta_ms, res.size_bytes
         );
 
         assert!(zero_copy, "Expected GPU Zero-Copy pipeline to be active on hardware GPU (status='{}')", gpu_msg);
+        assert!(tracked_releases > 0, "Expected IMFTrackedSample to recycle NV12 textures (status='{}')", gpu_msg);
         assert!(vid_ts.len() >= 95, "Expected >=95 frames in 1.8s@60fps, got {}", vid_ts.len());
-        assert!(max_gap_ms <= 55.0, "Video frame gap spiked to {:.2}ms", max_gap_ms);
-        assert!(start_delta_ms <= 45.0, "Audio/video startup delta too large: {:.2}ms", start_delta_ms);
-        assert!(end_delta_ms <= 85.0, "Audio/video end drift too large: {:.2}ms", end_delta_ms);
+        assert!(max_gap_ms <= 25.0, "Video frame gap spiked to {:.2}ms (status='{}')", max_gap_ms, gpu_msg);
+        assert!(start_delta_ms <= 35.0, "Audio/video startup delta too large: {:.2}ms", start_delta_ms);
+        assert!(end_delta_ms <= 60.0, "Audio/video end drift too large: {:.2}ms", end_delta_ms);
     }
 }

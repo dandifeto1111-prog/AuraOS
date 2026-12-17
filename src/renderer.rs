@@ -238,6 +238,7 @@ pub struct GpuEngine {
     pub dwrite: IDWriteFactory,
     pub wic: IWICImagingFactory,
     pub round_stroke: ID2D1StrokeStyle,
+    has_segoe_variable: bool,
     text_formats: HashMap<(TextStyle, i32, bool), IDWriteTextFormat>,
     /// Bounded WIC bitmap source cache for synchronous capture mode
     wic_cache: HashMap<String, Option<IWICBitmapSource>>,
@@ -301,6 +302,21 @@ impl GpuEngine {
             };
             let round_stroke: ID2D1StrokeStyle = d2d_factory.CreateStrokeStyle(&stroke_props, None)?.cast()?;
 
+            let mut font_col = None;
+            let has_segoe_variable = if dwrite.GetSystemFontCollection(&mut font_col, false).is_ok() {
+                if let Some(col) = font_col {
+                    let fam = to_wide("Segoe UI Variable Display");
+                    let mut _idx = 0u32;
+                    let mut exists = windows::Win32::Foundation::BOOL(0);
+                    col.FindFamilyName(PCWSTR(fam.as_ptr()), &mut _idx, &mut exists).is_ok()
+                        && exists.as_bool()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
             Ok(Self {
                 d3d_device,
                 dxgi_factory,
@@ -310,6 +326,7 @@ impl GpuEngine {
                 dwrite,
                 wic,
                 round_stroke,
+                has_segoe_variable,
                 text_formats: HashMap::new(),
                 wic_cache: HashMap::new(),
                 decoded_cache: HashMap::new(),
@@ -469,7 +486,7 @@ impl GpuEngine {
         if let Some(f) = self.text_formats.get(&key) {
             return f.clone();
         }
-        let (family, size, weight) = match style {
+        let (raw_family, size, weight) = match style {
             TextStyle::Title22Bold => ("Segoe UI Variable Display", 22.0, DWRITE_FONT_WEIGHT_BOLD),
             TextStyle::Title16Semi => ("Segoe UI Variable Display", 16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
             TextStyle::Title14Semi => ("Segoe UI Variable Text", 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
@@ -482,8 +499,13 @@ impl GpuEngine {
             TextStyle::Small9Reg => ("Segoe UI Variable Text", 9.6, DWRITE_FONT_WEIGHT_REGULAR),
             TextStyle::Mono12Bold => ("Consolas", 12.5, DWRITE_FONT_WEIGHT_BOLD),
             TextStyle::Mono11Med => ("Consolas", 11.0, DWRITE_FONT_WEIGHT_MEDIUM),
-            TextStyle::Clock72Light => ("Segoe UI Variable Display", 74.0, DWRITE_FONT_WEIGHT(300)),
+            TextStyle::Clock72Light => ("Segoe UI Variable Display", 64.0, DWRITE_FONT_WEIGHT(350)),
             TextStyle::HeroTemp34Bold => ("Segoe UI Variable Display", 34.0, DWRITE_FONT_WEIGHT_BOLD),
+        };
+        let family = if !self.has_segoe_variable && raw_family.starts_with("Segoe UI Variable") {
+            "Segoe UI"
+        } else {
+            raw_family
         };
         unsafe {
             let w_fam = to_wide(family);
@@ -511,7 +533,7 @@ impl GpuEngine {
             } else {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
-            if !wrap {
+            if !wrap && !matches!(style, TextStyle::Clock72Light | TextStyle::HeroTemp34Bold) {
                 if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(&fmt) {
                     let trim = DWRITE_TRIMMING {
                         granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -3008,6 +3030,73 @@ impl<'a> DrawCtx<'a> {
             if let Some(b) = self.brush(color) {
                 self.rt.FillGeometry(&geo, &b, None);
             }
+        }
+    }
+
+    /// Chooses an accessible status color for a hardware battery reading.
+    pub fn battery_color_for(pct: u8, charging: bool, normal: D2D1_COLOR_F) -> D2D1_COLOR_F {
+        if charging {
+            theme::EMERALD
+        } else if pct <= 20 {
+            theme::CORAL
+        } else if pct <= 35 {
+            theme::AMBER
+        } else {
+            normal
+        }
+    }
+
+    /// Draws a crisp proportional battery icon (outline, positive terminal, charge fill, and lightning cue if charging).
+    pub fn draw_battery_glyph(
+        &self,
+        cx: f32,
+        cy: f32,
+        s: f32,
+        pct: u8,
+        charging: bool,
+        outline_col: D2D1_COLOR_F,
+        fill_col: D2D1_COLOR_F,
+    ) {
+        let body = Rect::new(cx - s * 0.82, cy - s * 0.46, s * 1.46, s * 0.92);
+        self.stroke_rrect(body, 2.0, outline_col, (s * 0.13).clamp(1.1, 1.8));
+        self.fill_rrect(
+            Rect::new(cx + s * 0.68, cy - s * 0.20, s * 0.18, s * 0.40),
+            0.8,
+            outline_col,
+        );
+        let frac = (pct.min(100) as f32 / 100.0).clamp(0.10, 1.0);
+        let inner_max_w = s * 1.10;
+        self.fill_rrect(
+            Rect::new(cx - s * 0.64, cy - s * 0.27, inner_max_w * frac, s * 0.54),
+            1.1,
+            fill_col,
+        );
+        if charging {
+            let bolt_col = theme::DARK_INK;
+            self.draw_line(
+                cx - s * 0.04,
+                cy - s * 0.30,
+                cx - s * 0.22,
+                cy + s * 0.03,
+                bolt_col,
+                1.2,
+            );
+            self.draw_line(
+                cx - s * 0.22,
+                cy + s * 0.03,
+                cx + s * 0.04,
+                cy - s * 0.02,
+                bolt_col,
+                1.2,
+            );
+            self.draw_line(
+                cx + s * 0.04,
+                cy - s * 0.02,
+                cx - s * 0.14,
+                cy + s * 0.30,
+                bolt_col,
+                1.2,
+            );
         }
     }
 }

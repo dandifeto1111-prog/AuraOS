@@ -9,8 +9,14 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use windows::core::{GUID, HSTRING, PCSTR, PCWSTR};
+use windows::Devices::Bluetooth::Advertisement::{
+    BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
+    BluetoothLEScanningMode,
+};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+use windows::Foundation::TypedEventHandler;
 use windows::Networking::Connectivity::NetworkInformation;
 use windows::Networking::NetworkOperators::{
     NetworkOperatorTetheringManager, TetheringCapability, TetheringOperationalState,
@@ -55,8 +61,47 @@ pub struct WifiNetwork {
     pub bars: u8,
     pub secured: bool,
     pub auth: String,
+    pub band: String,
     pub connected: bool,
     pub saved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BtDeviceKind {
+    Audio,
+    Keyboard,
+    Mouse,
+    Gamepad,
+    Phone,
+    Computer,
+    #[default]
+    Other,
+}
+
+impl BtDeviceKind {
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::Audio => "Audio",
+            Self::Keyboard => "Teclado",
+            Self::Mouse => "Mouse",
+            Self::Gamepad => "Control",
+            Self::Phone => "Teléfono",
+            Self::Computer => "PC",
+            Self::Other => "Bluetooth",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BluetoothDeviceInfoItem {
+    pub address: u64,
+    pub address_str: String,
+    pub name: String,
+    pub kind: BtDeviceKind,
+    pub connected: bool,
+    pub paired: bool,
+    pub is_ble: bool,
+    pub signal_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -142,7 +187,56 @@ type FnWlanOpenHandle = unsafe extern "system" fn(u32, *mut c_void, *mut u32, *m
 type FnWlanCloseHandle = unsafe extern "system" fn(*mut c_void, *mut c_void) -> u32;
 type FnWlanEnumInterfaces = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut WlanInterfaceInfoList) -> u32;
 type FnWlanQueryInterface = unsafe extern "system" fn(*mut c_void, *const GUID, u32, *mut c_void, *mut u32, *mut *mut c_void, *mut u32) -> u32;
+type FnWlanScan = unsafe extern "system" fn(*mut c_void, *const GUID, *const c_void, *const c_void, *mut c_void) -> u32;
 type FnWlanFreeMemory = unsafe extern "system" fn(*mut c_void);
+
+/// Requests Windows WLAN AutoConfig to trigger a fresh active Wi-Fi scan on all WLAN interfaces.
+pub fn trigger_wlan_scan() {
+    unsafe {
+        let dll_name: Vec<u16> = "wlanapi.dll\0".encode_utf16().collect();
+        let Ok(hmod) = LoadLibraryW(PCWSTR(dll_name.as_ptr())) else {
+            return;
+        };
+        let open_fn = GetProcAddress(hmod, PCSTR(b"WlanOpenHandle\0".as_ptr()));
+        let close_fn = GetProcAddress(hmod, PCSTR(b"WlanCloseHandle\0".as_ptr()));
+        let enum_fn = GetProcAddress(hmod, PCSTR(b"WlanEnumInterfaces\0".as_ptr()));
+        let scan_fn = GetProcAddress(hmod, PCSTR(b"WlanScan\0".as_ptr()));
+        let free_fn = GetProcAddress(hmod, PCSTR(b"WlanFreeMemory\0".as_ptr()));
+
+        if let (Some(f_open), Some(f_close), Some(f_enum), Some(f_scan), Some(f_free)) =
+            (open_fn, close_fn, enum_fn, scan_fn, free_fn)
+        {
+            let wlan_open: FnWlanOpenHandle = std::mem::transmute(f_open);
+            let wlan_close: FnWlanCloseHandle = std::mem::transmute(f_close);
+            let wlan_enum: FnWlanEnumInterfaces = std::mem::transmute(f_enum);
+            let wlan_scan: FnWlanScan = std::mem::transmute(f_scan);
+            let wlan_free: FnWlanFreeMemory = std::mem::transmute(f_free);
+
+            let mut neg_ver = 0u32;
+            let mut client_handle: *mut c_void = std::ptr::null_mut();
+            if wlan_open(2, std::ptr::null_mut(), &mut neg_ver, &mut client_handle) == 0 && !client_handle.is_null() {
+                let mut list_ptr: *mut WlanInterfaceInfoList = std::ptr::null_mut();
+                if wlan_enum(client_handle, std::ptr::null_mut(), &mut list_ptr) == 0 && !list_ptr.is_null() {
+                    let count = (*list_ptr).number_of_items as usize;
+                    let base = &(*list_ptr).interface_info as *const WlanInterfaceInfo;
+                    for i in 0..count {
+                        let info = &*base.add(i);
+                        let _ = wlan_scan(
+                            client_handle,
+                            &info.interface_guid,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                        );
+                    }
+                    wlan_free(list_ptr as *mut c_void);
+                }
+                wlan_close(client_handle, std::ptr::null_mut());
+            }
+        }
+        let _ = FreeLibrary(hmod);
+    }
+}
 
 /// Queries real connected Wi-Fi SSID and Signal Quality (0..=100%) using native wlanapi.dll!
 fn query_wlan_signal() -> Option<(String, u8)> {
@@ -592,6 +686,7 @@ pub fn parse_netsh_wifi_networks(
     let mut best: HashMap<String, WifiNetwork> = HashMap::new();
     let mut cur_ssid = String::new();
     let mut cur_auth = String::new();
+    let mut cur_band = String::new();
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -600,12 +695,28 @@ pub fn parse_netsh_wifi_networks(
             if let Some((_, rhs)) = trimmed.split_once(':') {
                 cur_ssid = rhs.trim().to_string();
                 cur_auth.clear();
+                cur_band.clear();
             }
         } else if (low.starts_with("authentication") || low.starts_with("autenticaci"))
             && !cur_ssid.is_empty()
         {
             if let Some((_, rhs)) = trimmed.split_once(':') {
                 cur_auth = rhs.trim().to_string();
+            }
+        } else if (low.starts_with("band") || low.starts_with("banda"))
+            && !cur_ssid.is_empty()
+        {
+            if let Some((_, rhs)) = trimmed.split_once(':') {
+                let raw_band = rhs.trim();
+                cur_band = if raw_band.contains("6") {
+                    "6 GHz".to_string()
+                } else if raw_band.contains("5") {
+                    "5 GHz".to_string()
+                } else if raw_band.contains("2.4") || raw_band.contains("2,4") {
+                    "2.4 GHz".to_string()
+                } else {
+                    raw_band.to_string()
+                };
             }
         } else if (low.starts_with("signal") || low.starts_with("se"))
             && trimmed.contains('%')
@@ -629,12 +740,18 @@ pub fn parse_netsh_wifi_networks(
                     bars: signal_pct_to_bars(pct),
                     secured,
                     auth: if cur_auth.is_empty() { "WPA2".into() } else { cur_auth.clone() },
+                    band: cur_band.clone(),
                     connected,
                     saved,
                 });
                 if pct > entry.signal_pct {
                     entry.signal_pct = pct;
                     entry.bars = signal_pct_to_bars(pct);
+                    if !cur_band.is_empty() {
+                        entry.band = cur_band.clone();
+                    }
+                } else if entry.band.is_empty() && !cur_band.is_empty() {
+                    entry.band = cur_band.clone();
                 }
             }
         }
@@ -651,7 +768,12 @@ pub fn parse_netsh_wifi_networks(
     out
 }
 
-pub fn scan_wifi_networks(current_ssid: &str) -> Vec<WifiNetwork> {
+pub fn scan_wifi_networks_ex(current_ssid: &str, active_scan: bool) -> Vec<WifiNetwork> {
+    if active_scan {
+        trigger_wlan_scan();
+        std::thread::sleep(std::time::Duration::from_millis(350));
+    }
+
     let saved_raw = Command::new("netsh")
         .args(["wlan", "show", "profiles"])
         .creation_flags(CREATE_NO_WINDOW)
@@ -667,6 +789,10 @@ pub fn scan_wifi_networks(current_ssid: &str) -> Vec<WifiNetwork> {
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
     parse_netsh_wifi_networks(&nets_raw, current_ssid, &saved)
+}
+
+pub fn scan_wifi_networks(current_ssid: &str) -> Vec<WifiNetwork> {
+    scan_wifi_networks_ex(current_ssid, false)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -738,6 +864,385 @@ pub fn forget_wifi(ssid: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+// ==================== NATIVE BLUETOOTH DEVICE DISCOVERY & CONNECTION ====================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BluetoothDeviceSearchParamsRaw {
+    dw_size: u32,
+    f_return_authenticated: i32,
+    f_return_remembered: i32,
+    f_return_unknown: i32,
+    f_return_connected: i32,
+    f_issue_inquiry: i32,
+    c_timeout_multiplier: u8,
+    h_radio: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BluetoothDeviceInfoRaw {
+    dw_size: u32,
+    address: u64,
+    ul_class_of_device: u32,
+    f_connected: i32,
+    f_remembered: i32,
+    f_authenticated: i32,
+    st_last_seen: [u16; 8],
+    st_last_used: [u16; 8],
+    sz_name: [u16; 248],
+}
+
+impl Default for BluetoothDeviceInfoRaw {
+    fn default() -> Self {
+        Self {
+            dw_size: std::mem::size_of::<Self>() as u32,
+            address: 0,
+            ul_class_of_device: 0,
+            f_connected: 0,
+            f_remembered: 0,
+            f_authenticated: 0,
+            st_last_seen: [0; 8],
+            st_last_used: [0; 8],
+            sz_name: [0; 248],
+        }
+    }
+}
+
+type FnBtFindFirstDevice =
+    unsafe extern "system" fn(*const BluetoothDeviceSearchParamsRaw, *mut BluetoothDeviceInfoRaw) -> *mut c_void;
+type FnBtFindNextDevice = unsafe extern "system" fn(*mut c_void, *mut BluetoothDeviceInfoRaw) -> i32;
+type FnBtFindDeviceClose = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnBtSetServiceState =
+    unsafe extern "system" fn(*mut c_void, *const BluetoothDeviceInfoRaw, *const GUID, u32) -> u32;
+
+pub fn format_bt_address(addr: u64) -> String {
+    let b = addr.to_le_bytes();
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        b[5], b[4], b[3], b[2], b[1], b[0]
+    )
+}
+
+pub fn rssi_dbm_to_signal_pct(rssi: i16) -> u8 {
+    // Typical BLE RSSI spans ~-100 dBm (far) to -40 dBm (right beside PC)
+    let clamped = (rssi as i32).clamp(-100, -40);
+    (((clamped + 100) * 100) / 60).clamp(5, 100) as u8
+}
+
+pub fn classify_bt_cod(cod: u32) -> BtDeviceKind {
+    let major = (cod >> 8) & 0x1F;
+    let minor = (cod >> 2) & 0x3F;
+    match major {
+        0x01 => BtDeviceKind::Computer,
+        0x02 => BtDeviceKind::Phone,
+        0x04 => BtDeviceKind::Audio,
+        0x05 => match minor {
+            0x01 | 0x02 => BtDeviceKind::Gamepad,
+            0x10..=0x1F => BtDeviceKind::Keyboard,
+            0x20..=0x2F => BtDeviceKind::Mouse,
+            0x30..=0x3F => BtDeviceKind::Keyboard, // combo
+            _ => BtDeviceKind::Other,
+        },
+        _ => BtDeviceKind::Other,
+    }
+}
+
+fn infer_bt_kind_from_name(name: &str) -> BtDeviceKind {
+    let low = name.to_lowercase();
+    if low.contains("airpod")
+        || low.contains("buds")
+        || low.contains("headphone")
+        || low.contains("audifon")
+        || low.contains("auricular")
+        || low.contains("speaker")
+        || low.contains("jbl")
+        || low.contains("bose")
+        || low.contains("wh-")
+        || low.contains("wf-")
+        || low.contains("beats")
+        || low.contains("sound")
+    {
+        BtDeviceKind::Audio
+    } else if low.contains("keyb") || low.contains("teclado") || low.contains("mx keys") {
+        BtDeviceKind::Keyboard
+    } else if low.contains("mouse") || low.contains("raton") || low.contains("mx master") {
+        BtDeviceKind::Mouse
+    } else if low.contains("xbox")
+        || low.contains("dualsense")
+        || low.contains("dualshock")
+        || low.contains("controller")
+        || low.contains("gamepad")
+    {
+        BtDeviceKind::Gamepad
+    } else if low.contains("iphone") || low.contains("galaxy") || low.contains("pixel") || low.contains("xiaomi") {
+        BtDeviceKind::Phone
+    } else {
+        BtDeviceKind::Other
+    }
+}
+
+fn decode_bt_utf16_name(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+fn scan_classic_bthprops(include_unknown_inquiry: bool) -> Vec<BluetoothDeviceInfoItem> {
+    let mut out = Vec::new();
+    unsafe {
+        let dll_name: Vec<u16> = "bthprops.cpl\0".encode_utf16().collect();
+        let Ok(hmod) = LoadLibraryW(PCWSTR(dll_name.as_ptr())) else {
+            return out;
+        };
+        let f_first = GetProcAddress(hmod, PCSTR(b"BluetoothFindFirstDevice\0".as_ptr()));
+        let f_next = GetProcAddress(hmod, PCSTR(b"BluetoothFindNextDevice\0".as_ptr()));
+        let f_close = GetProcAddress(hmod, PCSTR(b"BluetoothFindDeviceClose\0".as_ptr()));
+        if let (Some(ff), Some(fnx), Some(fc)) = (f_first, f_next, f_close) {
+            let find_first: FnBtFindFirstDevice = std::mem::transmute(ff);
+            let find_next: FnBtFindNextDevice = std::mem::transmute(fnx);
+            let find_close: FnBtFindDeviceClose = std::mem::transmute(fc);
+
+            let params = BluetoothDeviceSearchParamsRaw {
+                dw_size: std::mem::size_of::<BluetoothDeviceSearchParamsRaw>() as u32,
+                f_return_authenticated: 1,
+                f_return_remembered: 1,
+                f_return_unknown: if include_unknown_inquiry { 1 } else { 0 },
+                f_return_connected: 1,
+                f_issue_inquiry: if include_unknown_inquiry { 1 } else { 0 },
+                c_timeout_multiplier: if include_unknown_inquiry { 2 } else { 0 },
+                h_radio: std::ptr::null_mut(),
+            };
+            let mut info = BluetoothDeviceInfoRaw::default();
+            let h_find = find_first(&params, &mut info);
+            if !h_find.is_null() {
+                loop {
+                    let name = decode_bt_utf16_name(&info.sz_name);
+                    if !name.is_empty() && info.address != 0 {
+                        let mut kind = classify_bt_cod(info.ul_class_of_device);
+                        if kind == BtDeviceKind::Other {
+                            kind = infer_bt_kind_from_name(&name);
+                        }
+                        out.push(BluetoothDeviceInfoItem {
+                            address: info.address,
+                            address_str: format_bt_address(info.address),
+                            name,
+                            kind,
+                            connected: info.f_connected != 0,
+                            paired: info.f_authenticated != 0 || info.f_remembered != 0,
+                            is_ble: false,
+                            signal_pct: None,
+                        });
+                    }
+                    info = BluetoothDeviceInfoRaw::default();
+                    if find_next(h_find, &mut info) == 0 {
+                        break;
+                    }
+                }
+                let _ = find_close(h_find);
+            }
+        }
+        let _ = FreeLibrary(hmod);
+    }
+    out
+}
+
+fn scan_ble_advertisements(duration_ms: u64) -> Vec<BluetoothDeviceInfoItem> {
+    let Ok(watcher) = BluetoothLEAdvertisementWatcher::new() else {
+        return Vec::new();
+    };
+    let _ = watcher.SetScanningMode(BluetoothLEScanningMode::Active);
+    let seen: Arc<Mutex<HashMap<u64, (String, i16)>>> = Arc::new(Mutex::new(HashMap::new()));
+    let seen_cb = Arc::clone(&seen);
+    let handler = TypedEventHandler::<
+        BluetoothLEAdvertisementWatcher,
+        BluetoothLEAdvertisementReceivedEventArgs,
+    >::new(move |_sender, args| {
+        if let Some(ev) = args.as_ref() {
+            let addr = ev.BluetoothAddress().unwrap_or(0);
+            let rssi = ev.RawSignalStrengthInDBm().unwrap_or(-90);
+            let name = ev
+                .Advertisement()
+                .ok()
+                .and_then(|adv| adv.LocalName().ok())
+                .map(|h| h.to_string().trim().to_string())
+                .unwrap_or_default();
+            if addr != 0 && !name.is_empty() {
+                if let Ok(mut map) = seen_cb.lock() {
+                    map.entry(addr)
+                        .and_modify(|e| {
+                            if e.0.is_empty() {
+                                e.0 = name.clone();
+                            }
+                            if rssi > e.1 {
+                                e.1 = rssi;
+                            }
+                        })
+                        .or_insert((name, rssi));
+                }
+            }
+        }
+        Ok(())
+    });
+
+    let Ok(token) = watcher.Received(&handler) else {
+        return Vec::new();
+    };
+    if watcher.Start().is_err() {
+        let _ = watcher.RemoveReceived(token);
+        return Vec::new();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(duration_ms));
+    let _ = watcher.Stop();
+    let _ = watcher.RemoveReceived(token);
+
+    let map = seen.lock().map(|g| g.clone()).unwrap_or_default();
+    map.into_iter()
+        .map(|(address, (name, rssi))| BluetoothDeviceInfoItem {
+            address,
+            address_str: format_bt_address(address),
+            kind: infer_bt_kind_from_name(&name),
+            name,
+            connected: false,
+            paired: false,
+            is_ble: true,
+            signal_pct: Some(rssi_dbm_to_signal_pct(rssi)),
+        })
+        .collect()
+}
+
+pub fn scan_bluetooth_devices(active_scan: bool) -> Vec<BluetoothDeviceInfoItem> {
+    let mut merged: HashMap<u64, BluetoothDeviceInfoItem> = HashMap::new();
+
+    if active_scan {
+        let (classic, ble) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| scan_classic_bthprops(true));
+            let h2 = s.spawn(|| scan_ble_advertisements(1600));
+            (
+                h1.join().unwrap_or_default(),
+                h2.join().unwrap_or_default(),
+            )
+        });
+        for dev in classic.into_iter().chain(ble.into_iter()) {
+            merged
+                .entry(dev.address)
+                .and_modify(|existing| {
+                    existing.connected |= dev.connected;
+                    existing.paired |= dev.paired;
+                    if existing.kind == BtDeviceKind::Other && dev.kind != BtDeviceKind::Other {
+                        existing.kind = dev.kind;
+                    }
+                    if let Some(sig) = dev.signal_pct {
+                        existing.signal_pct = Some(existing.signal_pct.map_or(sig, |p| p.max(sig)));
+                    }
+                    if existing.name.is_empty() && !dev.name.is_empty() {
+                        existing.name = dev.name.clone();
+                    }
+                })
+                .or_insert(dev);
+        }
+    } else {
+        for dev in scan_classic_bthprops(false) {
+            merged.insert(dev.address, dev);
+        }
+    }
+
+    let mut out: Vec<BluetoothDeviceInfoItem> = merged
+        .into_values()
+        .filter(|d| !d.name.trim().is_empty())
+        .collect();
+    out.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| b.paired.cmp(&a.paired))
+            .then_with(|| b.signal_pct.unwrap_or(0).cmp(&a.signal_pct.unwrap_or(0)))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    out
+}
+
+pub fn toggle_bluetooth_device_connection(address: u64, disconnect: bool) -> Result<String, String> {
+    if address == 0 {
+        return Err("Dirección Bluetooth inválida".into());
+    }
+    unsafe {
+        let dll_name: Vec<u16> = "bthprops.cpl\0".encode_utf16().collect();
+        let hmod = LoadLibraryW(PCWSTR(dll_name.as_ptr()))
+            .map_err(|_| "No se pudo cargar bthprops.cpl".to_string())?;
+        let f_first = GetProcAddress(hmod, PCSTR(b"BluetoothFindFirstDevice\0".as_ptr()));
+        let f_next = GetProcAddress(hmod, PCSTR(b"BluetoothFindNextDevice\0".as_ptr()));
+        let f_close = GetProcAddress(hmod, PCSTR(b"BluetoothFindDeviceClose\0".as_ptr()));
+        let f_svc = GetProcAddress(hmod, PCSTR(b"BluetoothSetServiceState\0".as_ptr()));
+
+        let (Some(ff), Some(fnx), Some(fc), Some(fs)) = (f_first, f_next, f_close, f_svc) else {
+            let _ = FreeLibrary(hmod);
+            return Err("API BluetoothSetServiceState no disponible".into());
+        };
+        let find_first: FnBtFindFirstDevice = std::mem::transmute(ff);
+        let find_next: FnBtFindNextDevice = std::mem::transmute(fnx);
+        let find_close: FnBtFindDeviceClose = std::mem::transmute(fc);
+        let set_svc: FnBtSetServiceState = std::mem::transmute(fs);
+
+        let params = BluetoothDeviceSearchParamsRaw {
+            dw_size: std::mem::size_of::<BluetoothDeviceSearchParamsRaw>() as u32,
+            f_return_authenticated: 1,
+            f_return_remembered: 1,
+            f_return_unknown: 0,
+            f_return_connected: 1,
+            f_issue_inquiry: 0,
+            c_timeout_multiplier: 0,
+            h_radio: std::ptr::null_mut(),
+        };
+        let mut target_info: Option<BluetoothDeviceInfoRaw> = None;
+        let mut info = BluetoothDeviceInfoRaw::default();
+        let h_find = find_first(&params, &mut info);
+        if !h_find.is_null() {
+            loop {
+                if info.address == address {
+                    target_info = Some(info);
+                    break;
+                }
+                info = BluetoothDeviceInfoRaw::default();
+                if find_next(h_find, &mut info) == 0 {
+                    break;
+                }
+            }
+            let _ = find_close(h_find);
+        }
+
+        let Some(dev_info) = target_info else {
+            let _ = FreeLibrary(hmod);
+            return Err("Empareja este dispositivo desde Configuración de Windows".into());
+        };
+
+        let enable_flag: u32 = if disconnect { 0 } else { 1 };
+        let service_guids = [
+            GUID::from_u128(0x0000110B_0000_1000_8000_00805F9B34FB), // A2DP Sink Audio
+            GUID::from_u128(0x0000111E_0000_1000_8000_00805F9B34FB), // Hands-Free
+            GUID::from_u128(0x00001108_0000_1000_8000_00805F9B34FB), // Headset
+            GUID::from_u128(0x00001124_0000_1000_8000_00805F9B34FB), // HID Input
+        ];
+        let mut any_ok = false;
+        for guid in &service_guids {
+            let rc = set_svc(std::ptr::null_mut(), &dev_info, guid, enable_flag);
+            if rc == 0 {
+                any_ok = true;
+            }
+        }
+        let _ = FreeLibrary(hmod);
+
+        let dev_name = decode_bt_utf16_name(&dev_info.sz_name);
+        if any_ok {
+            Ok(if disconnect {
+                format!("Desconectado: {}", dev_name)
+            } else {
+                format!("Conectado a {}", dev_name)
+            })
+        } else {
+            Err(format!("Abre Ajustes Bluetooth de Windows para {}", dev_name))
+        }
+    }
 }
 
 // ==================== WINDOWS VPN PROFILES ====================
@@ -1067,8 +1572,10 @@ SSID 1 : CasaFiber_5G
     Autenticación           : WPA2-Personal
     BSSID 1                 : aa:bb:cc:dd:ee:01
          Señal              : 84%
+         Banda              : 5 GHz
     BSSID 2                 : aa:bb:cc:dd:ee:02
          Señal              : 62%
+         Banda              : 2.4 GHz
 SSID 2 : CafeGratis
     Autenticación           : Abierta
     BSSID 1                 : 11:22:33:44:55:66
@@ -1080,10 +1587,26 @@ SSID 2 : CafeGratis
         assert_eq!(nets.len(), 2);
         assert_eq!(nets[0].ssid, "CasaFiber_5G");
         assert_eq!(nets[0].signal_pct, 84);
+        assert_eq!(nets[0].band, "5 GHz");
         assert!(nets[0].connected);
         assert!(nets[0].secured);
         assert_eq!(nets[1].ssid, "CafeGratis");
         assert!(!nets[1].secured);
+    }
+
+    #[test]
+    fn test_bt_structs_and_helpers() {
+        assert_eq!(std::mem::size_of::<BluetoothDeviceInfoRaw>(), 560);
+        assert_eq!(std::mem::size_of::<BluetoothDeviceSearchParamsRaw>(), 40);
+        assert_eq!(format_bt_address(0x001122334455), "00:11:22:33:44:55");
+        assert_eq!(classify_bt_cod(0x240404), BtDeviceKind::Audio);
+        assert_eq!(classify_bt_cod(0x002540), BtDeviceKind::Keyboard);
+        assert_eq!(classify_bt_cod(0x002580), BtDeviceKind::Mouse);
+        assert_eq!(classify_bt_cod(0x002508), BtDeviceKind::Gamepad);
+        assert_eq!(rssi_dbm_to_signal_pct(-40), 100);
+        assert!(rssi_dbm_to_signal_pct(-70) >= 45 && rssi_dbm_to_signal_pct(-70) <= 55);
+        let devs = scan_bluetooth_devices(false);
+        println!("bt_paired_or_connected_count={}", devs.len());
     }
 
     #[test]

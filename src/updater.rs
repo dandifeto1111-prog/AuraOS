@@ -19,6 +19,7 @@ pub struct UpdateInfo {
     pub changelog: String,
     pub is_local_dev: bool,
     pub download_url: String,
+    pub source_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -75,6 +76,7 @@ fn check_local_source_update() -> Option<UpdateInfo> {
             changelog: avail.changelog,
             is_local_dev: true,
             download_url: String::new(),
+            source_dir: Some(src_dir),
         });
     }
     None
@@ -194,6 +196,7 @@ fn check_remote_manifest_update(url: &str) -> Option<UpdateInfo> {
         changelog,
         is_local_dev: false,
         download_url: dl_url,
+        source_dir: None,
     })
 }
 
@@ -346,6 +349,29 @@ pub fn spawn_auraspotify_watcher() {
     });
 }
 
+static UPDATE_TRIGGERED_IN_PROCESS: AtomicBool = AtomicBool::new(false);
+
+pub fn pick_local_setup_candidate(src_dir: Option<&Path>, inst_dir: &Path) -> Option<PathBuf> {
+    if let Some(sd) = src_dir {
+        if let Some(parent) = sd.parent() {
+            let parent_setup = parent.join("AuraShell-Setup.exe");
+            if parent_setup.is_file() {
+                return Some(parent_setup);
+            }
+        }
+        let sd_setup = sd.join("AuraShell-Setup.exe");
+        if sd_setup.is_file() {
+            return Some(sd_setup);
+        }
+    }
+    let inst_setup = inst_dir.join("AuraShell-Setup.exe");
+    if inst_setup.is_file() {
+        Some(inst_setup)
+    } else {
+        None
+    }
+}
+
 /// Spawns a silent background update watcher (checks 8s after start, local dev every 60s, remote every 5 min)
 pub fn spawn_update_watcher(settings: ShellSettings) -> Receiver<UpdateInfo> {
     spawn_auraspotify_watcher();
@@ -353,13 +379,19 @@ pub fn spawn_update_watcher(settings: ShellSettings) -> Receiver<UpdateInfo> {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(8));
         let mut tick = 0u32;
+        let mut last_sent: Option<(String, i64)> = None;
         loop {
-            if let Some(upd) = check_local_source_update() {
-                if tx.send(upd).is_err() {
-                    break;
-                }
+            let found = if let Some(upd) = check_local_source_update() {
+                Some(upd)
             } else if tick % 5 == 0 && !settings.update_manifest_url.trim().is_empty() {
-                if let Some(upd) = check_remote_manifest_update(&settings.update_manifest_url) {
+                check_remote_manifest_update(&settings.update_manifest_url)
+            } else {
+                None
+            };
+            if let Some(upd) = found {
+                let key = (upd.version.clone(), upd.build_number);
+                if last_sent.as_ref() != Some(&key) {
+                    last_sent = Some(key);
                     if tx.send(upd).is_err() {
                         break;
                     }
@@ -372,19 +404,36 @@ pub fn spawn_update_watcher(settings: ShellSettings) -> Receiver<UpdateInfo> {
     rx
 }
 
-/// Triggers seamless zero-GUI hot-update via AuraShell-Setup.exe --silent-update (or opens GitHub release)
+/// Triggers seamless zero-GUI hot-update via AuraShell-Setup.exe --silent-update (only once per process)
 pub fn trigger_apply_update(info: &UpdateInfo) {
-    if !info.is_local_dev && !info.download_url.is_empty() {
-        crate::win32_shell::launch_target(&info.download_url, "");
+    if UPDATE_TRIGGERED_IN_PROCESS.swap(true, Ordering::SeqCst) {
         return;
     }
     let inst_dir = app_data_dir();
+    if info.is_local_dev {
+        if let Some(setup) = pick_local_setup_candidate(info.source_dir.as_deref(), &inst_dir) {
+            let mut cmd = Command::new(&setup);
+            cmd.arg("--silent-update");
+            if let Some(ref src_dir) = info.source_dir {
+                cmd.args(["--source-dir", &src_dir.to_string_lossy()]);
+            }
+            let work_dir = setup.parent().unwrap_or(&inst_dir);
+            if cmd.current_dir(work_dir).spawn().is_ok() {
+                return;
+            }
+        }
+        UPDATE_TRIGGERED_IN_PROCESS.store(false, Ordering::SeqCst);
+        return;
+    }
+
     let setup = inst_dir.join("AuraShell-Setup.exe");
-    if setup.exists() {
-        let _ = Command::new(&setup)
-            .arg("--silent-update")
-            .current_dir(&inst_dir)
-            .spawn();
+    if setup.is_file() && Command::new(&setup).arg("--silent-update").current_dir(&inst_dir).spawn().is_ok() {
+        return;
+    }
+    if !info.download_url.is_empty() {
+        crate::win32_shell::launch_target(&info.download_url, "");
+    } else {
+        UPDATE_TRIGGERED_IN_PROCESS.store(false, Ordering::SeqCst);
     }
 }
 
@@ -398,5 +447,29 @@ mod tests {
         assert!(auraspotify_needs_update("0.18.0", "v0.18.1"));
         assert!(!auraspotify_needs_update("0.18.0", "v0.18.0"));
         assert!(!auraspotify_needs_update("0.18.2", "v0.18.0"));
+    }
+
+    #[test]
+    fn pick_local_setup_candidate_prefers_source_parent_setup() {
+        let base = std::env::temp_dir().join(format!("aura_upd_pick_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("repo").join("app");
+        let inst_dir = base.join("installed");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&inst_dir).unwrap();
+
+        let inst_setup = inst_dir.join("AuraShell-Setup.exe");
+        std::fs::write(&inst_setup, b"old").unwrap();
+        assert_eq!(pick_local_setup_candidate(Some(&src_dir), &inst_dir).as_deref(), Some(inst_setup.as_path()));
+
+        let sd_setup = src_dir.join("AuraShell-Setup.exe");
+        std::fs::write(&sd_setup, b"mid").unwrap();
+        assert_eq!(pick_local_setup_candidate(Some(&src_dir), &inst_dir).as_deref(), Some(sd_setup.as_path()));
+
+        let parent_setup = base.join("repo").join("AuraShell-Setup.exe");
+        std::fs::write(&parent_setup, b"new").unwrap();
+        assert_eq!(pick_local_setup_candidate(Some(&src_dir), &inst_dir).as_deref(), Some(parent_setup.as_path()));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -15,18 +15,22 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
+    REG_VALUE_TYPE,
+};
 use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
-    GetClassNameW, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, PostMessageW, RegisterClassW, SendMessageTimeoutW, SetParent, SetWindowLongW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_MESSAGE, HWND_TOP,
-    SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WNDCLASSW, WS_CHILD, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_VISIBLE,
+    GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindow, IsWindowVisible, PostMessageW, RegisterClassW, SendMessageTimeoutW, SetParent,
+    SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_MESSAGE,
+    HWND_TOP, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WNDCLASSW, WS_CHILD,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 pub const WEB_WP_TITLE_MARKER: &str = "AURA_WEB_WP_HOST_312";
@@ -236,10 +240,11 @@ pub fn scan_wallpapers(custom: &CustomItemsStore) -> Vec<WallpaperItem> {
         });
     }
 
-    let workshop_roots = [
-        PathBuf::from(r"D:\SteamLibrary\steamapps\workshop\content\431960"),
-        PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\workshop\content\431960"),
-    ];
+    let mut workshop_roots = discover_steam_workshop_roots();
+    if workshop_roots.is_empty() {
+        workshop_roots.push(PathBuf::from(r"D:\SteamLibrary\steamapps\workshop\content\431960"));
+        workshop_roots.push(PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\workshop\content\431960"));
+    }
     for root in workshop_roots {
         let Ok(rd) = std::fs::read_dir(&root) else { continue };
         for entry in rd.flatten() {
@@ -303,6 +308,102 @@ pub fn scan_wallpapers(custom: &CustomItemsStore) -> Vec<WallpaperItem> {
     items
 }
 
+/// Extracts Steam library root paths from `steamapps/libraryfolders.vdf`.
+pub fn parse_steam_library_paths(vdf_content: &str) -> Vec<PathBuf> {
+    let mut libs = Vec::new();
+    for line in vdf_content.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("\"path\"") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if let Some(inner) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            let unescaped = inner.replace("\\\\", "\\");
+            if !unescaped.trim().is_empty() {
+                let p = PathBuf::from(unescaped);
+                if !libs.iter().any(|x| x == &p) {
+                    libs.push(p);
+                }
+            }
+        }
+    }
+    libs
+}
+
+fn read_steam_path_from_registry() -> Option<PathBuf> {
+    unsafe {
+        let sub = to_wide(r"Software\Valve\Steam");
+        let val = to_wide("SteamPath");
+        let mut hk = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut hk).is_err() {
+            return None;
+        }
+        let mut buf = [0u16; 520];
+        let mut sz = (buf.len() * 2) as u32;
+        let mut typ = REG_VALUE_TYPE(0);
+        let ok = RegQueryValueExW(
+            hk,
+            PCWSTR(val.as_ptr()),
+            None,
+            Some(&mut typ),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut sz),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hk);
+        if ok && typ == REG_SZ && sz >= 2 {
+            let n = (sz as usize / 2).min(buf.len());
+            let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
+            let s = String::from_utf16_lossy(&buf[..end]).replace('/', "\\");
+            if !s.trim().is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+        None
+    }
+}
+
+fn discover_steam_workshop_roots() -> Vec<PathBuf> {
+    let mut base_libs: Vec<PathBuf> = Vec::new();
+    let mut push_lib = |p: PathBuf| {
+        if !base_libs.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+            base_libs.push(p);
+        }
+    };
+    if let Some(steam_root) = read_steam_path_from_registry() {
+        push_lib(steam_root.clone());
+        let vdf = steam_root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(txt) = std::fs::read_to_string(&vdf) {
+            for lib in parse_steam_library_paths(&txt) {
+                push_lib(lib);
+            }
+        }
+    }
+    let default_steam = PathBuf::from(r"C:\Program Files (x86)\Steam");
+    push_lib(default_steam.clone());
+    let def_vdf = default_steam.join("steamapps").join("libraryfolders.vdf");
+    if let Ok(txt) = std::fs::read_to_string(&def_vdf) {
+        for lib in parse_steam_library_paths(&txt) {
+            push_lib(lib);
+        }
+    }
+    push_lib(PathBuf::from(r"D:\SteamLibrary"));
+    base_libs
+        .into_iter()
+        .map(|lib| lib.join("steamapps").join("workshop").join("content").join("431960"))
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+trait PathEqIgnoreCase {
+    fn eq_ignore_ascii_case(&self, other: &Self) -> bool;
+}
+impl PathEqIgnoreCase for PathBuf {
+    fn eq_ignore_ascii_case(&self, other: &Self) -> bool {
+        self.to_string_lossy().eq_ignore_ascii_case(&other.to_string_lossy())
+    }
+}
+
 fn percent_encode_file_url(path: &str) -> String {
     let slash = path.replace('\\', "/");
     let mut out = String::from("file:///");
@@ -317,27 +418,69 @@ fn percent_encode_file_url(path: &str) -> String {
     out
 }
 
-/// Find Windows desktop WorkerW layer cleanly (supports Win10/11 classic WorkerW AND Win11 24H2/26200 Progman child!)
-pub fn find_desktop_workerw() -> Option<HWND> {
+#[derive(Clone, Copy, Debug)]
+pub struct DesktopMountTarget {
+    pub parent: HWND,
+    pub insert_after: HWND,
+    pub is_raised_progman: bool,
+}
+
+/// Computes primary-monitor child coordinates `(x, y, w, h)` inside `parent`'s client space.
+/// Ensures wallpapers still align to `(0, 0)` on the primary screen even when `WorkerW` spans negative virtual coordinates.
+pub fn compute_primary_rect_in_parent(
+    parent_left: i32,
+    parent_top: i32,
+    primary_w: i32,
+    primary_h: i32,
+) -> (i32, i32, i32, i32) {
+    (-parent_left, -parent_top, primary_w.max(320), primary_h.max(200))
+}
+
+fn send_progman_spawn_workerw(progman: HWND, wp: usize, lp: isize) {
+    let mut res = 0usize;
     unsafe {
-        let progman_cls = to_wide("Progman");
-        let progman = FindWindowW(PCWSTR(progman_cls.as_ptr()), None).ok()?;
-        if progman.is_invalid() {
-            return None;
-        }
-        let mut res = 0usize;
         let _ = SendMessageTimeoutW(
             progman,
             0x052C,
-            WPARAM(0x0000_000D),
-            LPARAM(1),
+            WPARAM(wp),
+            LPARAM(lp),
             SMTO_NORMAL,
             800,
             Some(&mut res),
         );
+    }
+}
 
+fn probe_desktop_mount_target(progman: HWND) -> Option<DesktopMountTarget> {
+    unsafe {
+        let def_cls = to_wide("SHELLDLL_DefView");
+        let ww_cls = to_wide("WorkerW");
+
+        // Case A: Windows 11 24H2/25H2+ Raised Desktop — Progman directly owns SHELLDLL_DefView + child WorkerW.
+        if let Ok(def_in_progman) = FindWindowExW(progman, HWND::default(), PCWSTR(def_cls.as_ptr()), None) {
+            if !def_in_progman.is_invalid() {
+                let child_ww = FindWindowExW(progman, def_in_progman, PCWSTR(ww_cls.as_ptr()), None)
+                    .ok()
+                    .filter(|h| !h.is_invalid())
+                    .or_else(|| {
+                        FindWindowExW(progman, HWND::default(), PCWSTR(ww_cls.as_ptr()), None)
+                            .ok()
+                            .filter(|h| !h.is_invalid())
+                    });
+                if let Some(_cw) = child_ww {
+                    return Some(DesktopMountTarget {
+                        parent: progman,
+                        insert_after: def_in_progman,
+                        is_raised_progman: true,
+                    });
+                }
+            }
+        }
+
+        // Case B: Classic Win10 / Win11 23H2 — top-level WorkerW sibling behind the one hosting SHELLDLL_DefView.
         struct FindCtx {
-            workerw: HWND,
+            best_visible: HWND,
+            first_sibling: HWND,
         }
         unsafe extern "system" fn enum_cb(top: HWND, lparam: LPARAM) -> BOOL {
             let ctx = &mut *(lparam.0 as *mut FindCtx);
@@ -345,16 +488,32 @@ pub fn find_desktop_workerw() -> Option<HWND> {
             if let Ok(def) = FindWindowExW(top, HWND::default(), PCWSTR(def_cls.as_ptr()), None) {
                 if !def.is_invalid() {
                     let ww_cls = to_wide("WorkerW");
-                    if let Ok(sib) = FindWindowExW(HWND::default(), top, PCWSTR(ww_cls.as_ptr()), None) {
-                        if !sib.is_invalid() {
-                            ctx.workerw = sib;
-                            return BOOL(0);
+                    let mut cur = top;
+                    while let Ok(sib) = FindWindowExW(HWND::default(), cur, PCWSTR(ww_cls.as_ptr()), None) {
+                        if sib.is_invalid() {
+                            break;
                         }
+                        if ctx.first_sibling.is_invalid() {
+                            ctx.first_sibling = sib;
+                        }
+                        if IsWindowVisible(sib).as_bool() {
+                            let mut r = RECT::default();
+                            if GetWindowRect(sib, &mut r).is_ok()
+                                && (r.right - r.left) >= 320
+                                && (r.bottom - r.top) >= 200
+                            {
+                                ctx.best_visible = sib;
+                                return BOOL(0);
+                            }
+                        }
+                        cur = sib;
                     }
-                    if let Ok(child_ww) = FindWindowExW(top, def, PCWSTR(ww_cls.as_ptr()), None) {
-                        if !child_ww.is_invalid() {
-                            ctx.workerw = child_ww;
-                            return BOOL(0);
+                    // Also check a child WorkerW inside `top` after `def` as secondary fallback
+                    if ctx.first_sibling.is_invalid() {
+                        if let Ok(child_ww) = FindWindowExW(top, def, PCWSTR(ww_cls.as_ptr()), None) {
+                            if !child_ww.is_invalid() {
+                                ctx.first_sibling = child_ww;
+                            }
                         }
                     }
                 }
@@ -362,11 +521,91 @@ pub fn find_desktop_workerw() -> Option<HWND> {
             BOOL(1)
         }
 
-        let mut ctx = FindCtx { workerw: HWND::default() };
+        let mut ctx = FindCtx {
+            best_visible: HWND::default(),
+            first_sibling: HWND::default(),
+        };
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut FindCtx as isize));
-        if !ctx.workerw.is_invalid() {
-            Some(ctx.workerw)
+        let chosen = if !ctx.best_visible.is_invalid() {
+            ctx.best_visible
         } else {
+            ctx.first_sibling
+        };
+        if !chosen.is_invalid() {
+            Some(DesktopMountTarget {
+                parent: chosen,
+                insert_after: HWND_TOP,
+                is_raised_progman: false,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Find Windows desktop mount layer cleanly (supports Win10/11 classic WorkerW AND Win11 24H2/25H2 Raised Progman).
+pub fn find_desktop_mount_target() -> Option<DesktopMountTarget> {
+    unsafe {
+        let progman_cls = to_wide("Progman");
+        let progman = FindWindowW(PCWSTR(progman_cls.as_ptr()), None).ok()?;
+        if progman.is_invalid() {
+            return None;
+        }
+        send_progman_spawn_workerw(progman, 0x0000_000D, 1);
+        if let Some(target) = probe_desktop_mount_target(progman) {
+            return Some(target);
+        }
+        send_progman_spawn_workerw(progman, 0, 0);
+        probe_desktop_mount_target(progman)
+    }
+}
+
+/// Find Windows desktop WorkerW/Progman parent handle (convenience wrapper).
+pub fn find_desktop_workerw() -> Option<HWND> {
+    find_desktop_mount_target().map(|t| t.parent)
+}
+
+/// Safely attaches a wallpaper window onto the desktop layer (`WS_POPUP -> WS_CHILD` + virtual-origin compensation).
+/// Note: call AFTER creating DXGI/DComp swapchain while `hwnd` is still top-level so DComp target creation succeeds.
+pub fn attach_wallpaper_window_to_desktop(hwnd: HWND, sw: i32, sh: i32) -> Option<DesktopMountTarget> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    unsafe {
+        if let Some(target) = find_desktop_mount_target() {
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            let new_style = (style & !(WS_POPUP.0 as i32)) | (WS_CHILD.0 as i32);
+            if new_style != style {
+                SetWindowLongW(hwnd, GWL_STYLE, new_style);
+            }
+            let _ = SetParent(hwnd, target.parent);
+            let mut pr = RECT::default();
+            let (px, py) = if GetWindowRect(target.parent, &mut pr).is_ok() {
+                (pr.left, pr.top)
+            } else {
+                (0, 0)
+            };
+            let (cx, cy, cw, ch) = compute_primary_rect_in_parent(px, py, sw, sh);
+            let _ = SetWindowPos(
+                hwnd,
+                target.insert_after,
+                cx,
+                cy,
+                cw,
+                ch,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            Some(target)
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                sw.max(320),
+                sh.max(200),
+                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
             None
         }
     }
@@ -548,21 +787,86 @@ impl WallpaperEngine {
                 None,
             )?;
 
-            if let Some(workerw) = find_desktop_workerw() {
-                let _ = SetParent(host, workerw);
-                let _ = SetWindowPos(host, HWND_TOP, 0, 0, self.screen_w, self.screen_h, SWP_NOACTIVATE);
-                self.workerw_hwnd = workerw;
+            // Create Direct2D surface FIRST while top-level, then parent into WorkerW/Progman!
+            let surf = WindowSurface::new(gpu, host, 2, 2)?;
+            if let Some(target) = attach_wallpaper_window_to_desktop(host, self.screen_w, self.screen_h) {
+                self.workerw_hwnd = target.parent;
                 self.mounted_on_workerw = true;
             } else {
-                let _ = SetWindowPos(host, HWND_BOTTOM, 0, 0, self.screen_w, self.screen_h, SWP_NOACTIVATE);
                 self.mounted_on_workerw = false;
             }
-
-            // Start lazily trimmed at 2x2 (~16 KB!) — expands only when Preset/Image actually paints!
-            let surf = WindowSurface::new(gpu, host, 2, 2)?;
             self.hwnd_host = host;
             self.surf_host = Some(surf);
             Ok(())
+        }
+    }
+
+    pub fn ensure_host_mounted(&mut self) {
+        if self.hwnd_host.is_invalid() {
+            return;
+        }
+        let parent_ok = self.mounted_on_workerw
+            && !self.workerw_hwnd.is_invalid()
+            && unsafe { IsWindow(self.workerw_hwnd).as_bool() };
+        if !parent_ok {
+            if let Some(target) =
+                attach_wallpaper_window_to_desktop(self.hwnd_host, self.screen_w, self.screen_h)
+            {
+                self.workerw_hwnd = target.parent;
+                self.mounted_on_workerw = true;
+            } else {
+                self.workerw_hwnd = HWND::default();
+                self.mounted_on_workerw = false;
+            }
+        }
+    }
+
+    pub fn on_display_change(&mut self, gpu: &mut GpuEngine, sw: i32, sh: i32) {
+        self.screen_w = sw.max(320);
+        self.screen_h = sh.max(200);
+        self.mounted_on_workerw = false;
+        self.ensure_host_mounted();
+        if let Some(hw) = self.web_hwnd {
+            if unsafe { IsWindow(hw).as_bool() } {
+                let _ = attach_wallpaper_window_to_desktop(hw, self.screen_w, self.screen_h);
+            }
+        }
+        if matches!(self.active_kind, WallpaperKind::Preset | WallpaperKind::Image)
+            && self.gpu_worker_kind == GpuWorkerKind::None
+        {
+            if let Some(surf) = &mut self.surf_host {
+                surf.ensure_size(gpu, self.screen_w as u32, self.screen_h as u32);
+            }
+            self.show_host_window();
+            self.dirty_static = true;
+            self.render_preset_or_image(gpu);
+        }
+    }
+
+    pub fn check_worker_health(&mut self, gpu: &mut GpuEngine) {
+        if self.video_html_fallback_active {
+            return;
+        }
+        if let Some(child) = &mut self.video_child {
+            if let Ok(Some(_)) = child.try_wait() {
+                self.video_child = None;
+                if self.gpu_worker_kind != GpuWorkerKind::None {
+                    self.gpu_worker_kind = GpuWorkerKind::None;
+                    self.ensure_host_mounted();
+                    if let Some(surf) = &mut self.surf_host {
+                        surf.ensure_size(gpu, self.screen_w as u32, self.screen_h as u32);
+                    }
+                    self.show_host_window();
+                    self.dirty_static = true;
+                    self.render_preset_or_image(gpu);
+                } else if self.active_kind == WallpaperKind::Video
+                    && !self.active_path.is_empty()
+                    && !self.video_html_fallback_active
+                {
+                    let p = self.active_path.clone();
+                    self.start_video_html_fallback(&p);
+                }
+            }
         }
     }
 
@@ -645,7 +949,8 @@ impl WallpaperEngine {
         }
     }
 
-    fn show_host_window(&self) {
+    fn show_host_window(&mut self) {
+        self.ensure_host_mounted();
         unsafe {
             if !self.hwnd_host.is_invalid() {
                 let _ = ShowWindow(self.hwnd_host, SW_SHOWNOACTIVATE);
@@ -895,18 +1200,8 @@ impl WallpaperEngine {
                         | (WS_EX_NOACTIVATE.0 as i32),
                 );
 
-                // Reparent DIRECTLY into desktop WorkerW behind desktop icons (NOT inside WS_EX_NOREDIRECTIONBITMAP!)
                 if !self.workerw_hwnd.is_invalid() {
-                    let _ = SetParent(wf.found, self.workerw_hwnd);
-                    let _ = SetWindowPos(
-                        wf.found,
-                        HWND_TOP,
-                        0,
-                        0,
-                        self.screen_w,
-                        self.screen_h,
-                        SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-                    );
+                    let _ = attach_wallpaper_window_to_desktop(wf.found, self.screen_w, self.screen_h);
                 } else {
                     let _ = SetWindowPos(
                         wf.found,
@@ -942,8 +1237,7 @@ impl WallpaperEngine {
                         let chrome_mask: i32 = 0x00CF_0000u32 as i32 | (WS_POPUP.0 as i32);
                         SetWindowLongW(hw, GWL_STYLE, (style & !chrome_mask) | (WS_CHILD.0 as i32) | (WS_VISIBLE.0 as i32));
                         if !self.workerw_hwnd.is_invalid() {
-                            let _ = SetParent(hw, self.workerw_hwnd);
-                            let _ = SetWindowPos(hw, HWND_TOP, 0, 0, self.screen_w, self.screen_h, SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                            let _ = attach_wallpaper_window_to_desktop(hw, self.screen_w, self.screen_h);
                         }
                     }
                 }
@@ -1004,23 +1298,7 @@ impl WallpaperEngine {
                     self.video_paused_synced = self.paused;
                 }
             }
-            if let Some(child) = &mut self.video_child {
-                if let Ok(Some(_)) = child.try_wait() {
-                    self.video_child = None;
-                    if self.gpu_worker_kind != GpuWorkerKind::None {
-                        // Graceful fallback to CPU host if isolated GPU worker ever exited unexpectedly
-                        self.gpu_worker_kind = GpuWorkerKind::None;
-                        if let Some(surf) = &mut self.surf_host {
-                            surf.ensure_size(gpu, self.screen_w as u32, self.screen_h as u32);
-                        }
-                        self.show_host_window();
-                        self.dirty_static = true;
-                    } else if !self.active_path.is_empty() && !self.video_html_fallback_active {
-                        let p = self.active_path.clone();
-                        self.start_video_html_fallback(&p);
-                    }
-                }
-            }
+            self.check_worker_health(gpu);
             return;
         }
         if self.paused || self.active_kind == WallpaperKind::External {
@@ -1122,11 +1400,11 @@ pub fn draw_wallpaper_preview_in_rect(ctx: &mut DrawCtx<'_>, preset: &str, r: Re
 pub fn draw_wallpaper_frame(ctx: &mut DrawCtx<'_>, kind: WallpaperKind, key_or_path: &str, w: f32, h: f32, t: f32) {
     let full = Rect::new(0.0, 0.0, w, h);
     if kind == WallpaperKind::Image {
-        ctx.fill_rrect(full, 0.0, theme::CANVAS);
         // Load full-resolution image directly from WIC with aspect-fill center-crop (ZERO stretching!)
         if let Some(wic_src) = ctx.gpu.load_wic_image_file(key_or_path) {
             unsafe {
                 if let Ok(bmp) = ctx.rt.CreateBitmapFromWicBitmap(&wic_src, None) {
+                    ctx.fill_rrect(full, 0.0, theme::CANVAS);
                     let sz = bmp.GetSize();
                     let bw = sz.width.max(1.0);
                     let bh = sz.height.max(1.0);
@@ -1158,10 +1436,11 @@ pub fn draw_wallpaper_frame(ctx: &mut DrawCtx<'_>, kind: WallpaperKind, key_or_p
                         windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         Some(&src),
                     );
+                    return;
                 }
             }
         }
-        return;
+        // Missing or unreadable image on another PC: gracefully fall through to Obsidian Flow instead of black screen!
     }
 
     if crate::gradient_waves::draw_waves_ex(ctx, key_or_path, full, t, true) {
@@ -1252,5 +1531,50 @@ pub fn draw_wallpaper_frame(ctx: &mut DrawCtx<'_>, kind: WallpaperKind, key_or_p
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primary_rect_in_parent_compensates_negative_virtual_desktop_origins() {
+        // Single monitor: WorkerW starts at (0, 0)
+        assert_eq!(compute_primary_rect_in_parent(0, 0, 1920, 1080), (0, 0, 1920, 1080));
+        // Secondary monitor on left (-1920, 0): primary sits at x = +1920 inside WorkerW
+        assert_eq!(compute_primary_rect_in_parent(-1920, 0, 1920, 1080), (1920, 0, 1920, 1080));
+        // Secondary monitor above (0, -1080): primary sits at y = +1080 inside WorkerW
+        assert_eq!(compute_primary_rect_in_parent(-1280, -1080, 2560, 1440), (1280, 1080, 2560, 1440));
+    }
+
+    #[test]
+    fn steam_libraryfolders_vdf_parser_extracts_unescaped_unique_paths() {
+        let sample = r#"
+        "libraryfolders"
+        {
+            "0"
+            {
+                "path"      "C:\\Program Files (x86)\\Steam"
+                "label"     ""
+            }
+            "1"
+            {
+                "path"      "E:\\Games\\SteamLibrary"
+            }
+            "2"
+            {
+                "path"      "E:\\Games\\SteamLibrary"
+            }
+        }
+        "#;
+        let paths = parse_steam_library_paths(sample);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from(r"C:\Program Files (x86)\Steam"),
+                PathBuf::from(r"E:\Games\SteamLibrary"),
+            ]
+        );
     }
 }

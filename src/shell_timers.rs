@@ -108,12 +108,16 @@ impl ShellRuntime {
             || self.state.mode_wheel_sector_springs.iter().any(|s| s.is_moving())
             || self.state.cc_anim.is_moving()
             || self.state.power_anim.is_moving()
+            || self.state.radio_popover_anim.is_moving()
+            || self.state.radio_popover_tab_x.is_moving()
+            || (self.state.radio_popover_open && (self.state.cc_wifi_scanning || self.state.bt_scanning))
             || self.state.calendar_anim.is_moving()
             || self.state.clipboard_anim.is_moving()
             || self.state.notify_panel_anim.is_moving()
             || notify_animating
             || self.state.osd_until.is_some()
             || self.state.launchpad_anim.is_moving()
+            || (self.state.launchpad_open && self.state.launchpad_cat_pill_x.is_moving())
             || self.state.switcher_anim.is_moving()
             || self.state.switcher_pill_x.is_moving()
             || self.state.dock_reveal.is_moving()
@@ -160,6 +164,9 @@ impl ShellRuntime {
         if let Some(cat) = self.startup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.startup_rx = None;
             self.state.all_apps = cat.all_apps;
+            if self.state.custom_items.seed_default_dock_pins(&self.state.all_apps) {
+                save_custom_items(&self.state.custom_items);
+            }
             self.state.dev_ai_apps = cat.dev_ai_apps;
             self.state.games = cat.games;
             self.state.wallpapers = cat.wallpapers;
@@ -170,6 +177,13 @@ impl ShellRuntime {
             self.redraw_dock();
             self.redraw_all_widgets();
             let mut warm_icons: Vec<String> = self.state.open_windows.iter().map(|w| w.exe_path.clone()).collect();
+            for pin in &self.state.custom_items.pinned_dock_apps {
+                if !pin.icon_path.trim().is_empty() {
+                    warm_icons.push(pin.icon_path.clone());
+                } else if !pin.target.trim().is_empty() {
+                    warm_icons.push(pin.target.clone());
+                }
+            }
             if let Some(p) = &self.state.aurabeats_icon_path { warm_icons.push(p.clone()); }
             if let Some(p) = &self.state.artcraft_icon_path { warm_icons.push(p.clone()); }
             self.gpu.prewarm_icons(warm_icons);
@@ -233,8 +247,15 @@ impl ShellRuntime {
                     }
                 }
                 TelemetryUpdate::Network(r) => {
+                    let came_online = !self.state.radios.has_internet && r.has_internet;
                     self.state.net_status = r.net_label.clone();
                     self.state.radios = r;
+                    if came_online
+                        && (!self.state.weather.loaded || self.state.weather.city.trim().is_empty())
+                        && self.weather_rx.is_none()
+                    {
+                        self.spawn_weather_refresh();
+                    }
                     tb_dirty = true;
                     cc_dirty = true;
                 }
@@ -244,8 +265,14 @@ impl ShellRuntime {
                     app_sessions,
                     tray_apps,
                 } => {
-                    self.state.output_devices = output_devices;
-                    self.state.mic_devices = mic_devices;
+                    let guarded = self
+                        .state
+                        .audio_switch_guard_until
+                        .is_some_and(|until| Instant::now() < until);
+                    if !guarded {
+                        self.state.output_devices = output_devices;
+                        self.state.mic_devices = mic_devices;
+                    }
                     self.state.app_sessions = app_sessions;
                     self.state.tray_apps = tray_apps;
                     cc_dirty = true;
@@ -272,6 +299,13 @@ impl ShellRuntime {
             self.state.radios = r;
             tb_dirty = true;
             cc_dirty = true;
+            if self.state.bloom_notch_open {
+                self.redraw_bloom_notch();
+            }
+            if self.state.radio_popover_open {
+                self.sync_radio_popover_size();
+                self.redraw_radio_popover();
+            }
         }
 
         while let Ok(res) = self.net_bg_rx.try_recv() {
@@ -281,7 +315,28 @@ impl ShellRuntime {
                     self.state.cc_vpn_profiles = vpns;
                     self.state.cc_net_details = details;
                     self.state.cc_wifi_scanning = false;
+                    tb_dirty = true;
                     cc_dirty = true;
+                    if self.state.bloom_notch_open {
+                        self.redraw_bloom_notch();
+                    }
+                    if self.state.radio_popover_open {
+                        self.sync_radio_popover_size();
+                        self.redraw_radio_popover();
+                    }
+                }
+                NetBgResult::BluetoothDevices(devs) => {
+                    self.state.bt_devices = devs;
+                    self.state.bt_scanning = false;
+                    tb_dirty = true;
+                    cc_dirty = true;
+                    if self.state.bloom_notch_open {
+                        self.redraw_bloom_notch();
+                    }
+                    if self.state.radio_popover_open {
+                        self.sync_radio_popover_size();
+                        self.redraw_radio_popover();
+                    }
                 }
                 NetBgResult::RadioAndToast { radios, toast } => {
                     self.state.net_status = radios.net_label.clone();
@@ -291,10 +346,21 @@ impl ShellRuntime {
                     }
                     tb_dirty = true;
                     cc_dirty = true;
+                    if self.state.bloom_notch_open {
+                        self.redraw_bloom_notch();
+                    }
+                    if self.state.radio_popover_open {
+                        self.sync_radio_popover_size();
+                        self.redraw_radio_popover();
+                    }
                 }
                 NetBgResult::ToastOnly(msg, ok) => {
                     self.state.cc_status_toast = Some((msg, ok, Instant::now()));
                     cc_dirty = true;
+                    if self.state.radio_popover_open {
+                        self.sync_radio_popover_size();
+                        self.redraw_radio_popover();
+                    }
                 }
             }
         }
@@ -451,8 +517,21 @@ impl ShellRuntime {
                     self.open_share_window();
                     return;
                 }
+                crate::FilePickKind::CustomDockApp => {
+                    self.execute(ui_state::Action::PinDockApp {
+                        name,
+                        target: path.clone(),
+                        icon_path: path,
+                    });
+                    return;
+                }
             }
-        } else if matches!(kind, crate::FilePickKind::AuraShareSend | crate::FilePickKind::AuraShareDraft) {
+        } else if matches!(
+            kind,
+            crate::FilePickKind::AuraShareSend
+                | crate::FilePickKind::AuraShareDraft
+                | crate::FilePickKind::CustomDockApp
+        ) {
             self.share_send_target_peer = None;
             return;
         }
@@ -495,7 +574,7 @@ impl ShellRuntime {
         ov_dirty
     }
 
-    fn step_popovers_anim(&mut self, _dt_sec: f32, dt_ms: f32) {
+    fn step_popovers_anim(&mut self, dt_sec: f32, dt_ms: f32) {
         if self.state.cc_anim.is_moving() {
             let moving = self.state.cc_anim.step(dt_ms);
             if !moving && !self.state.cc_open && self.state.cc_anim.value <= 0.02 {
@@ -514,6 +593,19 @@ impl ShellRuntime {
             } else {
                 self.redraw_power();
             }
+        }
+        let rp_scan_pulse = self.state.radio_popover_open && (self.state.cc_wifi_scanning || self.state.bt_scanning);
+        if rp_scan_pulse {
+            self.state.radio_popover_spin_phase = (self.state.radio_popover_spin_phase + dt_sec * 1.4) % 1.0;
+        }
+        let rp_moved = self.state.radio_popover_anim.step(dt_sec) | self.state.radio_popover_tab_x.step(dt_sec);
+        if !self.state.radio_popover_open && !self.state.radio_popover_anim.is_moving() && self.state.radio_popover_anim.value <= 0.02 {
+            if unsafe { IsWindowVisible(self.hwnd_radio_popover).as_bool() } {
+                unsafe { let _ = ShowWindow(self.hwnd_radio_popover, SW_HIDE); }
+                self.surf_radio_popover.trim_hidden(&self.gpu);
+            }
+        } else if rp_moved || rp_scan_pulse {
+            self.redraw_radio_popover();
         }
         if self.state.calendar_anim.is_moving() {
             let moving = self.state.calendar_anim.step(dt_ms);
@@ -638,6 +730,9 @@ impl ShellRuntime {
             }
         }
         if self.state.launchpad_open {
+            if self.state.launchpad_cat_pill_x.is_moving() && self.state.launchpad_cat_pill_x.step(dt_sec) {
+                lp_dirty = true;
+            }
             let sdiff = self.state.launchpad_scroll_target - self.state.launchpad_scroll;
             if sdiff.abs() > 0.35 {
                 let k = 1.0 - (-18.0 * dt_sec).exp();
@@ -907,6 +1002,7 @@ impl ShellRuntime {
             || self.state.mode_wheel_open
             || self.state.cc_open
             || self.state.power_open
+            || self.state.radio_popover_open
             || self.state.calendar_open
             || self.state.clipboard_open
             || self.state.share_win_open
@@ -1125,10 +1221,18 @@ impl ShellRuntime {
             if !in_boot_guard && self.fast_tick_count % 4 == 0 && self.state.settings.hide_windows_taskbar {
                 win32_shell::enforce_taskbar_suppressed();
             }
+            let was_covered = self.desktop_covered;
             let covered = !any_overlay && win32_shell::is_any_maximized_window_visible();
             self.desktop_covered = covered;
             if self.state.settings.wallpaper_auto_pause {
                 self.wallpaper.set_paused(covered || is_fs);
+            }
+            if was_covered && !covered && self.state.settings.show_desktop_widgets {
+                let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+                self.last_clock_widget_min = (st.wHour as u32) * 60 + (st.wMinute as u32);
+                self.redraw_widget(WidgetKind::Clock);
+                self.redraw_widget(WidgetKind::Weather);
+                self.redraw_widget(WidgetKind::Monitor);
             }
         }
 
@@ -1338,6 +1442,12 @@ impl ShellRuntime {
             match ev.kind {
                 ShellWinEventKind::Foreground => {
                     let _ = self.refresh_active_user_hwnd();
+                    if self.state.settings.show_desktop_widgets && !self.desktop_covered {
+                        self.ensure_widgets_above_desktop();
+                    }
+                }
+                ShellWinEventKind::DesktopForeground => {
+                    self.ensure_widgets_above_desktop();
                 }
                 ShellWinEventKind::MinimizeStart => {
                     windows_changed = true;
@@ -1409,6 +1519,9 @@ impl ShellRuntime {
         }
         if windows_changed {
             self.state.open_windows = win32_shell::get_open_user_windows();
+            if self.state.settings.hide_windows_taskbar {
+                win32_shell::sweep_stranded_minimized_windows();
+            }
         }
     }
 
@@ -1416,9 +1529,11 @@ impl ShellRuntime {
         let mut weather_changed = false;
         if let Some(rx) = &self.weather_rx {
             if let Ok(w) = rx.try_recv() {
-                self.state.weather = w;
+                if w.loaded || !w.city.trim().is_empty() || !self.state.weather.loaded {
+                    self.state.weather = w;
+                    weather_changed = true;
+                }
                 self.weather_rx = None;
-                weather_changed = true;
                 self.redraw_widget(WidgetKind::Clock);
                 self.redraw_widget(WidgetKind::Weather);
             }
@@ -1435,6 +1550,7 @@ impl ShellRuntime {
             || self.state.mode_wheel_open
             || self.state.cc_open
             || self.state.power_open
+            || self.state.radio_popover_open
             || self.state.calendar_open
             || self.state.clipboard_open
             || self.state.share_win_open
@@ -1458,13 +1574,17 @@ impl ShellRuntime {
         self.slow_tick_count = self.slow_tick_count.wrapping_add(1);
         if self.slow_tick_count == 6 || (!any_overlay_open && self.slow_tick_count % trim_mod == 0) {
             self.gpu.trim_gpu();
+            if self.slow_tick_count > 6 {
+                self.gpu.purge_heavy_image_cache();
+            }
             self.win_events.prune_stale_snapshots();
             win32_shell::trim_own_working_set();
         }
-        if self.slow_tick_count % 15 == 1 {
+        if self.slow_tick_count % 10 == 1 {
             self.state.battery_status = win32_shell::get_battery_status();
             self.state.uptime_label = win32_shell::get_uptime_short();
         }
+        self.wallpaper.check_worker_health(&mut self.gpu);
 
         if !self.hidden_for_fullscreen {
             self.poll_clipboard_history();
@@ -1508,7 +1628,13 @@ impl ShellRuntime {
             self.sync_bloom_notch_bounds(true);
         }
 
-        if self.slow_tick_count > 0 && self.slow_tick_count % 900 == 0 && self.weather_rx.is_none() {
+        let needs_weather_retry = (!self.state.weather.loaded || self.state.weather.city.trim().is_empty())
+            && self.state.radios.has_internet
+            && self.slow_tick_count > 0
+            && self.slow_tick_count % 20 == 5;
+        if (needs_weather_retry || (self.slow_tick_count > 0 && self.slow_tick_count % 900 == 0))
+            && self.weather_rx.is_none()
+        {
             self.spawn_weather_refresh();
         }
 
@@ -1572,6 +1698,7 @@ impl ShellRuntime {
                 bloom_mode: self.state.settings.is_bloom_mode(),
                 bloom_agent_active: self.state.bloom_agents.active.is_some(),
                 bloom_banner_cnt: self.state.active_banners.len(),
+                battery_status: self.state.battery_status,
             };
             if sig != self.last_topbar_sig || weather_changed {
                 self.last_topbar_sig = sig;
@@ -1600,7 +1727,9 @@ impl ShellRuntime {
             self.redraw_overview();
         }
         if self.state.settings.show_desktop_widgets && !self.desktop_covered {
-            if min_changed || weather_changed {
+            let widget_min_changed = cur_min != self.last_clock_widget_min;
+            if widget_min_changed || weather_changed {
+                self.last_clock_widget_min = cur_min;
                 self.redraw_widget(WidgetKind::Clock);
             }
             if weather_changed {
@@ -1618,11 +1747,9 @@ impl ShellRuntime {
             if self.state.ytm_media.is_playing && self.state.ytm_media.has_timeline {
                 self.redraw_widget(WidgetKind::YtmAlbum);
             }
-            if self.state.active_user_hwnd != self.last_fg_hwnd_seen {
+            if self.state.active_user_hwnd != self.last_fg_hwnd_seen && self.dragging_widget.is_none() {
                 self.last_fg_hwnd_seen = self.state.active_user_hwnd;
-                for w in &self.widget_wins {
-                    win32_shell::send_to_desktop_bottom(w.hwnd);
-                }
+                self.ensure_widgets_above_desktop();
             }
         }
     }

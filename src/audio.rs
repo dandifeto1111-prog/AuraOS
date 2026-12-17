@@ -23,11 +23,13 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     pid: 14,
 };
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eMultimedia, eRender, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, IMMEndpoint,
+    ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
@@ -44,6 +46,21 @@ unsafe trait IPolicyConfig: IUnknown {
     fn get_mix_format(&self, a: PCWSTR, b: *mut std::ffi::c_void) -> HRESULT;
     fn get_device_format(&self, a: PCWSTR, b: i32, c: *mut std::ffi::c_void) -> HRESULT;
     fn reset_device_format(&self, a: PCWSTR) -> HRESULT;
+    fn set_device_format(&self, a: PCWSTR, b: *mut std::ffi::c_void, c: *mut std::ffi::c_void) -> HRESULT;
+    fn get_processing_period(&self, a: PCWSTR, b: i32, c: *mut i64, d: *mut i64) -> HRESULT;
+    fn set_processing_period(&self, a: PCWSTR, b: *mut i64) -> HRESULT;
+    fn get_share_mode(&self, a: PCWSTR, b: *mut std::ffi::c_void) -> HRESULT;
+    fn set_share_mode(&self, a: PCWSTR, b: *mut std::ffi::c_void) -> HRESULT;
+    fn get_property_value(&self, a: PCWSTR, b: *const std::ffi::c_void, c: *mut std::ffi::c_void) -> HRESULT;
+    fn set_property_value(&self, a: PCWSTR, b: *const std::ffi::c_void, c: *mut std::ffi::c_void) -> HRESULT;
+    fn set_default_endpoint(&self, wsz_device_id: PCWSTR, role: u32) -> HRESULT;
+    fn set_endpoint_visibility(&self, a: PCWSTR, b: i32) -> HRESULT;
+}
+
+#[windows::core::interface("568B9108-44BF-40B4-9006-86AFE5B5A620")]
+unsafe trait IPolicyConfigVista: IUnknown {
+    fn get_mix_format(&self, a: PCWSTR, b: *mut std::ffi::c_void) -> HRESULT;
+    fn get_device_format(&self, a: PCWSTR, b: i32, c: *mut std::ffi::c_void) -> HRESULT;
     fn set_device_format(&self, a: PCWSTR, b: *mut std::ffi::c_void, c: *mut std::ffi::c_void) -> HRESULT;
     fn get_processing_period(&self, a: PCWSTR, b: i32, c: *mut i64, d: *mut i64) -> HRESULT;
     fn set_processing_period(&self, a: PCWSTR, b: *mut i64) -> HRESULT;
@@ -659,6 +676,16 @@ pub fn toggle_master_mute() -> bool {
 
 // ==================== OUTPUT & MICROPHONE DEVICE SWITCHING ====================
 
+fn query_default_endpoint_id(en: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Option<String> {
+    unsafe {
+        let dev = en.GetDefaultAudioEndpoint(flow, role).ok()?;
+        let p = dev.GetId().ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+}
+
 pub fn get_audio_devices(capture: bool) -> Vec<AudioDevice> {
     ensure_com();
     let mut list = Vec::new();
@@ -667,15 +694,8 @@ pub fn get_audio_devices(capture: bool) -> Vec<AudioDevice> {
             return list;
         };
         let flow = if capture { eCapture } else { eRender };
-        let def_id = en
-            .GetDefaultAudioEndpoint(flow, eMultimedia)
-            .ok()
-            .and_then(|d| d.GetId().ok())
-            .and_then(|p| {
-                let s = p.to_string().ok();
-                windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
-                s
-            })
+        let def_id = query_default_endpoint_id(&en, flow, eConsole)
+            .or_else(|| query_default_endpoint_id(&en, flow, eMultimedia))
             .unwrap_or_default();
 
         let Ok(col) = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { return list };
@@ -685,7 +705,7 @@ pub fn get_audio_devices(capture: bool) -> Vec<AudioDevice> {
             let id = match dev.GetId() {
                 Ok(p) => {
                     let s = p.to_string().unwrap_or_default();
-                    windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+                    CoTaskMemFree(Some(p.0 as *const _));
                     s
                 }
                 Err(_) => continue,
@@ -716,17 +736,141 @@ pub fn get_audio_devices(capture: bool) -> Vec<AudioDevice> {
     list
 }
 
-pub fn set_default_audio_device(device_id: &str) -> bool {
-    ensure_com();
+fn format_audio_output_signal(seq_ms: u64, device_id: &str) -> String {
+    format!("{seq_ms}\n{device_id}\n")
+}
+
+#[cfg(test)]
+fn parse_audio_output_signal(raw: &str) -> Option<(u64, String)> {
+    let mut lines = raw.lines();
+    let seq = lines.next()?.trim().parse::<u64>().ok()?;
+    let id = lines.next().unwrap_or("").trim().to_string();
+    Some((seq, id))
+}
+
+fn write_audio_output_signal_to(dir: &Path, seq_ms: u64, device_id: &str) -> bool {
+    let _ = std::fs::create_dir_all(dir);
+    let dst = dir.join("audio_output_changed.txt");
+    let tmp = dir.join(format!("audio_output_changed.tmp.{}", std::process::id()));
+    let body = format_audio_output_signal(seq_ms, device_id);
+    if std::fs::write(&tmp, body.as_bytes()).is_ok() {
+        if std::fs::rename(&tmp, &dst).is_ok() {
+            return true;
+        }
+        let _ = std::fs::remove_file(&dst);
+        if std::fs::rename(&tmp, &dst).is_ok() {
+            return true;
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(&dst, body.as_bytes()).is_ok()
+}
+
+fn notify_audio_output_changed(device_id: &str) {
+    let dir = aura_ipc_dir();
+    let seq = now_unix_ms().max(1);
+    let _ = write_audio_output_signal_to(&dir, seq, device_id);
+}
+
+unsafe fn apply_default_endpoint_com(device_id: &str) -> bool {
+    let w = to_wide(device_id);
+    let mut console_ok = false;
+    let mut media_ok = false;
+
+    if let Ok(policy) = CoCreateInstance::<_, IPolicyConfig>(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) {
+        console_ok = policy.set_default_endpoint(PCWSTR(w.as_ptr()), eConsole.0 as u32).is_ok();
+        media_ok = policy.set_default_endpoint(PCWSTR(w.as_ptr()), eMultimedia.0 as u32).is_ok();
+        let _ = policy.set_default_endpoint(PCWSTR(w.as_ptr()), eCommunications.0 as u32);
+    }
+
+    if !console_ok || !media_ok {
+        if let Ok(vista) = CoCreateInstance::<_, IPolicyConfigVista>(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) {
+            if !console_ok {
+                console_ok = vista.set_default_endpoint(PCWSTR(w.as_ptr()), eConsole.0 as u32).is_ok();
+            }
+            if !media_ok {
+                media_ok = vista.set_default_endpoint(PCWSTR(w.as_ptr()), eMultimedia.0 as u32).is_ok();
+            }
+            let _ = vista.set_default_endpoint(PCWSTR(w.as_ptr()), eCommunications.0 as u32);
+        }
+    }
+
+    console_ok && media_ok || console_ok || media_ok
+}
+
+fn run_on_mta_or_inline<F, T>(f: F) -> Option<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
     unsafe {
-        let Ok(policy) = CoCreateInstance::<_, IPolicyConfig>(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) else {
-            return false;
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
+            return Some(f());
+        }
+    }
+    std::thread::spawn(move || unsafe {
+        let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let out = f();
+        if co_ok {
+            CoUninitialize();
+        }
+        out
+    })
+    .join()
+    .ok()
+}
+
+pub fn set_default_audio_device(device_id: &str) -> bool {
+    if device_id.trim().is_empty() {
+        return false;
+    }
+    let id_owned = device_id.to_string();
+    let res = run_on_mta_or_inline(move || unsafe {
+        if !apply_default_endpoint_com(&id_owned) {
+            return (false, false);
+        }
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return (true, true);
         };
-        let w = to_wide(device_id);
-        let r0 = policy.set_default_endpoint(PCWSTR(w.as_ptr()), eConsole.0 as u32);
-        let r1 = policy.set_default_endpoint(PCWSTR(w.as_ptr()), eMultimedia.0 as u32);
-        let r2 = policy.set_default_endpoint(PCWSTR(w.as_ptr()), 2); // eCommunications
-        r0.is_ok() || r1.is_ok() || r2.is_ok()
+        let w = to_wide(&id_owned);
+        let flow = en
+            .GetDevice(PCWSTR(w.as_ptr()))
+            .ok()
+            .and_then(|d| d.cast::<IMMEndpoint>().ok())
+            .and_then(|ep| ep.GetDataFlow().ok())
+            .unwrap_or(eRender);
+
+        let mut verified = false;
+        for attempt in 0..4 {
+            let c_id = query_default_endpoint_id(&en, flow, eConsole).unwrap_or_default();
+            let m_id = query_default_endpoint_id(&en, flow, eMultimedia).unwrap_or_default();
+            if c_id.eq_ignore_ascii_case(&id_owned) && m_id.eq_ignore_ascii_case(&id_owned) {
+                verified = true;
+                break;
+            }
+            if attempt == 1 {
+                let _ = apply_default_endpoint_com(&id_owned);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        if !verified {
+            let c_ok = query_default_endpoint_id(&en, flow, eConsole)
+                .is_some_and(|s| s.eq_ignore_ascii_case(&id_owned));
+            let m_ok = query_default_endpoint_id(&en, flow, eMultimedia)
+                .is_some_and(|s| s.eq_ignore_ascii_case(&id_owned));
+            verified = c_ok || m_ok;
+        }
+        (verified, flow == eRender)
+    });
+
+    match res {
+        Some((ok, is_render)) => {
+            if ok && is_render {
+                notify_audio_output_changed(device_id);
+            }
+            ok
+        }
+        None => false,
     }
 }
 
@@ -962,6 +1106,56 @@ fn mutate_app_sessions<F: Fn(&ISimpleAudioVolume)>(pids: &[u32], f: F) {
                     f(&vol);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_output_ipc_signal_writes_timestamp_and_device_id() {
+        let tmp_dir = std::env::temp_dir().join(format!("aura_audio_sig_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let dev_id = "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}";
+        assert!(write_audio_output_signal_to(&tmp_dir, 1_797_400_000_123, dev_id));
+        let raw = std::fs::read_to_string(tmp_dir.join("audio_output_changed.txt")).expect("read signal");
+        let parsed = parse_audio_output_signal(&raw).expect("parse signal");
+        assert_eq!(parsed.0, 1_797_400_000_123);
+        assert_eq!(parsed.1, dev_id);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn set_default_audio_device_reapplies_current_default_both_roles() {
+        let devices = get_audio_devices(false);
+        let Some(cur) = devices.into_iter().find(|d| d.is_default) else {
+            return; // No active render endpoint on headless CI
+        };
+        assert!(
+            set_default_audio_device(&cur.id),
+            "set_default_audio_device failed for {}",
+            cur.full_name
+        );
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let en = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .expect("IMMDeviceEnumerator");
+            let c_id = query_default_endpoint_id(&en, eRender, eConsole).unwrap_or_default();
+            let m_id = query_default_endpoint_id(&en, eRender, eMultimedia).unwrap_or_default();
+            assert!(
+                c_id.eq_ignore_ascii_case(&cur.id),
+                "eConsole mismatch: expected {}, got {}",
+                cur.id,
+                c_id
+            );
+            assert!(
+                m_id.eq_ignore_ascii_case(&cur.id),
+                "eMultimedia mismatch: expected {}, got {}",
+                cur.id,
+                m_id
+            );
         }
     }
 }

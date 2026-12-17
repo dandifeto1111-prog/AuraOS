@@ -4,6 +4,9 @@
 //! - Asymmetric Emil Kowalski timing: 270ms EASE_OUT enter, 175ms reverse collapse into circle
 //! - Displays ALL installed PC applications + Desktop shortcuts with crisp HD icons & instant search
 
+use crate::models::{
+    launchpad_app_matches_category, launchpad_initial_bucket, launchpad_sort_key, LaunchpadCategory,
+};
 use crate::renderer::{DrawCtx, Rect, TextStyle};
 use crate::theme::{self, VectorIcon};
 use crate::ui_state::{Action, AppState, HitRegion};
@@ -57,10 +60,13 @@ pub fn render_launchpad(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32,
         slider: None,
     });
 
-    // Top Header + Interactive Clickable Live Search Pill (never closes Launchpad on click!)
-    let sw = 440.0f32.min(w - 80.0);
-    let sx = (w - sw) * 0.5;
-    let search_r = Rect::new(sx, 54.0, sw, 42.0);
+    // Top Header + Interactive Clickable Live Search Pill + "+ Fijar app" Pill Button
+    let sw = 420.0f32.min(w - 208.0).max(220.0);
+    let btn_w = 112.0f32;
+    let gap_w = 10.0f32;
+    let row_w = sw + gap_w + btn_w;
+    let sx = (w - row_w) * 0.5;
+    let search_r = Rect::new(sx, 44.0, sw, 42.0);
     let sr_hov = state.hovered_id.as_deref() == Some("lp_search");
     ctx.fill_card(
         search_r,
@@ -102,43 +108,328 @@ pub fn render_launchpad(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32,
         });
     }
 
-    // Filter all PC + Desktop apps (plus matching installed games when typing!) without cloning AppEntry structs
+    let add_r = Rect::new(search_r.x + sw + gap_w, 44.0, btn_w, 42.0);
+    let add_hov = state.hovered_id.as_deref() == Some("lp_add_dock");
+    let pal = theme::pal();
+    ctx.fill_card(
+        add_r,
+        21.0,
+        if add_hov { pal.accent_tint } else { theme::SURFACE },
+        if add_hov { pal.accent_light } else { theme::VIOLET_BORDER },
+    );
+    ctx.draw_vector_icon(
+        VectorIcon::Plus,
+        add_r.x + 19.0,
+        add_r.y + 21.0,
+        12.5,
+        if add_hov { pal.accent_light } else { theme::VIOLET_LIGHT },
+    );
+    ctx.draw_text(
+        "Fijar app",
+        Rect::new(add_r.x + 33.0, add_r.y, add_r.w - 40.0, 42.0),
+        TextStyle::Body12Med,
+        if add_hov { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY },
+    );
+    hits.push(HitRegion {
+        id: "lp_add_dock".into(),
+        rect: add_r,
+        action: Action::PickCustomDockApp,
+        right_action: None,
+        tooltip: Some("Añadir aplicación personalizada (.exe / .lnk) al Dock".into()),
+        slider: None,
+    });
+
+    // Category Segmented Control (y = 96.0, h = 34.0) with spring-animated active pill
+    let cats = LaunchpadCategory::ALL;
+    let seg_w = ((w - 96.0).min(736.0) / cats.len() as f32).clamp(64.0, 92.0);
+    let bar_w = seg_w * cats.len() as f32 + 6.0;
+    let bar_x = (w - bar_w) * 0.5;
+    let cat_bar_r = Rect::new(bar_x, 96.0, bar_w, 34.0);
+    ctx.fill_card(cat_bar_r, 17.0, theme::with_alpha(theme::SURFACE, 0.92), theme::BORDER);
+    hits.push(HitRegion {
+        id: "lp_cat_bar".into(),
+        rect: cat_bar_r,
+        action: Action::FocusSearchBar,
+        right_action: None,
+        tooltip: None,
+        slider: None,
+    });
+
+    let pill_pos = state.launchpad_cat_pill_x.value.clamp(0.0, (cats.len() - 1) as f32);
+    let pill_r = Rect::new(bar_x + 3.0 + pill_pos * seg_w, cat_bar_r.y + 3.0, seg_w, 28.0);
+    ctx.fill_card(pill_r, 14.0, pal.accent, pal.accent_light);
+
+    for (idx, &cat) in cats.iter().enumerate() {
+        let seg_r = Rect::new(bar_x + 3.0 + idx as f32 * seg_w, cat_bar_r.y + 3.0, seg_w, 28.0);
+        let seg_id = format!("lp_cat_{}", idx);
+        let active = state.launchpad_category == cat;
+        let hov = state.hovered_id.as_deref() == Some(&seg_id);
+        if hov && !active {
+            ctx.fill_rrect(seg_r, 14.0, theme::rgba(255, 255, 255, 0.06));
+        }
+        ctx.draw_text_center(
+            cat.label(),
+            seg_r,
+            if active { TextStyle::Small10Bold } else { TextStyle::Small10Med },
+            if active {
+                theme::CRISP_WHITE
+            } else if hov {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            },
+        );
+        hits.push(HitRegion {
+            id: seg_id,
+            rect: seg_r,
+            action: Action::SetLaunchpadCategory(cat),
+            right_action: None,
+            tooltip: Some(format!("Filtrar por tipo: {}", cat.label())),
+            slider: None,
+        });
+    }
+
+    // Build base list matching Search Query + Selected Category (including Games & custom Dock pins)
     let q_low = state.launchpad_query.trim().to_lowercase();
-    let mut filtered: Vec<LaunchpadItem<'_>> = Vec::with_capacity(state.all_apps.len());
+    let include_games = !q_low.is_empty() || state.launchpad_category == LaunchpadCategory::Games;
+    let mut base_filtered: Vec<LaunchpadItem<'_>> = Vec::with_capacity(state.all_apps.len());
     for a in &state.all_apps {
+        let is_pinned = state.custom_items.is_pinned_in_dock(&a.target, &a.name);
+        if !launchpad_app_matches_category(
+            state.launchpad_category,
+            &a.name,
+            &a.category,
+            a.is_web,
+            false,
+            is_pinned,
+        ) {
+            continue;
+        }
         if q_low.is_empty()
             || contains_case_insensitive(&a.name, &q_low)
             || contains_case_insensitive(&a.category, &q_low)
         {
-            filtered.push(LaunchpadItem {
+            base_filtered.push(LaunchpadItem {
                 name: &a.name,
                 target: &a.target,
                 icon_path: &a.icon_path,
                 is_web: a.is_web,
+                is_pinned,
             });
         }
     }
-    if !q_low.is_empty() {
+    if include_games {
         for g in &state.games {
-            if contains_case_insensitive(&g.name, &q_low)
-                && !filtered.iter().any(|a| a.name.eq_ignore_ascii_case(&g.name))
+            let is_pinned = state.custom_items.is_pinned_in_dock(&g.launch_target, &g.name);
+            if !launchpad_app_matches_category(
+                state.launchpad_category,
+                &g.name,
+                "Game",
+                false,
+                true,
+                is_pinned,
+            ) {
+                continue;
+            }
+            if (q_low.is_empty() || contains_case_insensitive(&g.name, &q_low))
+                && !base_filtered.iter().any(|a| a.name.eq_ignore_ascii_case(&g.name))
             {
-                filtered.push(LaunchpadItem {
+                base_filtered.push(LaunchpadItem {
                     name: &g.name,
                     target: &g.launch_target,
                     icon_path: &g.icon_path,
                     is_web: false,
+                    is_pinned,
                 });
             }
         }
     }
+    for pin in &state.custom_items.pinned_dock_apps {
+        if !launchpad_app_matches_category(
+            state.launchpad_category,
+            &pin.name,
+            "App",
+            false,
+            false,
+            true,
+        ) {
+            continue;
+        }
+        let already = base_filtered.iter().any(|a| {
+            a.name.eq_ignore_ascii_case(&pin.name) || a.target.eq_ignore_ascii_case(&pin.target)
+        });
+        if !already && (q_low.is_empty() || contains_case_insensitive(&pin.name, &q_low)) {
+            let icon = if pin.icon_path.trim().is_empty() {
+                &pin.target
+            } else {
+                &pin.icon_path
+            };
+            base_filtered.push(LaunchpadItem {
+                name: &pin.name,
+                target: &pin.target,
+                icon_path: icon,
+                is_web: false,
+                is_pinned: true,
+            });
+        }
+    }
 
-    let count_lbl = if q_low.is_empty() {
-        format!("{} aplicaciones del sistema, PC y Escritorio · Esc para cerrar", filtered.len())
+    // Compute availability mask for A..Z + #
+    let mut alpha_avail = [false; 27];
+    for item in &base_filtered {
+        let b = launchpad_initial_bucket(item.name);
+        if b == '#' {
+            alpha_avail[26] = true;
+        } else if ('A'..='Z').contains(&b) {
+            alpha_avail[(b as u8 - b'A') as usize] = true;
+        }
+    }
+
+    // Alphabetical Filter Strip (y = 138.0, h = 26.0)
+    let all_alpha_w = 40.0f32;
+    let alpha_cell_w = ((w - 130.0).min(756.0) / 27.0).clamp(18.0, 27.0);
+    let alpha_bar_w = all_alpha_w + 6.0 + alpha_cell_w * 27.0 + 8.0;
+    let alpha_bar_x = (w - alpha_bar_w) * 0.5;
+    let alpha_bar_r = Rect::new(alpha_bar_x, 138.0, alpha_bar_w, 26.0);
+    ctx.fill_card(alpha_bar_r, 13.0, theme::with_alpha(theme::SURFACE, 0.88), theme::BORDER);
+    hits.push(HitRegion {
+        id: "lp_alpha_bar".into(),
+        rect: alpha_bar_r,
+        action: Action::FocusSearchBar,
+        right_action: None,
+        tooltip: None,
+        slider: None,
+    });
+
+    let all_l_r = Rect::new(alpha_bar_x + 4.0, alpha_bar_r.y + 3.0, all_alpha_w, 20.0);
+    let all_l_act = state.launchpad_letter.is_none();
+    let all_l_hov = state.hovered_id.as_deref() == Some("lp_alpha_all");
+    if all_l_act {
+        ctx.fill_rrect(all_l_r, 10.0, pal.accent);
+    } else if all_l_hov {
+        ctx.fill_rrect(all_l_r, 10.0, theme::rgba(255, 255, 255, 0.08));
+    }
+    ctx.draw_text_center(
+        "Todo",
+        all_l_r,
+        if all_l_act { TextStyle::Small10Bold } else { TextStyle::Small10Med },
+        if all_l_act {
+            theme::CRISP_WHITE
+        } else if all_l_hov {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+    hits.push(HitRegion {
+        id: "lp_alpha_all".into(),
+        rect: all_l_r,
+        action: Action::SetLaunchpadLetter(None),
+        right_action: None,
+        tooltip: Some("Mostrar todas las letras".into()),
+        slider: None,
+    });
+
+    let letters_start_x = all_l_r.x + all_l_r.w + 4.0;
+    for idx in 0..27usize {
+        let ch = if idx < 26 { (b'A' + idx as u8) as char } else { '#' };
+        let avail = alpha_avail[idx];
+        let active = state.launchpad_letter == Some(ch);
+        let lr = Rect::new(letters_start_x + idx as f32 * alpha_cell_w, alpha_bar_r.y + 3.0, alpha_cell_w, 20.0);
+        let lid = format!("lp_alpha_{}", idx);
+        let hov = state.hovered_id.as_deref() == Some(&lid);
+        if active {
+            ctx.fill_rrect(lr, 10.0, pal.accent);
+        } else if avail && hov {
+            ctx.fill_rrect(lr, 10.0, theme::rgba(255, 255, 255, 0.09));
+        }
+        let col = if active {
+            theme::CRISP_WHITE
+        } else if avail && hov {
+            theme::TEXT_PRIMARY
+        } else if avail {
+            theme::TEXT_SECONDARY
+        } else {
+            theme::rgba(255, 255, 255, 0.22)
+        };
+        let mut buf = [0u8; 4];
+        let ch_str = ch.encode_utf8(&mut buf);
+        ctx.draw_text_center(
+            ch_str,
+            lr,
+            if active { TextStyle::Small10Bold } else { TextStyle::Small10Med },
+            col,
+        );
+        if avail || active {
+            hits.push(HitRegion {
+                id: lid,
+                rect: lr,
+                action: Action::SetLaunchpadLetter(Some(ch)),
+                right_action: None,
+                tooltip: Some(if active {
+                    format!("Quitar filtro letra '{}'", ch)
+                } else {
+                    format!("Filtrar apps que empiezan por '{}'", ch)
+                }),
+                slider: None,
+            });
+        }
+    }
+
+    // Apply Letter filter & sort alphabetically
+    let mut filtered: Vec<LaunchpadItem<'_>> = if let Some(letter) = state.launchpad_letter {
+        base_filtered
+            .into_iter()
+            .filter(|a| launchpad_initial_bucket(a.name) == letter)
+            .collect()
     } else {
-        format!("{} resultados · Enter abre el primero · Esc limpia", filtered.len())
+        base_filtered
     };
-    ctx.draw_text_center(&count_lbl, Rect::new(0.0, 104.0, w, 18.0), TextStyle::Small10Med, theme::TEXT_TERTIARY);
+    filtered.sort_by(|a, b| launchpad_sort_key(a.name).cmp(&launchpad_sort_key(b.name)));
+
+    let has_filters = !q_low.is_empty()
+        || state.launchpad_category != LaunchpadCategory::All
+        || state.launchpad_letter.is_some();
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    parts.push(format!("{} aplicaciones", filtered.len()));
+    if state.launchpad_category != LaunchpadCategory::All {
+        parts.push(format!("Tipo: {}", state.launchpad_category.label()));
+    }
+    if let Some(ch) = state.launchpad_letter {
+        parts.push(format!("Letra: {}", ch));
+    }
+    if has_filters {
+        parts.push("Enter abre la primera · Esc limpia".into());
+    } else {
+        parts.push("Clic derecho: fijar/quitar del Dock · Esc cierra".into());
+    }
+    let count_lbl = parts.join(" · ");
+    ctx.draw_text_center(&count_lbl, Rect::new(0.0, 171.0, w, 18.0), TextStyle::Small10Med, theme::TEXT_TERTIARY);
+
+    if has_filters {
+        let clr_pill = Rect::new((w * 0.5 + 260.0).min(w - 92.0), 169.0, 68.0, 20.0);
+        let clr_hov = state.hovered_id.as_deref() == Some("lp_clear_top");
+        ctx.fill_card(
+            clr_pill,
+            10.0,
+            if clr_hov { pal.accent_tint } else { theme::SURFACE },
+            if clr_hov { pal.accent_light } else { theme::BORDER },
+        );
+        ctx.draw_text_center(
+            "Limpiar",
+            clr_pill,
+            TextStyle::Small10Med,
+            if clr_hov { theme::CRISP_WHITE } else { pal.accent_light },
+        );
+        hits.push(HitRegion {
+            id: "lp_clear_top".into(),
+            rect: clr_pill,
+            action: Action::ResetLaunchpadFilters,
+            right_action: None,
+            tooltip: Some("Restablecer búsqueda y filtros (Esc)".into()),
+            slider: None,
+        });
+    }
 
     // Responsive 7-column macOS Launchpad Icon Grid
     let cols = if w >= 1400.0 { 7usize } else if w >= 1050.0 { 6 } else { 5 };
@@ -146,14 +437,53 @@ pub fn render_launchpad(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32,
     let cell_w = grid_w / cols as f32;
     let cell_h = 122.0f32;
     let gx = (w - grid_w) * 0.5;
-    let gy = 136.0;
-    let gh = (h - gy - 44.0).max(200.0);
+    let gy = 194.0;
+    let gh = (h - gy - 36.0).max(200.0);
     let view_r = Rect::new(gx - 12.0, gy, grid_w + 24.0, gh);
     ctx.push_clip(view_r);
 
     let rows = (filtered.len() + cols - 1) / cols;
     let total_h = (rows as f32 * cell_h + 24.0).max(gh);
     let scroll = state.launchpad_scroll.clamp(0.0, (total_h - gh).max(0.0));
+
+    if filtered.is_empty() {
+        let empty_r = Rect::new((w - 360.0) * 0.5, gy + 44.0, 360.0, 124.0);
+        ctx.fill_card(empty_r, 18.0, theme::with_alpha(theme::SURFACE, 0.94), theme::BORDER);
+        ctx.draw_text_center(
+            "Sin aplicaciones con este filtro",
+            Rect::new(empty_r.x + 16.0, empty_r.y + 18.0, empty_r.w - 32.0, 22.0),
+            TextStyle::Body12Semi,
+            theme::TEXT_PRIMARY,
+        );
+        let sub = if state.launchpad_category == LaunchpadCategory::Pinned {
+            "Haz clic derecho en cualquier app para fijarla al Dock"
+        } else {
+            "Prueba con otra categoría, otra letra o limpia los filtros"
+        };
+        ctx.draw_text_center(
+            sub,
+            Rect::new(empty_r.x + 16.0, empty_r.y + 42.0, empty_r.w - 32.0, 20.0),
+            TextStyle::Body11Reg,
+            theme::TEXT_SECONDARY,
+        );
+        let btn_r = Rect::new(empty_r.x + (empty_r.w - 138.0) * 0.5, empty_r.y + 74.0, 138.0, 32.0);
+        let btn_hov = state.hovered_id.as_deref() == Some("lp_reset_filters");
+        ctx.fill_card(
+            btn_r,
+            16.0,
+            if btn_hov { pal.accent_light } else { pal.accent },
+            pal.accent_light,
+        );
+        ctx.draw_text_center("Limpiar filtros", btn_r, TextStyle::Body11Med, theme::CRISP_WHITE);
+        hits.push(HitRegion {
+            id: "lp_reset_filters".into(),
+            rect: btn_r,
+            action: Action::ResetLaunchpadFilters,
+            right_action: None,
+            tooltip: Some("Mostrar todas las aplicaciones".into()),
+            slider: None,
+        });
+    }
 
     for (idx, app) in filtered.iter().enumerate() {
         let c = (idx % cols) as f32;
@@ -189,6 +519,14 @@ pub fn render_launchpad(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32,
             );
         }
 
+        let is_pinned = app.is_pinned;
+        if is_pinned {
+            let dot_cx = sq_r.x + sq - 8.5;
+            let dot_cy = sq_r.y + 8.5;
+            ctx.fill_circle(dot_cx, dot_cy, 5.0, theme::rgba(9, 9, 14, 0.92));
+            ctx.fill_circle(dot_cx, dot_cy, 3.3, pal.accent_light);
+        }
+
         ctx.draw_text_center(
             app.name,
             Rect::new(tile.x + 4.0, tile.y + 82.0, tile.w - 8.0, 22.0),
@@ -200,8 +538,23 @@ pub fn render_launchpad(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32,
             id,
             rect: tile,
             action: Action::LaunchTarget(app.target.to_string()),
-            right_action: None,
-            tooltip: None,
+            right_action: Some(if is_pinned {
+                Action::UnpinDockApp {
+                    target: app.target.to_string(),
+                    name: app.name.to_string(),
+                }
+            } else {
+                Action::PinDockApp {
+                    name: app.name.to_string(),
+                    target: app.target.to_string(),
+                    icon_path: app.icon_path.to_string(),
+                }
+            }),
+            tooltip: Some(if is_pinned {
+                format!("{} (Fijada en el Dock) · Clic der.: quitar", app.name)
+            } else {
+                format!("{} · Clic der.: fijar en el Dock", app.name)
+            }),
             slider: None,
         });
     }
@@ -233,6 +586,7 @@ struct LaunchpadItem<'a> {
     target: &'a str,
     icon_path: &'a str,
     is_web: bool,
+    is_pinned: bool,
 }
 
 fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {

@@ -43,6 +43,7 @@ mod ui_mode_wheel;
 mod ui_notifications;
 mod ui_overview;
 mod ui_power_menu;
+mod ui_radio_popover;
 mod ui_state;
 mod ui_topbar;
 mod ui_widgets;
@@ -70,6 +71,7 @@ use ui_control_center::{CC_MAX_H, CC_WIDTH};
 use ui_dock::DOCK_THICKNESS;
 use ui_notifications::{NOTIFY_BANNER_W, NOTIFY_PANEL_H, NOTIFY_PANEL_W};
 use ui_power_menu::{POWER_MENU_H, POWER_MENU_W};
+use ui_radio_popover::{RADIO_POPOVER_MIN_H, RADIO_POPOVER_W};
 use ui_state::{Action, AppState, HitRegion};
 use ui_topbar::TOPBAR_HEIGHT;
 use ui_widgets::widget_window_dims;
@@ -87,10 +89,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer,
     LoadCursorW, RegisterClassW, RegisterWindowMessageW, SetTimer, SetWindowPos,
     TranslateMessage, HWND_BOTTOM, IDC_ARROW, MA_NOACTIVATE, MSG,
-    SWP_NOACTIVATE, SWP_NOSIZE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
-    WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_TIMER, WM_WINDOWPOSCHANGING,
+    WINDOWPOS, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub(crate) const TIMER_ANIM: usize = 1;
@@ -110,6 +113,7 @@ const WTS_SESSION_UNLOCK: usize = 0x8;
 const WM_POWERBROADCAST: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND: usize = 0x7;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
+const PBT_APMPOWERSTATUSCHANGE: usize = 0xA;
 
 #[link(name = "wtsapi32")]
 extern "system" {
@@ -129,6 +133,7 @@ pub(crate) enum WinKind {
     DockMenu,
     ControlCenter,
     PowerMenu,
+    RadioPopover,
     Calendar,
     Clipboard,
     AuraShare,
@@ -148,6 +153,7 @@ pub(crate) enum NetBgResult {
         vpns: Vec<radios::VpnProfile>,
         details: radios::NetworkDetails,
     },
+    BluetoothDevices(Vec<radios::BluetoothDeviceInfoItem>),
     RadioAndToast {
         radios: RadioStates,
         toast: Option<(String, bool)>,
@@ -162,6 +168,7 @@ pub(crate) enum FilePickKind {
     CustomWallpaper,
     AuraShareSend,
     AuraShareDraft,
+    CustomDockApp,
 }
 
 pub(crate) struct DesktopWidgetWin {
@@ -197,6 +204,7 @@ pub(crate) struct TopBarSig {
     pub(crate) bloom_mode: bool,
     pub(crate) bloom_agent_active: bool,
     pub(crate) bloom_banner_cnt: usize,
+    pub(crate) battery_status: Option<(u8, bool)>,
 }
 
 pub(crate) struct ShellRuntime {
@@ -235,6 +243,7 @@ pub(crate) struct ShellRuntime {
     pub(crate) hwnd_dock_menu: HWND,
     pub(crate) hwnd_cc: HWND,
     pub(crate) hwnd_power: HWND,
+    pub(crate) hwnd_radio_popover: HWND,
     pub(crate) hwnd_calendar: HWND,
     pub(crate) hwnd_clipboard: HWND,
     pub(crate) hwnd_share: HWND,
@@ -257,6 +266,7 @@ pub(crate) struct ShellRuntime {
     pub(crate) surf_dock_menu: WindowSurface,
     pub(crate) surf_cc: WindowSurface,
     pub(crate) surf_power: WindowSurface,
+    pub(crate) surf_radio_popover: WindowSurface,
     pub(crate) surf_calendar: WindowSurface,
     pub(crate) surf_clipboard: WindowSurface,
     pub(crate) surf_share: WindowSurface,
@@ -284,6 +294,7 @@ pub(crate) struct ShellRuntime {
     pub(crate) hits_dock_menu: Vec<HitRegion>,
     pub(crate) hits_cc: Vec<HitRegion>,
     pub(crate) hits_power: Vec<HitRegion>,
+    pub(crate) hits_radio_popover: Vec<HitRegion>,
     pub(crate) hits_calendar: Vec<HitRegion>,
     pub(crate) hits_clipboard: Vec<HitRegion>,
     pub(crate) hits_share: Vec<HitRegion>,
@@ -294,6 +305,7 @@ pub(crate) struct ShellRuntime {
     pub(crate) hits_switcher: Vec<HitRegion>,
 
     pub(crate) cc_content_h: f32,
+    pub(crate) radio_popover_content_h: f32,
     pub(crate) lp_content_h: f32,
     pub(crate) notify_panel_content_h: f32,
     pub(crate) screen_w: i32,
@@ -320,6 +332,7 @@ pub(crate) struct ShellRuntime {
     pub(crate) fast_interval_ms: u32,
     pub(crate) music_anim_accum: f32,
     pub(crate) last_clock_min: u32,
+    pub(crate) last_clock_widget_min: u32,
     pub(crate) last_fg_hwnd_seen: isize,
     pub(crate) last_topbar_sig: TopBarSig,
     pub(crate) telemetry: TelemetryWorker,
@@ -555,6 +568,7 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
     let cc_h = (sh - top_h - 18).min(CC_MAX_H as i32);
     let hwnd_cc = create_layered_window(&cls_name, "AuraControlCenter", sw - CC_WIDTH as i32 - 10, top_h + 6, CC_WIDTH as i32, cc_h, true, false)?;
     let hwnd_power = create_layered_window(&cls_name, "AuraPowerMenu", sw - POWER_MENU_W as i32 - 10, top_h + 6, POWER_MENU_W as i32, POWER_MENU_H as i32, true, false)?;
+    let hwnd_radio_popover = create_layered_window(&cls_name, "AuraRadioPopover", sw - RADIO_POPOVER_W as i32 - 14, top_h + 6, RADIO_POPOVER_W as i32, RADIO_POPOVER_MIN_H as i32, true, false)?;
     let cal_x = (sw - CAL_WIDTH as i32) / 2;
     let hwnd_calendar = create_layered_window(&cls_name, "AuraCalendar", cal_x, top_h + 6, CAL_WIDTH as i32, CAL_HEIGHT as i32, true, false)?;
     let clip_x = (sw - CLIP_WIDTH as i32) / 2;
@@ -648,6 +662,7 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
     let surf_dock_menu = WindowSurface::new(&gpu, hwnd_dock_menu, 2, 2)?;
     let surf_cc = WindowSurface::new(&gpu, hwnd_cc, 2, 2)?;
     let surf_power = WindowSurface::new(&gpu, hwnd_power, 2, 2)?;
+    let surf_radio_popover = WindowSurface::new(&gpu, hwnd_radio_popover, 2, 2)?;
     let surf_calendar = WindowSurface::new(&gpu, hwnd_calendar, 2, 2)?;
     let surf_clipboard = WindowSurface::new(&gpu, hwnd_clipboard, 2, 2)?;
     let surf_share = WindowSurface::new(&gpu, hwnd_share, 2, 2)?;
@@ -711,6 +726,7 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
         hwnd_dock_menu,
         hwnd_cc,
         hwnd_power,
+        hwnd_radio_popover,
         hwnd_calendar,
         hwnd_clipboard,
         hwnd_share,
@@ -745,6 +761,16 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
         }
     }
     let (net_bg_tx, net_bg_rx) = mpsc::channel();
+    let net_boot_tx = net_bg_tx.clone();
+    std::thread::spawn(move || {
+        let cur_ssid = radios::query_radio_states().wifi_ssid;
+        let wifis = radios::scan_wifi_networks_ex(&cur_ssid, false);
+        let vpns = radios::list_vpn_profiles();
+        let details = radios::query_network_details();
+        let _ = net_boot_tx.send(NetBgResult::WifiAndVpn { wifis, vpns, details });
+        let bt = radios::scan_bluetooth_devices(false);
+        let _ = net_boot_tx.send(NetBgResult::BluetoothDevices(bt));
+    });
     let mut rt = ShellRuntime {
         gpu,
         state,
@@ -784,6 +810,7 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
         hwnd_dock_menu,
         hwnd_cc,
         hwnd_power,
+        hwnd_radio_popover,
         hwnd_calendar,
         hwnd_clipboard,
         hwnd_share,
@@ -805,6 +832,7 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
         surf_dock_menu,
         surf_cc,
         surf_power,
+        surf_radio_popover,
         surf_calendar,
         surf_clipboard,
         surf_share,
@@ -829,6 +857,7 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
         hits_dock_menu: Vec::new(),
         hits_cc: Vec::new(),
         hits_power: Vec::new(),
+        hits_radio_popover: Vec::new(),
         hits_calendar: Vec::new(),
         hits_clipboard: Vec::new(),
         hits_share: Vec::new(),
@@ -838,6 +867,7 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
         hits_overview: Vec::new(),
         hits_switcher: Vec::new(),
         cc_content_h: 600.0,
+        radio_popover_content_h: 0.0,
         lp_content_h: 600.0,
         notify_panel_content_h: 0.0,
         screen_w: sw,
@@ -864,6 +894,7 @@ fn run_shell(is_boot: bool) -> windows::core::Result<()> {
         fast_interval_ms: 120,
         music_anim_accum: 0.0,
         last_clock_min: u32::MAX,
+        last_clock_widget_min: u32::MAX,
         last_fg_hwnd_seen: 0,
         last_topbar_sig: TopBarSig::default(),
         telemetry: TelemetryWorker::spawn(),
@@ -1021,6 +1052,16 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
     if msg == WM_CLOSE {
         with_rt(|rt| rt.close_all_overlays());
         return LRESULT(0);
+    }
+    if msg == WM_WINDOWPOSCHANGING && lparam.0 != 0 {
+        let is_widget = with_rt(|rt| matches!(rt.kind_of(hwnd), Some(WinKind::Widget(_)))).unwrap_or(false);
+        if is_widget {
+            let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+            if wp.hwndInsertAfter == HWND_BOTTOM {
+                wp.flags |= SWP_NOZORDER;
+            }
+            return LRESULT(0);
+        }
     }
     if msg == WM_MOUSEACTIVATE {
         let is_chrome = with_rt(|rt| {
@@ -1267,17 +1308,52 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 true
             }
             WM_POWERBROADCAST => {
-                if hwnd == rt.hwnd_topbar
-                    && (wparam.0 == PBT_APMRESUMESUSPEND || wparam.0 == PBT_APMRESUMEAUTOMATIC)
-                    && rt.state.settings.replace_windows_lock_screen
-                {
-                    let allow = rt
-                        .last_auto_lock_at
-                        .map(|t| t.elapsed().as_secs() >= 3)
-                        .unwrap_or(true);
-                    if allow {
-                        rt.last_auto_lock_at = Some(Instant::now());
-                        shell_windows::launch_aura_lock_with_boot(false);
+                if hwnd == rt.hwnd_topbar {
+                    if wparam.0 == PBT_APMPOWERSTATUSCHANGE
+                        || wparam.0 == PBT_APMRESUMESUSPEND
+                        || wparam.0 == PBT_APMRESUMEAUTOMATIC
+                    {
+                        rt.state.battery_status = win32_shell::get_battery_status();
+                        if !rt.hidden_for_fullscreen {
+                            if rt.state.settings.is_bloom_mode() {
+                                rt.sync_bloom_notch_target();
+                                rt.sync_bloom_notch_bounds(true);
+                            } else {
+                                rt.redraw_topbar();
+                            }
+                            if rt.state.cc_open {
+                                rt.redraw_cc();
+                            }
+                            if rt.state.settings.show_desktop_widgets && !rt.desktop_covered {
+                                rt.redraw_widget(WidgetKind::Monitor);
+                            }
+                        }
+                    }
+                    if (wparam.0 == PBT_APMRESUMESUSPEND || wparam.0 == PBT_APMRESUMEAUTOMATIC)
+                        && rt.state.settings.replace_windows_lock_screen
+                    {
+                        let allow = rt
+                            .last_auto_lock_at
+                            .map(|t| t.elapsed().as_secs() >= 3)
+                            .unwrap_or(true);
+                        if allow {
+                            rt.last_auto_lock_at = Some(Instant::now());
+                            shell_windows::launch_aura_lock_with_boot(false);
+                        }
+                    }
+                }
+                true
+            }
+            WM_DISPLAYCHANGE => {
+                if hwnd == rt.hwnd_topbar {
+                    let (sw, sh) = win32_shell::screen_size();
+                    if sw >= 320 && sh >= 200 {
+                        rt.screen_w = sw;
+                        rt.screen_h = sh;
+                        rt.wallpaper.on_display_change(&mut rt.gpu, sw, sh);
+                        rt.apply_ui_shell_style();
+                        rt.sync_widget_windows_visibility();
+                        rt.redraw_all_widgets();
                     }
                 }
                 true
@@ -1290,6 +1366,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         WinKind::BloomNotch => rt.close_bloom_notch(),
                         WinKind::ControlCenter => rt.close_cc(),
                         WinKind::PowerMenu => rt.close_power(),
+                        WinKind::RadioPopover => rt.close_radio_popover(),
                         WinKind::Calendar => rt.close_calendar(),
                         WinKind::Clipboard => rt.close_clipboard(),
                         WinKind::NotifyPanel => rt.close_notify_panel(),
@@ -1338,7 +1415,7 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         cfg.y = ny;
                     }
                     if let Some(ww) = rt.widget_wins.iter().find(|w| w.kind == dwk) {
-                        let _ = SetWindowPos(ww.hwnd, HWND_BOTTOM, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                        win32_shell::position_desktop_widget(ww.hwnd, Some((nx, ny)), None, true);
                     }
                     if prev_snap != rt.snapped_widget {
                         rt.redraw_widget(dwk);
@@ -1582,7 +1659,8 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         rt.execute(h.action);
                     }
                 } else if let WinKind::Widget(wk) = kind {
-                    // Drag anywhere on desktop widget to reposition it smoothly!
+                    // Anchor above desktop layer before starting capture drag (keeps widget visible while dragging).
+                    win32_shell::send_to_desktop_bottom(hwnd);
                     let (cx, cy) = win32_shell::cursor_pos();
                     if let Some(cfg) = rt.state.widgets.get(wk) {
                         rt.dragging_widget = Some((wk, cx - cfg.x, cy - cfg.y));
@@ -1654,6 +1732,12 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         rt.state.cc_scroll = (rt.state.cc_scroll + step).clamp(0.0, max_s);
                         rt.redraw_cc();
                     }
+                    WinKind::RadioPopover => {
+                        let view_h = (rt.surf_radio_popover.height as f32 - 152.0).max(60.0);
+                        let max_s = (rt.radio_popover_content_h - view_h).max(0.0);
+                        rt.state.radio_popover_scroll = (rt.state.radio_popover_scroll + step).clamp(0.0, max_s);
+                        rt.redraw_radio_popover();
+                    }
                     WinKind::NotifyPanel => {
                         let view_h = (rt.surf_notify_panel.height as f32 - 114.0).max(80.0);
                         let max_s = (rt.notify_panel_content_h - view_h).max(0.0);
@@ -1721,14 +1805,21 @@ unsafe fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         rt.close_share_window();
                         return true;
                     }
+                    if kind == WinKind::RadioPopover {
+                        rt.close_radio_popover();
+                        return true;
+                    }
                     if rt.state.add_modal.open {
                         rt.execute(Action::CancelModal);
                     } else if ov_active && !rt.state.search_query.is_empty() {
                         rt.state.search_query.clear();
                         rt.redraw_overview();
-                    } else if lp_active && !rt.state.launchpad_query.is_empty() {
-                        rt.state.launchpad_query.clear();
-                        rt.redraw_launchpad();
+                    } else if lp_active
+                        && (!rt.state.launchpad_query.is_empty()
+                            || rt.state.launchpad_category != LaunchpadCategory::All
+                            || rt.state.launchpad_letter.is_some())
+                    {
+                        rt.execute(Action::ResetLaunchpadFilters);
                     } else {
                         rt.close_all_overlays();
                     }

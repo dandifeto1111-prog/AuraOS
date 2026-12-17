@@ -549,8 +549,8 @@ pub fn render_bloom_dock_at(
         id: "bd_launchpad".into(),
         rect: lp_r.inset(-3.0, -4.0),
         action: Action::ToggleLaunchpad,
-        right_action: None,
-        tooltip: Some("Todas las aplicaciones (Tecla Win)".into()),
+        right_action: Some(Action::PickCustomDockApp),
+        tooltip: Some("Todas las apps (Tecla Win) · Clic der.: añadir app al Dock".into()),
         slider: None,
     });
     x += TILE_STEP;

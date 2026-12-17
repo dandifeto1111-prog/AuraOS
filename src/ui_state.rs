@@ -8,6 +8,12 @@ use crate::renderer::Rect;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadioPopoverKind {
+    Wifi,
+    Bluetooth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BloomNotchPanel {
     Music,
     CommandCenter,
@@ -72,6 +78,7 @@ pub enum Action {
     CalPrevMonth,
     CalNextMonth,
     CalToday,
+    RefreshWeather,
     PomodoroToggle,
     PomodoroMode(bool),
     ToggleClipboard,
@@ -88,6 +95,9 @@ pub enum Action {
     CloseAllOverlays,
     FocusSearchBar,
     ClearSearchBar,
+    SetLaunchpadCategory(LaunchpadCategory),
+    SetLaunchpadLetter(Option<char>),
+    ResetLaunchpadFilters,
 
     // Active Windows App Top-Bar Traffic Lights
     ActiveWinClose,
@@ -118,6 +128,16 @@ pub enum Action {
     ConnectWifi(String),
     DisconnectWifi,
     ToggleVpnProfile(String, bool),
+    ToggleRadioPopover(RadioPopoverKind),
+    SwitchRadioPopoverTab(RadioPopoverKind),
+    CloseRadioPopover,
+    ScanBluetoothDevices(bool),
+    ToggleBluetoothDevice {
+        address: u64,
+        connected: bool,
+        name: String,
+    },
+    OpenWindowsBluetoothSettings,
     SetBrightness(i32),
     ToggleNightLight,
     ToggleKeepAwake,
@@ -151,6 +171,22 @@ pub enum Action {
         is_running: bool,
         is_minimized: bool,
     },
+    PinDockApp {
+        name: String,
+        target: String,
+        icon_path: String,
+    },
+    UnpinDockApp {
+        target: String,
+        name: String,
+    },
+    MoveDockPin {
+        target: String,
+        name: String,
+        delta: i32,
+    },
+    PickCustomDockApp,
+    ResetDefaultDockPins,
     KillBackgroundApp(String),
     LaunchUpdater,
     ApplyPendingUpdate,
@@ -315,6 +351,17 @@ pub struct AppState {
     pub cc_wifi_scanning: bool,
     pub cc_vpn_profiles: Vec<crate::radios::VpnProfile>,
     pub cc_net_details: crate::radios::NetworkDetails,
+    pub bt_devices: Vec<crate::radios::BluetoothDeviceInfoItem>,
+    pub bt_scanning: bool,
+    pub radio_popover_open: bool,
+    pub radio_popover_kind: RadioPopoverKind,
+    pub radio_popover_anim: Spring,
+    pub radio_popover_tab_x: Spring,
+    pub radio_popover_origin_x: f32,
+    pub radio_popover_origin_y: f32,
+    pub radio_popover_scroll: f32,
+    pub radio_popover_last_closed: Option<Instant>,
+    pub radio_popover_spin_phase: f32,
     pub cc_status_toast: Option<(String, bool, Instant)>,
     pub cc_bottom_tab: u8, // 0 = To-Do, 1 = Pomodoro, 2 = Apps 2º Plano
     pub cc_scroll: f32,
@@ -338,6 +385,9 @@ pub struct AppState {
     pub launchpad_anim: Tween, // Apple expanding circle reveal from Dock 9-dot button (270ms / 175ms)
     pub launchpad_last_closed: Option<Instant>,
     pub launchpad_query: String,
+    pub launchpad_category: LaunchpadCategory,
+    pub launchpad_letter: Option<char>,
+    pub launchpad_cat_pill_x: Spring,
     pub launchpad_scroll: f32,
     pub launchpad_scroll_target: f32,
 
@@ -403,6 +453,7 @@ pub struct AppState {
     pub master_muted: bool,
     pub output_devices: Vec<AudioDevice>,
     pub mic_devices: Vec<AudioDevice>,
+    pub audio_switch_guard_until: Option<Instant>,
     pub app_sessions: Vec<AudioAppSession>,
     pub radios: RadioStates,
     pub net_status: String,
@@ -532,6 +583,17 @@ impl AppState {
             cc_wifi_scanning: false,
             cc_vpn_profiles: Vec::new(),
             cc_net_details: crate::radios::NetworkDetails::default(),
+            bt_devices: Vec::new(),
+            bt_scanning: false,
+            radio_popover_open: false,
+            radio_popover_kind: RadioPopoverKind::Wifi,
+            radio_popover_anim: Spring::ui_snappy(0.0),
+            radio_popover_tab_x: Spring::ui_snappy(0.0),
+            radio_popover_origin_x: 174.0,
+            radio_popover_origin_y: 14.0,
+            radio_popover_scroll: 0.0,
+            radio_popover_last_closed: None,
+            radio_popover_spin_phase: 0.0,
             cc_status_toast: None,
             cc_bottom_tab: 0,
             cc_scroll: 0.0,
@@ -553,6 +615,9 @@ impl AppState {
             launchpad_anim: Tween::new(0.0),
             launchpad_last_closed: None,
             launchpad_query: String::new(),
+            launchpad_category: LaunchpadCategory::All,
+            launchpad_letter: None,
+            launchpad_cat_pill_x: Spring::ui_snappy(0.0),
             launchpad_scroll: 0.0,
             launchpad_scroll_target: 0.0,
             calendar_open: false,
@@ -604,6 +669,7 @@ impl AppState {
             master_muted: false,
             output_devices: Vec::new(),
             mic_devices: Vec::new(),
+            audio_switch_guard_until: None,
             app_sessions: Vec::new(),
             radios: RadioStates::default(),
             net_status: "Ethernet".to_string(),

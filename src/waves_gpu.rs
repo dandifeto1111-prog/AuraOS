@@ -16,9 +16,10 @@ use crate::win32_shell::to_wide;
 use std::ffi::c_void;
 use std::path::Path;
 use windows::core::{Interface, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND};
+use windows::Win32::Foundation::{FreeLibrary, BOOL, HMODULE, HWND};
 use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+    ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView,
@@ -36,15 +37,19 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT,
-    DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1,
     DXGI_CREATE_FACTORY_FLAGS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_NOREDIRECTIONBITMAP,
+};
 
 const GRID_X: u32 = 240;
 const GRID_Z: u32 = 156;
@@ -188,27 +193,28 @@ float2 evalSilkHeight(float x, float z, float zNorm) {
     }
 
     // Interactive mouse click spikes ("salen unos picos del fondo") + smooth liquid silk ripples!
-    [unroll]
-    for (int k = 0; k < 8; ++k) {
-        float age = u_spikes[k].z;
-        if (age >= 0.0 && age < 3.6) {
-            float2 ds = float2(x - u_spikes[k].x, z - u_spikes[k].y);
-            float dist = sqrt(dot(ds, ds) + 1e-4);
-            float str = u_spikes[k].w;
+    // Skip expensive 8-tap loop completely when u_params.w <= 0.5 (no active spikes).
+    if (u_params.w > 0.5) {
+        [unroll]
+        for (int k = 0; k < 8; ++k) {
+            float age = u_spikes[k].z;
+            if (age >= 0.0 && age < 3.6) {
+                float2 ds = float2(x - u_spikes[k].x, z - u_spikes[k].y);
+                float dist = sqrt(dot(ds, ds) + 1e-4);
+                float str = u_spikes[k].w;
 
-            float rise = smoothstep(0.0, 0.13, age);
-            float spikeEnv = rise * exp(-age * 2.10) * str;
-            // Sculpted, smooth liquid silk peak rising cleanly from click point (no center dimple!)
-            float centerSpike = exp(-(dist * dist) * 0.55) * (1.18 + 0.22 * sin(age * 8.5)) * spikeEnv;
+                float rise = smoothstep(0.0, 0.13, age);
+                float spikeEnv = rise * exp(-age * 2.10) * str;
+                float centerSpike = exp(-(dist * dist) * 0.55) * (1.18 + 0.22 * sin(age * 8.5)) * spikeEnv;
 
-            // Concentric expanding smooth silk wave ripple radiating cleanly outward!
-            float ringR = age * 2.95;
-            float ringDelta = dist - ringR;
-            float ringEnv = rise * smoothstep(0.18, 0.72, dist) * exp(-age * 1.20) * exp(-dist * 0.16) * str;
-            float ringWave = exp(-(ringDelta * ringDelta) * 1.20) * cos(ringDelta * 2.6) * 0.52 * ringEnv;
+                float ringR = age * 2.95;
+                float ringDelta = dist - ringR;
+                float ringEnv = rise * smoothstep(0.18, 0.72, dist) * exp(-age * 1.20) * exp(-dist * 0.16) * str;
+                float ringWave = exp(-(ringDelta * ringDelta) * 1.20) * cos(ringDelta * 2.6) * 0.52 * ringEnv;
 
-            h += centerSpike + ringWave;
-            spikeGlow += max(centerSpike * 0.45 + max(ringWave, 0.0) * 0.30, 0.0);
+                h += centerSpike + ringWave;
+                spikeGlow += max(centerSpike * 0.45 + max(ringWave, 0.0) * 0.30, 0.0);
+            }
         }
     }
 
@@ -273,15 +279,13 @@ float4 PSMain(VSOut inp) : SV_TARGET {
     // Evaluate exact analytical height at pixel (eliminates triangle interpolation sag on sharp click spikes!)
     float h0 = evalSilkHeight(x, z, zf).x;
 
-    // Per-pixel central-difference 3D normal -> silky smooth at native 1080p/4K!
-    float eps = 0.10;
+    // Per-pixel 3-tap forward-difference 3D normal -> silky smooth at native 1080p/4K with ~36% fewer simplex evaluations!
+    float eps = 0.09;
     float hxP = evalSilkHeight(x + eps, z, zf).x;
-    float hxM = evalSilkHeight(x - eps, z, zf).x;
     float hzP = evalSilkHeight(x, z + eps, saturate(zf + 0.008)).x;
-    float hzM = evalSilkHeight(x, z - eps, saturate(zf - 0.008)).x;
 
-    float dhdx = (hxP - hxM) / (2.0 * eps);
-    float dhdz = (hzP - hzM) / (2.0 * eps);
+    float dhdx = (hxP - h0) / eps;
+    float dhdz = (hzP - h0) / eps;
     float3 N = normalize(float3(-dhdx, 1.0, -dhdz));
 
     // Dramatic side-upper directional key light from lightAngle (casts deep velvety shadows on opposite slopes!)
@@ -289,12 +293,13 @@ float4 PSMain(VSOut inp) : SV_TARGET {
     float elev = 0.42; // ~24 deg low dramatic studio key light
     float3 L = normalize(float3(-sin(la) * cos(elev), sin(elev), -cos(la) * cos(elev)));
 
-    // Soft 6-step GPU heightfield cast-shadow march -> real draped shadows across valleys!
+    // Soft 4-step GPU heightfield cast-shadow march -> real draped shadows across valleys!
     float maxOcc = 0.0;
     float tanEl = tan(elev);
+    static const float shadowDists[4] = { 0.55, 1.15, 1.85, 2.75 };
     [unroll]
-    for (int s = 1; s <= 6; ++s) {
-        float dist = (float)s * 0.48;
+    for (int s = 0; s < 4; ++s) {
+        float dist = shadowDists[s];
         float sx = x + L.x * dist;
         float sz = z + L.z * dist;
         float szNorm = saturate((sz - 0.25) / max(u_grid.w - 0.25, 0.5));
@@ -302,15 +307,15 @@ float4 PSMain(VSOut inp) : SV_TARGET {
         float rayH = h0 + dist * tanEl;
         float diffH = hs - rayH;
         if (diffH > 0.0) {
-            float occ = saturate(diffH * (1.85 / (1.0 + (float)s * 0.28)));
+            float occ = saturate(diffH * (1.85 / (1.0 + (float)(s + 1) * 0.36)));
             maxOcc = max(maxOcc, occ);
         }
     }
     float shadow = 1.0 - maxOcc * 0.80;
 
     // Crease / cavity ambient occlusion + height AO
-    float hAvg = (hxP + hxM + hzP + hzM) * 0.25;
-    float cavity = clamp((h0 - hAvg) * 6.0, -0.32, 0.32);
+    float hAvg = (hxP + hzP) * 0.5;
+    float cavity = clamp((h0 - hAvg) * 5.0, -0.32, 0.32);
     float amp = max((0.42 + u_params.x * 0.28) * u_color.w, 0.15);
     float hNorm = saturate((h0 / amp) * 0.40 + 0.46);
     float ao = saturate(0.20 + 0.80 * smoothstep(0.02, 0.96, hNorm) + cavity * 0.35);
@@ -372,20 +377,38 @@ type D3DCompileFn = unsafe extern "system" fn(
     pp_error_msgs: *mut Option<ID3DBlob>,
 ) -> windows::core::HRESULT;
 
-fn compile_hlsl(entry: &[u8], target: &[u8]) -> Result<Vec<u8>, String> {
+struct D3DCompilerLibGuard(HMODULE);
+impl Drop for D3DCompilerLibGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+}
+
+pub(crate) fn compile_hlsl_src(
+    src: &str,
+    source_name: Option<&[u8]>,
+    entry: &[u8],
+    target: &[u8],
+) -> Result<Vec<u8>, String> {
     unsafe {
         let dll_w = to_wide("d3dcompiler_47.dll");
         let hmod = LoadLibraryW(PCWSTR(dll_w.as_ptr())).map_err(|e| format!("LoadLibrary d3dcompiler_47 failed: {e}"))?;
+        let _lib_guard = D3DCompilerLibGuard(hmod);
         let proc = GetProcAddress(hmod, PCSTR(b"D3DCompile\0".as_ptr()))
             .ok_or_else(|| "GetProcAddress(D3DCompile) failed".to_string())?;
         let d3d_compile: D3DCompileFn = std::mem::transmute(proc);
 
+        let src_name_ptr = source_name.map(|s| PCSTR(s.as_ptr())).unwrap_or_else(PCSTR::null);
         let mut code: Option<ID3DBlob> = None;
         let mut errs: Option<ID3DBlob> = None;
         let hr = d3d_compile(
-            HLSL_SRC.as_ptr() as *const c_void,
-            HLSL_SRC.len(),
-            PCSTR(b"gradient_waves.hlsl\0".as_ptr()),
+            src.as_ptr() as *const c_void,
+            src.len(),
+            src_name_ptr,
             std::ptr::null(),
             std::ptr::null(),
             PCSTR(entry.as_ptr()),
@@ -395,11 +418,16 @@ fn compile_hlsl(entry: &[u8], target: &[u8]) -> Result<Vec<u8>, String> {
             &mut code,
             &mut errs,
         );
-        if hr.is_err() {
+        if hr.is_err() || code.is_none() {
             let msg = errs
                 .map(|b| {
-                    let slice = std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
-                    String::from_utf8_lossy(slice).to_string()
+                    let ptr = b.GetBufferPointer() as *const u8;
+                    let len = b.GetBufferSize();
+                    if !ptr.is_null() && len > 0 {
+                        String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).to_string()
+                    } else {
+                        format!("HRESULT {hr:?}")
+                    }
                 })
                 .unwrap_or_else(|| format!("HRESULT {hr:?}"));
             return Err(format!("HLSL compile error: {msg}"));
@@ -408,6 +436,190 @@ fn compile_hlsl(entry: &[u8], target: &[u8]) -> Result<Vec<u8>, String> {
         let bytes = std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()).to_vec();
         Ok(bytes)
     }
+}
+
+pub(crate) fn create_d3d11_device_with_warp_fallback() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
+    unsafe {
+        let mut dev = None;
+        let mut ctx = None;
+        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let res = D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            None,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut dev),
+            None,
+            Some(&mut ctx),
+        );
+        if res.is_err() || dev.is_none() {
+            dev = None;
+            ctx = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )?;
+        }
+        Ok((dev.unwrap(), ctx.unwrap()))
+    }
+}
+
+pub(crate) struct HwndSwapchainBundle {
+    pub swap_chain: IDXGISwapChain1,
+    pub dcomp: Option<IDCompositionDevice>,
+    pub target: Option<IDCompositionTarget>,
+    pub visual: Option<IDCompositionVisual>,
+}
+
+pub(crate) fn update_dcomp_visual_size(
+    dcomp: &Option<IDCompositionDevice>,
+    visual: &Option<IDCompositionVisual>,
+    render_w: u32,
+    render_h: u32,
+    dest_w: f32,
+    dest_h: f32,
+) {
+    let (Some(dc), Some(vis)) = (dcomp.as_ref(), visual.as_ref()) else {
+        return;
+    };
+    unsafe {
+        let dw = dest_w.max(1.0);
+        let dh = dest_h.max(1.0);
+        let _ = vis.SetBitmapInterpolationMode(
+            windows::Win32::Graphics::DirectComposition::DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
+        );
+        let mat = windows::Foundation::Numerics::Matrix3x2 {
+            M11: dw / (render_w.max(1) as f32),
+            M12: 0.0,
+            M21: 0.0,
+            M22: dh / (render_h.max(1) as f32),
+            M31: 0.0,
+            M32: 0.0,
+        };
+        let _ = vis.SetTransform2(&mat);
+        let _ = dc.Commit();
+    }
+}
+
+pub(crate) fn create_hwnd_swapchain_with_dcomp_fallback(
+    device: &ID3D11Device,
+    hwnd: HWND,
+    w: u32,
+    h: u32,
+) -> Result<HwndSwapchainBundle, String> {
+    unsafe {
+        let dxgi_dev: IDXGIDevice = device.cast().map_err(|e| format!("cast IDXGIDevice: {e}"))?;
+        let factory: IDXGIFactory2 =
+            CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("CreateDXGIFactory2: {e}"))?;
+
+        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            ..Default::default()
+        };
+
+        let try_dcomp = || -> Result<HwndSwapchainBundle, String> {
+            let swap_chain = factory
+                .CreateSwapChainForComposition(device, &sc_desc, None)
+                .map_err(|e| format!("CreateSwapChainForComposition: {e}"))?;
+            let dcomp: IDCompositionDevice =
+                DCompositionCreateDevice(&dxgi_dev).map_err(|e| format!("DCompositionCreateDevice: {e}"))?;
+            let target = dcomp
+                .CreateTargetForHwnd(hwnd, true)
+                .map_err(|e| format!("CreateTargetForHwnd: {e}"))?;
+            let visual = dcomp.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
+            visual
+                .SetContent(&swap_chain)
+                .map_err(|e| format!("SetContent: {e}"))?;
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            if GetClientRect(hwnd, &mut rc).is_ok() {
+                let dest_w = (rc.right - rc.left).max(1) as f32;
+                let dest_h = (rc.bottom - rc.top).max(1) as f32;
+                if (dest_w as u32) != w || (dest_h as u32) != h {
+                    let _ = visual.SetBitmapInterpolationMode(
+                        windows::Win32::Graphics::DirectComposition::DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    );
+                    let mat = windows::Foundation::Numerics::Matrix3x2 {
+                        M11: dest_w / (w as f32),
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: dest_h / (h as f32),
+                        M31: 0.0,
+                        M32: 0.0,
+                    };
+                    let _ = visual.SetTransform2(&mat);
+                }
+            }
+            target.SetRoot(&visual).map_err(|e| format!("SetRoot: {e}"))?;
+            dcomp.Commit().map_err(|e| format!("dcomp.Commit: {e}"))?;
+            Ok(HwndSwapchainBundle {
+                swap_chain,
+                dcomp: Some(dcomp),
+                target: Some(target),
+                visual: Some(visual),
+            })
+        };
+
+        match try_dcomp() {
+            Ok(bundle) => Ok(bundle),
+            Err(dcomp_err) => {
+                // Fallback for RDP / virtual GPUs / older drivers where DirectComposition fails:
+                // clear WS_EX_NOREDIRECTIONBITMAP and use standard HWND swapchain.
+                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                if (ex & (WS_EX_NOREDIRECTIONBITMAP.0 as i32)) != 0 {
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOREDIRECTIONBITMAP.0 as i32));
+                }
+                let sc_hwnd_flip = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: w,
+                    Height: h,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                    ..Default::default()
+                };
+                let sc = factory
+                    .CreateSwapChainForHwnd(device, hwnd, &sc_hwnd_flip, None, None)
+                    .or_else(|_| {
+                        let sc_hwnd_legacy = DXGI_SWAP_CHAIN_DESC1 {
+                            SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
+                            ..sc_hwnd_flip
+                        };
+                        factory.CreateSwapChainForHwnd(device, hwnd, &sc_hwnd_legacy, None, None)
+                    })
+                    .map_err(|e| format!("{dcomp_err}; CreateSwapChainForHwnd fallback: {e}"))?;
+                Ok(HwndSwapchainBundle {
+                    swap_chain: sc,
+                    dcomp: None,
+                    target: None,
+                    visual: None,
+                })
+            }
+        }
+    }
+}
+
+fn compile_hlsl(entry: &[u8], target: &[u8]) -> Result<Vec<u8>, String> {
+    compile_hlsl_src(HLSL_SRC, Some(b"gradient_waves.hlsl\0"), entry, target)
 }
 
 #[inline]
@@ -494,35 +706,7 @@ pub struct GpuWavesRenderer {
 
 impl GpuWavesRenderer {
     fn create_device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
-        unsafe {
-            let mut dev = None;
-            let mut ctx = None;
-            let res = D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut dev),
-                None,
-                Some(&mut ctx),
-            );
-            if res.is_err() || dev.is_none() {
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_WARP,
-                    None,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut dev),
-                    None,
-                    Some(&mut ctx),
-                )?;
-            }
-            Ok((dev.unwrap(), ctx.unwrap()))
-        }
+        create_d3d11_device_with_warp_fallback()
     }
 
     /// Creates a live hardware D3D11 + DirectComposition wallpaper renderer attached to `hwnd`.
@@ -531,57 +715,30 @@ impl GpuWavesRenderer {
         let h = height.max(64);
         unsafe {
             let (device, ctx) = Self::create_device().map_err(|e| format!("D3D11CreateDevice: {e}"))?;
-            let dxgi_dev: IDXGIDevice = device.cast().map_err(|e| format!("cast IDXGIDevice: {e}"))?;
-            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
-                .map_err(|e| format!("CreateDXGIFactory2: {e}"))?;
-            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: w,
-                Height: h,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                ..Default::default()
-            };
-            let swap_chain = factory
-                .CreateSwapChainForComposition(&device, &sc_desc, None)
-                .map_err(|e| format!("CreateSwapChainForComposition: {e}"))?;
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev)
-                .map_err(|e| format!("DCompositionCreateDevice: {e}"))?;
-            let target = dcomp.CreateTargetForHwnd(hwnd, true).map_err(|e| format!("CreateTargetForHwnd: {e}"))?;
-            let visual = dcomp.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
-            visual.SetContent(&swap_chain).map_err(|e| format!("SetContent: {e}"))?;
-            let mut rc = windows::Win32::Foundation::RECT::default();
-            if windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc).is_ok() {
-                let dest_w = (rc.right - rc.left).max(1) as f32;
-                let dest_h = (rc.bottom - rc.top).max(1) as f32;
-                if (dest_w as u32) != w || (dest_h as u32) != h {
-                    let _ = visual.SetBitmapInterpolationMode(
-                        windows::Win32::Graphics::DirectComposition::DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    );
-                    let mat = windows::Foundation::Numerics::Matrix3x2 {
-                        M11: dest_w / (w as f32),
-                        M12: 0.0,
-                        M21: 0.0,
-                        M22: dest_h / (h as f32),
-                        M31: 0.0,
-                        M32: 0.0,
-                    };
-                    let _ = visual.SetTransform2(&mat);
-                }
-            }
-            target.SetRoot(&visual).map_err(|e| format!("SetRoot: {e}"))?;
-            dcomp.Commit().map_err(|e| format!("dcomp.Commit: {e}"))?;
-
-            let backbuf: ID3D11Texture2D = swap_chain.GetBuffer(0).map_err(|e| format!("GetBuffer: {e}"))?;
+            let bundle = create_hwnd_swapchain_with_dcomp_fallback(&device, hwnd, w, h)?;
+            let backbuf: ID3D11Texture2D = bundle.swap_chain.GetBuffer(0).map_err(|e| format!("GetBuffer: {e}"))?;
             let mut rtv = None;
             device.CreateRenderTargetView(&backbuf, None, Some(&mut rtv)).map_err(|e| format!("CreateRTV: {e}"))?;
 
-            Self::finish_init(device, ctx, Some(swap_chain), None, Some(dcomp), Some(target), Some(visual), rtv.unwrap(), w, h, preset, color_rgb)
+            Self::finish_init(
+                device,
+                ctx,
+                Some(bundle.swap_chain),
+                None,
+                bundle.dcomp,
+                bundle.target,
+                bundle.visual,
+                rtv.unwrap(),
+                w,
+                h,
+                preset,
+                color_rgb,
+            )
         }
+    }
+
+    pub fn update_output_size(&self, dest_w: f32, dest_h: f32) {
+        update_dcomp_visual_size(&self._dcomp, &self._visual, self.width, self.height, dest_w, dest_h);
     }
 
     /// Creates an offscreen D3D11 GPU renderer for exact PNG visual QA captures (`--capture-waves`).
@@ -824,14 +981,18 @@ impl GpuWavesRenderer {
         let z_far = 16.5f32;
         let x_half_span = (z_far / 1.32) * aspect * 1.28;
         let mut spikes_arr = [[-100.0f32, -100.0, -1.0, 0.0]; MAX_SPIKES];
+        let mut has_active_spikes = false;
         for (i, sp) in self.spikes.iter().enumerate() {
             spikes_arr[i] = [sp.wx, sp.wz, sp.age, sp.strength];
+            if sp.age >= 0.0 && sp.age < 3.6 {
+                has_active_spikes = true;
+            }
         }
 
         let cb_data = WaveConstants {
             u_time_res: [self.anim_time, self.width as f32, self.height as f32, aspect],
             u_color: [self.cur_color[0], self.cur_color[1], self.cur_color[2], self.cur_relief],
-            u_params: [self.cur_amp, self.cur_swell, self.cur_light, self.cur_speed],
+            u_params: [self.cur_amp, self.cur_swell, self.cur_light, if has_active_spikes { 1.0 } else { 0.0 }],
             u_mouse: [self.mouse_wx, self.mouse_wz, self.mouse_hover, self.mouse_vel],
             u_grid: [GRID_X as f32, GRID_Z as f32, x_half_span, z_far],
             u_spikes: spikes_arr,

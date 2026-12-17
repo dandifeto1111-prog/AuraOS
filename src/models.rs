@@ -613,12 +613,417 @@ pub struct CustomEntry {
     pub cover_path: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedDockApp {
+    pub name: String,
+    pub target: String,
+    #[serde(default)]
+    pub icon_path: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CustomItemsStore {
     pub dev_ai_items: Vec<CustomEntry>,
     pub custom_games: Vec<CustomEntry>,
     #[serde(default)]
     pub custom_wallpapers: Vec<CustomEntry>,
+    #[serde(default)]
+    pub pinned_dock_apps: Vec<PinnedDockApp>,
+    #[serde(default)]
+    pub dock_pins_initialized: bool,
+}
+
+pub fn normalize_dock_stem(path_or_name: &str) -> String {
+    let trimmed = path_or_name.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let file_part = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let low = file_part.to_ascii_lowercase();
+    let stem = low
+        .strip_suffix(".exe")
+        .or_else(|| low.strip_suffix(".lnk"))
+        .or_else(|| low.strip_suffix(".url"))
+        .or_else(|| low.strip_suffix(".bat"))
+        .or_else(|| low.strip_suffix(".cmd"))
+        .unwrap_or(&low);
+    match stem {
+        "update" | "launcher" | "setup" | "app" | "bin" | "helper" => String::new(),
+        other => other.to_string(),
+    }
+}
+
+impl CustomItemsStore {
+    pub const MAX_DOCK_PINS: usize = 16;
+
+    pub fn dock_pin_matches(pin: &PinnedDockApp, target: &str, name: &str) -> bool {
+        let pt = pin.target.trim();
+        let tt = target.trim();
+        if !pt.is_empty() && !tt.is_empty() && pt.eq_ignore_ascii_case(tt) {
+            return true;
+        }
+        let pn = pin.name.trim();
+        let nn = name.trim();
+        if !pn.is_empty() && !nn.is_empty() && pn.eq_ignore_ascii_case(nn) {
+            return true;
+        }
+        let pin_t_stem = normalize_dock_stem(pt);
+        let pin_n_stem = normalize_dock_stem(pn);
+        let tgt_stem = normalize_dock_stem(tt);
+        let name_stem = normalize_dock_stem(nn);
+        if !pin_t_stem.is_empty() && ((!tgt_stem.is_empty() && pin_t_stem == tgt_stem) || (!name_stem.is_empty() && pin_t_stem == name_stem)) {
+            return true;
+        }
+        if !pin_n_stem.is_empty() && ((!tgt_stem.is_empty() && pin_n_stem == tgt_stem) || (!name_stem.is_empty() && pin_n_stem == name_stem)) {
+            return true;
+        }
+        false
+    }
+
+    pub fn find_dock_pin_index(&self, target: &str, name: &str) -> Option<usize> {
+        self.pinned_dock_apps
+            .iter()
+            .position(|pin| Self::dock_pin_matches(pin, target, name))
+    }
+
+    pub fn is_pinned_in_dock(&self, target: &str, name: &str) -> bool {
+        self.find_dock_pin_index(target, name).is_some()
+    }
+
+    pub fn pin_dock_app(&mut self, name: String, target: String, icon_path: String) -> bool {
+        self.dock_pins_initialized = true;
+        let trimmed_target = target.trim().to_string();
+        if trimmed_target.is_empty()
+            || self.pinned_dock_apps.len() >= Self::MAX_DOCK_PINS
+            || self.find_dock_pin_index(&trimmed_target, &name).is_some()
+        {
+            return false;
+        }
+        let clean_name = if name.trim().is_empty() {
+            std::path::Path::new(&trimmed_target)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("App")
+                .to_string()
+        } else {
+            name.trim().to_string()
+        };
+        let clean_icon = if icon_path.trim().is_empty() {
+            trimmed_target.clone()
+        } else {
+            icon_path.trim().to_string()
+        };
+        self.pinned_dock_apps.push(PinnedDockApp {
+            name: clean_name,
+            target: trimmed_target,
+            icon_path: clean_icon,
+        });
+        true
+    }
+
+    pub fn unpin_dock_app(&mut self, target: &str, name: &str) -> bool {
+        self.dock_pins_initialized = true;
+        if let Some(idx) = self.find_dock_pin_index(target, name) {
+            self.pinned_dock_apps.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_dock_pin(&mut self, target: &str, name: &str, delta: i32) -> bool {
+        let Some(idx) = self.find_dock_pin_index(target, name) else {
+            return false;
+        };
+        if self.pinned_dock_apps.len() < 2 || delta == 0 {
+            return false;
+        }
+        let max_idx = (self.pinned_dock_apps.len() - 1) as isize;
+        let next_idx = (idx as isize + delta as isize).clamp(0, max_idx) as usize;
+        if next_idx == idx {
+            return false;
+        }
+        let item = self.pinned_dock_apps.remove(idx);
+        self.pinned_dock_apps.insert(next_idx, item);
+        true
+    }
+
+    pub fn seed_default_dock_pins(&mut self, all_apps: &[AppEntry]) -> bool {
+        if self.dock_pins_initialized || all_apps.is_empty() {
+            return false;
+        }
+        let fav_keys = [
+            "auraspotify",
+            "auramusic",
+            "auratube",
+            "antigravity",
+            "edge",
+            "chrome",
+            "discord",
+            "spotify",
+            "steam",
+        ];
+        for app in all_apps {
+            if self.pinned_dock_apps.len() >= 6 {
+                break;
+            }
+            let low = app.name.to_lowercase();
+            if !fav_keys.iter().any(|k| low.contains(k)) {
+                continue;
+            }
+            if self.is_pinned_in_dock(&app.target, &app.name) {
+                continue;
+            }
+            let icon = if app.icon_path.trim().is_empty() {
+                app.target.clone()
+            } else {
+                app.icon_path.clone()
+            };
+            self.pinned_dock_apps.push(PinnedDockApp {
+                name: app.name.clone(),
+                target: app.target.clone(),
+                icon_path: icon,
+            });
+        }
+        self.dock_pins_initialized = true;
+        true
+    }
+
+    pub fn reset_default_dock_pins(&mut self, all_apps: &[AppEntry]) {
+        self.pinned_dock_apps.clear();
+        self.dock_pins_initialized = false;
+        self.seed_default_dock_pins(all_apps);
+        self.dock_pins_initialized = true;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LaunchpadCategory {
+    #[default]
+    All,
+    Aura,
+    Apps,
+    Games,
+    DevAi,
+    Media,
+    System,
+    Pinned,
+}
+
+impl LaunchpadCategory {
+    pub const ALL: [LaunchpadCategory; 8] = [
+        LaunchpadCategory::All,
+        LaunchpadCategory::Aura,
+        LaunchpadCategory::Apps,
+        LaunchpadCategory::Games,
+        LaunchpadCategory::DevAi,
+        LaunchpadCategory::Media,
+        LaunchpadCategory::System,
+        LaunchpadCategory::Pinned,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Aura => 1,
+            Self::Apps => 2,
+            Self::Games => 3,
+            Self::DevAi => 4,
+            Self::Media => 5,
+            Self::System => 6,
+            Self::Pinned => 7,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Todas",
+            Self::Aura => "AuraOS",
+            Self::Apps => "Apps",
+            Self::Games => "Juegos",
+            Self::DevAi => "Dev / IA",
+            Self::Media => "Media",
+            Self::System => "Sistema",
+            Self::Pinned => "Fijadas",
+        }
+    }
+}
+
+fn fold_latin_char(c: char) -> char {
+    match c {
+        'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'A',
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+        'É' | 'È' | 'Ê' | 'Ë' => 'E',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'Í' | 'Ì' | 'Î' | 'Ï' => 'I',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' => 'O',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+        'Ú' | 'Ù' | 'Û' | 'Ü' => 'U',
+        'ú' | 'ù' | 'û' | 'ü' => 'u',
+        'Ñ' => 'N',
+        'ñ' => 'n',
+        'Ç' => 'C',
+        'ç' => 'c',
+        other => other,
+    }
+}
+
+pub fn launchpad_initial_bucket(name: &str) -> char {
+    let Some(first) = name.trim_start().chars().next() else {
+        return '#';
+    };
+    let folded = fold_latin_char(first).to_ascii_uppercase();
+    if folded.is_ascii_alphabetic() {
+        folded
+    } else {
+        '#'
+    }
+}
+
+pub fn launchpad_sort_key(name: &str) -> String {
+    name.trim()
+        .chars()
+        .map(|c| fold_latin_char(c).to_ascii_lowercase())
+        .collect()
+}
+
+pub fn launchpad_app_matches_category(
+    cat: LaunchpadCategory,
+    name: &str,
+    app_category: &str,
+    is_web: bool,
+    is_game_entry: bool,
+    is_pinned: bool,
+) -> bool {
+    let low = name.to_lowercase();
+    let is_games = || {
+        is_game_entry
+            || app_category.eq_ignore_ascii_case("Game")
+            || [
+                "steam",
+                "epic games",
+                "riot",
+                "valorant",
+                "fortnite",
+                "league of legends",
+                "minecraft",
+                "roblox",
+                "xbox",
+                "battle.net",
+                "ubisoft",
+                "ea app",
+                "origin",
+                "gog galaxy",
+                "rockstar",
+                "playnite",
+                "geforce now",
+            ]
+            .iter()
+            .any(|k| low.contains(k))
+    };
+    let is_aura = || {
+        app_category.eq_ignore_ascii_case("AuraOS")
+            || app_category.eq_ignore_ascii_case("Android")
+            || low.starts_with("aura")
+            || name.eq_ignore_ascii_case("artcraft")
+    };
+    let is_dev_ai = || {
+        is_web
+            || app_category.eq_ignore_ascii_case("Dev")
+            || app_category.eq_ignore_ascii_case("AI")
+            || app_category.eq_ignore_ascii_case("IA Web")
+            || [
+                "code",
+                "visual studio",
+                "git",
+                "terminal",
+                "powershell",
+                "python",
+                "node",
+                "docker",
+                "postman",
+                "wsl",
+                "antigravity",
+                "cursor",
+                "claude",
+                "chatgpt",
+                "gemini",
+                "copilot",
+                "jetbrains",
+                "intellij",
+                "android studio",
+            ]
+            .iter()
+            .any(|k| low.contains(k))
+    };
+    let is_media = || {
+        app_category.eq_ignore_ascii_case("Media")
+            || app_category.eq_ignore_ascii_case("Studio")
+            || [
+                "spotify",
+                "music",
+                "youtube",
+                "vlc",
+                "obs",
+                "audacity",
+                "photoshop",
+                "premiere",
+                "after effects",
+                "illustrator",
+                "blender",
+                "gimp",
+                "davinci",
+                "capcut",
+                "figma",
+                "beats",
+                "artcraft",
+                "media player",
+                "fotos",
+                "photos",
+            ]
+            .iter()
+            .any(|k| low.contains(k))
+    };
+    let is_system = || {
+        app_category.eq_ignore_ascii_case("Sistema")
+            || [
+                "configuración",
+                "settings",
+                "calculadora",
+                "calculator",
+                "panel de control",
+                "control panel",
+                "administrador de tareas",
+                "task manager",
+                "visor de eventos",
+                "registro",
+                "regedit",
+                "herramientas",
+                "seguridad de windows",
+                "windows security",
+                "bloc de notas",
+                "notepad",
+                "paint",
+                "recortes",
+                "snipping",
+            ]
+            .iter()
+            .any(|k| low.contains(k))
+    };
+
+    match cat {
+        LaunchpadCategory::All => true,
+        LaunchpadCategory::Pinned => is_pinned,
+        LaunchpadCategory::Games => is_games(),
+        LaunchpadCategory::Aura => is_aura(),
+        LaunchpadCategory::DevAi => is_dev_ai(),
+        LaunchpadCategory::Media => is_media(),
+        LaunchpadCategory::System => is_system(),
+        LaunchpadCategory::Apps => {
+            !is_game_entry && !is_games() && !is_dev_ai() && !is_system() && !is_aura()
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -934,5 +1339,115 @@ mod tests {
             assert!(!s.bloom_edge_shine);
             assert!(!s.style_windows_apps);
         }
+    }
+
+    #[test]
+    fn dock_pins_pin_unpin_dedup_reorder_and_cap() {
+        let mut store = super::CustomItemsStore::default();
+        assert!(store.pin_dock_app("Chrome".into(), "C:\\Chrome\\chrome.exe".into(), String::new()));
+        // Dedup by target, stem, or name
+        assert!(!store.pin_dock_app("Chrome Duplicate".into(), "c:\\chrome\\chrome.exe".into(), String::new()));
+        assert!(!store.pin_dock_app("chrome".into(), "D:\\Other\\chrome.exe".into(), String::new()));
+
+        assert!(store.pin_dock_app("Code".into(), "C:\\VSCode\\Code.exe".into(), String::new()));
+        assert!(store.pin_dock_app("Discord".into(), "C:\\Discord\\Discord.exe".into(), String::new()));
+        assert_eq!(store.pinned_dock_apps.len(), 3);
+
+        // Move out of bounds at start/end returns false
+        assert!(!store.move_dock_pin("C:\\Chrome\\chrome.exe", "Chrome", -1));
+        assert!(!store.move_dock_pin("C:\\Discord\\Discord.exe", "Discord", 1));
+        assert!(store.move_dock_pin("C:\\Discord\\Discord.exe", "Discord", -1));
+        assert_eq!(store.pinned_dock_apps[1].name, "Discord");
+        assert_eq!(store.pinned_dock_apps[2].name, "Code");
+
+        assert!(store.unpin_dock_app("C:\\Discord\\Discord.exe", "Discord"));
+        assert!(!store.is_pinned_in_dock("C:\\Discord\\Discord.exe", "Discord"));
+        assert_eq!(store.pinned_dock_apps.len(), 2);
+
+        // Fill up to MAX_DOCK_PINS (16) and verify cap
+        for i in 0..20 {
+            let ok = store.pin_dock_app(
+                format!("CustomApp{i}"),
+                format!("C:\\Apps\\app{i}.exe"),
+                String::new(),
+            );
+            if store.pinned_dock_apps.len() <= super::CustomItemsStore::MAX_DOCK_PINS && ok {
+                assert!(store.pinned_dock_apps.len() <= super::CustomItemsStore::MAX_DOCK_PINS);
+            }
+        }
+        assert_eq!(store.pinned_dock_apps.len(), super::CustomItemsStore::MAX_DOCK_PINS);
+    }
+
+    #[test]
+    fn dock_pins_seed_respects_empty_after_unpin_and_legacy_json() {
+        let legacy_json = r#"{"dev_ai_items":[],"custom_games":[],"custom_wallpapers":[]}"#;
+        let mut store: super::CustomItemsStore = serde_json::from_str(legacy_json).unwrap();
+        assert!(!store.dock_pins_initialized);
+        assert!(store.pinned_dock_apps.is_empty());
+
+        let apps = vec![
+            super::AppEntry {
+                name: "Google Chrome".into(),
+                target: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe".into(),
+                icon_path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe".into(),
+                category: "App".into(),
+                is_web: false,
+                is_custom: false,
+                custom_id: None,
+            },
+            super::AppEntry {
+                name: "Notepad".into(),
+                target: "C:\\Windows\\notepad.exe".into(),
+                icon_path: "C:\\Windows\\notepad.exe".into(),
+                category: "App".into(),
+                is_web: false,
+                is_custom: false,
+                custom_id: None,
+            },
+        ];
+
+        assert!(store.seed_default_dock_pins(&apps));
+        assert!(store.dock_pins_initialized);
+        assert_eq!(store.pinned_dock_apps.len(), 1);
+        assert_eq!(store.pinned_dock_apps[0].name, "Google Chrome");
+
+        // Unpin all and verify seed_default_dock_pins does NOT re-add
+        assert!(store.unpin_dock_app(&apps[0].target, &apps[0].name));
+        assert!(store.pinned_dock_apps.is_empty());
+        assert!(!store.seed_default_dock_pins(&apps));
+        assert!(store.pinned_dock_apps.is_empty());
+
+        let roundtrip: super::CustomItemsStore =
+            serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        assert!(roundtrip.dock_pins_initialized);
+        assert!(roundtrip.pinned_dock_apps.is_empty());
+    }
+
+    #[test]
+    fn launchpad_initial_bucket_normalizes_accents_and_symbols() {
+        assert_eq!(super::launchpad_initial_bucket("Ábaco"), 'A');
+        assert_eq!(super::launchpad_initial_bucket("Épico"), 'E');
+        assert_eq!(super::launchpad_initial_bucket("Ñandú"), 'N');
+        assert_eq!(super::launchpad_initial_bucket("  chrome"), 'C');
+        assert_eq!(super::launchpad_initial_bucket("7-Zip"), '#');
+        assert_eq!(super::launchpad_initial_bucket(""), '#');
+        assert_eq!(super::launchpad_sort_key("Ñandú Ágil"), "nandu agil");
+    }
+
+    #[test]
+    fn launchpad_category_classification_covers_all_buckets() {
+        use super::{launchpad_app_matches_category as matches_cat, LaunchpadCategory as Cat};
+        assert!(matches_cat(Cat::Aura, "AuraFiles", "AuraOS", false, false, false));
+        assert!(matches_cat(Cat::Apps, "Google Chrome", "App", false, false, false));
+        assert!(!matches_cat(Cat::Apps, "Steam", "App", false, false, false));
+        assert!(matches_cat(Cat::Games, "Fortnite", "Game", false, true, false));
+        assert!(matches_cat(Cat::Games, "Steam", "App", false, false, false));
+        assert!(matches_cat(Cat::DevAi, "Visual Studio Code", "Dev", false, false, false));
+        assert!(matches_cat(Cat::DevAi, "ChatGPT", "App", true, false, false));
+        assert!(matches_cat(Cat::Media, "Spotify", "Media", false, false, false));
+        assert!(matches_cat(Cat::System, "Calculadora", "Sistema", false, false, false));
+        assert!(matches_cat(Cat::Pinned, "Discord", "App", false, false, true));
+        assert!(!matches_cat(Cat::Pinned, "Discord", "App", false, false, false));
+        assert!(matches_cat(Cat::All, "Cualquier App", "App", false, false, false));
     }
 }

@@ -13,7 +13,7 @@
 use aura_os::gradient_waves;
 use aura_os::holo_mosaic;
 use aura_os::holo_mosaic_gpu::GpuHoloRenderer;
-use aura_os::models::load_settings;
+use aura_os::models::{app_data_dir, load_settings};
 use aura_os::reactbits_gpu::GpuReactBitsRenderer;
 use aura_os::reactbits_shaders;
 use aura_os::renderer::{GpuEngine, Rect, WindowSurface};
@@ -41,16 +41,22 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetParent, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    WindowFromPoint, HWND_BOTTOM, HWND_MESSAGE, HWND_TOP, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_DESTROY, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    GetMessageW, GetSystemMetrics, IsWindow, KillTimer, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetParent, SetTimer, ShowWindow, TranslateMessage,
+    WindowFromPoint, HWND_MESSAGE, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_TIMER, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_WATCHDOG: usize = 1;
 const TIMER_WAVES_FRAME: usize = 2;
+
+fn log_worker_error(context: &str, err: &str) {
+    let dir = app_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("AuraWallpaper.log"), format!("[AuraWallpaper] {context}: {err}\n"));
+    eprintln!("[AuraWallpaper] {context}: {err}");
+}
 
 enum WorkerBackend {
     Video {
@@ -87,6 +93,7 @@ enum WorkerBackend {
 struct WpRuntime {
     hwnd: HWND,
     ipc_hwnd: HWND,
+    mounted_parent: HWND,
     backend: WorkerBackend,
     parent_pid: u32,
     screen_w: i32,
@@ -112,14 +119,13 @@ fn is_on_battery() -> bool {
 fn shader_render_budget(sw: i32, sh: i32, perf_mode: bool) -> (u32, u32, u32) {
     let on_bat = is_on_battery();
     if perf_mode || on_bat {
-        let rw = (sw.max(640) as u32 / 2).clamp(640, 1024);
-        let rh = (sh.max(360) as u32 / 2).clamp(360, 576);
-        let ms = if on_bat { 50 } else { 45 };
-        (rw, rh, ms)
+        let rw = (sw.max(640) as u32 / 2).clamp(640, 960);
+        let rh = (sh.max(360) as u32 / 2).clamp(360, 540);
+        (rw, rh, 55)
     } else {
-        let rw = ((sw.max(1280) as u32 * 3) / 4).clamp(960, 1440);
-        let rh = ((sh.max(720) as u32 * 3) / 4).clamp(540, 810);
-        (rw, rh, 33)
+        let rw = ((sw.max(1280) as u32 * 2) / 3).clamp(800, 1280);
+        let rh = ((sh.max(720) as u32 * 2) / 3).clamp(450, 720);
+        (rw, rh, 40)
     }
 }
 
@@ -507,9 +513,22 @@ unsafe extern "system" fn wp_worker_proc(
                                 }
                             }
                         }
+                        if rt.mounted_parent.is_invalid() || !IsWindow(rt.mounted_parent).as_bool() {
+                            if let Some(target) =
+                                wallpaper::attach_wallpaper_window_to_desktop(rt.hwnd, rt.screen_w, rt.screen_h)
+                            {
+                                rt.mounted_parent = target.parent;
+                            }
+                        }
                         if rt.trim_countdown > 0 {
                             rt.trim_countdown -= 1;
                             if rt.trim_countdown == 0 {
+                                match &rt.backend {
+                                    WorkerBackend::Waves { renderer, .. } => renderer.trim_gpu(),
+                                    WorkerBackend::Holo { renderer, .. } => renderer.trim_gpu(),
+                                    WorkerBackend::ReactBits { renderer, .. } => renderer.trim_gpu(),
+                                    WorkerBackend::Video { gpu, .. } => gpu.trim_gpu(),
+                                }
                                 win32_shell::trim_own_working_set();
                             }
                         }
@@ -520,6 +539,47 @@ unsafe extern "system" fn wp_worker_proc(
             if should_exit {
                 let _ = PostMessageW(hwnd, wallpaper::WM_AURA_WP_QUIT, WPARAM(0), LPARAM(0));
             }
+            return LRESULT(0);
+        }
+        WM_DISPLAYCHANGE => {
+            WP_RT.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        let sw = GetSystemMetrics(SM_CXSCREEN).max(640);
+                        let sh = GetSystemMetrics(SM_CYSCREEN).max(360);
+                        rt.screen_w = sw;
+                        rt.screen_h = sh;
+                        if let Some(target) =
+                            wallpaper::attach_wallpaper_window_to_desktop(rt.hwnd, sw, sh)
+                        {
+                            rt.mounted_parent = target.parent;
+                        }
+                        match &mut rt.backend {
+                            WorkerBackend::Waves { renderer, .. } => {
+                                renderer.update_output_size(sw as f32, sh as f32);
+                                if !rt.paused {
+                                    renderer.render_frame(0.0, 0);
+                                }
+                            }
+                            WorkerBackend::Holo { renderer, .. } => {
+                                renderer.update_output_size(sw as f32, sh as f32);
+                                if !rt.paused {
+                                    renderer.render_frame(0.0, 0);
+                                }
+                            }
+                            WorkerBackend::ReactBits { renderer, .. } => {
+                                renderer.update_output_size(sw as f32, sh as f32);
+                                if !rt.paused {
+                                    renderer.render_frame(0.0, 0);
+                                }
+                            }
+                            WorkerBackend::Video { gpu, surf, .. } => {
+                                surf.ensure_size(gpu, sw as u32, sh as u32);
+                            }
+                        }
+                    }
+                }
+            });
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -574,6 +634,7 @@ fn create_worker_windows(sw: i32, sh: i32) -> Option<(HWND, HWND)> {
         .unwrap_or_default();
 
         let title = to_wide("AuraWallpaperWorker");
+        // Keep top-level until swapchain/DComp target is created; caller attaches to WorkerW/Progman afterwards.
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             PCWSTR(cls_w.as_ptr()),
@@ -589,13 +650,6 @@ fn create_worker_windows(sw: i32, sh: i32) -> Option<(HWND, HWND)> {
             None,
         )
         .ok()?;
-
-        if let Some(workerw) = wallpaper::find_desktop_workerw() {
-            let _ = SetParent(hwnd, workerw);
-            let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, sw, sh, SWP_NOACTIVATE);
-        } else {
-            let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, sw, sh, SWP_NOACTIVATE);
-        }
         Some((hwnd, ipc_hwnd))
     }
 }
@@ -825,14 +879,21 @@ fn main() {
 
             let (rw, rh, frame_ms) = shader_render_budget(sw, sh, perf_mode);
 
-            let Ok(mut renderer) = GpuWavesRenderer::new_for_hwnd(hwnd, rw, rh, preset, color) else {
-                let _ = DestroyWindow(hwnd);
-                if !ipc_hwnd.is_invalid() {
-                    let _ = DestroyWindow(ipc_hwnd);
+            let mut renderer = match GpuWavesRenderer::new_for_hwnd(hwnd, rw, rh, preset, color) {
+                Ok(r) => r,
+                Err(e) => {
+                    log_worker_error("Waves GPU init", &e);
+                    let _ = DestroyWindow(hwnd);
+                    if !ipc_hwnd.is_invalid() {
+                        let _ = DestroyWindow(ipc_hwnd);
+                    }
+                    std::process::exit(1);
                 }
-                return;
             };
             renderer.render_frame(0.016, 0);
+            let mounted_parent = wallpaper::attach_wallpaper_window_to_desktop(hwnd, sw, sh)
+                .map(|t| t.parent)
+                .unwrap_or_default();
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
             let m_set = to_wide("WM_AURAOS_SETTINGS_CHANGED");
@@ -842,6 +903,7 @@ fn main() {
                 *cell.borrow_mut() = Some(WpRuntime {
                     hwnd,
                     ipc_hwnd,
+                    mounted_parent,
                     backend: WorkerBackend::Waves {
                         renderer,
                         last_tick: Instant::now(),
@@ -890,7 +952,7 @@ fn main() {
             } else {
                 None
             };
-            let Ok(mut renderer) = GpuHoloRenderer::new_for_hwnd(
+            let mut renderer = match GpuHoloRenderer::new_for_hwnd(
                 hwnd,
                 rw,
                 rh,
@@ -898,14 +960,21 @@ fn main() {
                 Some(settings.holo_speed),
                 sat,
                 &settings.holo_filter,
-            ) else {
-                let _ = DestroyWindow(hwnd);
-                if !ipc_hwnd.is_invalid() {
-                    let _ = DestroyWindow(ipc_hwnd);
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    log_worker_error("HoloMosaic GPU init", &e);
+                    let _ = DestroyWindow(hwnd);
+                    if !ipc_hwnd.is_invalid() {
+                        let _ = DestroyWindow(ipc_hwnd);
+                    }
+                    std::process::exit(1);
                 }
-                return;
             };
             renderer.render_frame(0.016, 0);
+            let mounted_parent = wallpaper::attach_wallpaper_window_to_desktop(hwnd, sw, sh)
+                .map(|t| t.parent)
+                .unwrap_or_default();
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
             let m_set = to_wide("WM_AURAOS_SETTINGS_CHANGED");
@@ -915,6 +984,7 @@ fn main() {
                 *cell.borrow_mut() = Some(WpRuntime {
                     hwnd,
                     ipc_hwnd,
+                    mounted_parent,
                     backend: WorkerBackend::Holo {
                         renderer,
                         last_tick: Instant::now(),
@@ -957,14 +1027,21 @@ fn main() {
             let preset = reactbits_shaders::preset_by_key(&rb_key).unwrap_or(&reactbits_shaders::PRESETS[0]);
             let (rw, rh, frame_ms) = shader_render_budget(sw, sh, perf_mode);
 
-            let Ok(mut renderer) = GpuReactBitsRenderer::new_for_hwnd(hwnd, rw, rh, preset) else {
-                let _ = DestroyWindow(hwnd);
-                if !ipc_hwnd.is_invalid() {
-                    let _ = DestroyWindow(ipc_hwnd);
+            let mut renderer = match GpuReactBitsRenderer::new_for_hwnd(hwnd, rw, rh, preset) {
+                Ok(r) => r,
+                Err(e) => {
+                    log_worker_error("ReactBits GPU init", &e);
+                    let _ = DestroyWindow(hwnd);
+                    if !ipc_hwnd.is_invalid() {
+                        let _ = DestroyWindow(ipc_hwnd);
+                    }
+                    std::process::exit(1);
                 }
-                return;
             };
             renderer.render_frame(0.016, 0);
+            let mounted_parent = wallpaper::attach_wallpaper_window_to_desktop(hwnd, sw, sh)
+                .map(|t| t.parent)
+                .unwrap_or_default();
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
             let m_set = to_wide("WM_AURAOS_SETTINGS_CHANGED");
@@ -974,6 +1051,7 @@ fn main() {
                 *cell.borrow_mut() = Some(WpRuntime {
                     hwnd,
                     ipc_hwnd,
+                    mounted_parent,
                     backend: WorkerBackend::ReactBits {
                         renderer,
                         last_tick: Instant::now(),
@@ -1012,15 +1090,27 @@ fn main() {
         if video_path.is_empty() || !std::path::Path::new(&video_path).exists() {
             return;
         }
-        let Ok(mut gpu) = GpuEngine::new() else {
-            return;
+        let mut gpu = match GpuEngine::new() {
+            Ok(g) => g,
+            Err(e) => {
+                log_worker_error("Video GpuEngine init", &format!("{e:?}"));
+                std::process::exit(1);
+            }
         };
         let Some((hwnd, ipc_hwnd)) = create_worker_windows(sw, sh) else {
-            return;
+            log_worker_error("Video create_worker_windows", "failed to create HWND");
+            std::process::exit(1);
         };
-        let Ok(mut surf) = WindowSurface::new(&gpu, hwnd, sw as u32, sh as u32) else {
-            let _ = DestroyWindow(hwnd);
-            return;
+        let mut surf = match WindowSurface::new(&gpu, hwnd, sw as u32, sh as u32) {
+            Ok(s) => s,
+            Err(e) => {
+                log_worker_error("Video WindowSurface init", &format!("{e:?}"));
+                let _ = DestroyWindow(hwnd);
+                if !ipc_hwnd.is_invalid() {
+                    let _ = DestroyWindow(ipc_hwnd);
+                }
+                std::process::exit(1);
+            }
         };
 
         let wf = sw as f32;
@@ -1028,6 +1118,9 @@ fn main() {
         surf.draw(&mut gpu, |ctx| {
             ctx.fill_rrect(Rect::new(0.0, 0.0, wf, hf), 0.0, theme::CANVAS);
         });
+        let mounted_parent = wallpaper::attach_wallpaper_window_to_desktop(hwnd, sw, sh)
+            .map(|t| t.parent)
+            .unwrap_or_default();
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
         let low_pow = perf_mode || is_on_battery();
@@ -1078,6 +1171,7 @@ fn main() {
             *cell.borrow_mut() = Some(WpRuntime {
                 hwnd,
                 ipc_hwnd,
+                mounted_parent,
                 backend: WorkerBackend::Video {
                     gpu,
                     surf,

@@ -7,35 +7,23 @@
 //! waves/flares/twirls, offscreen PNG capture for QA, and `verify_all_shaders()` for CI/QA.
 
 use crate::reactbits_shaders::{self, ReactBitsPreset};
-use crate::win32_shell::to_wide;
-use std::ffi::c_void;
 use std::path::Path;
-use windows::core::{Interface, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND};
-use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-};
+use windows::core::Interface;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
-    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VertexShader,
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ,
-    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
-    D3D11_USAGE_STAGING, D3D11_VIEWPORT,
+    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState,
+    ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
+    D3D11_BIND_RENDER_TARGET, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
+    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+    D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
-};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1,
-    DXGI_CREATE_FACTORY_FLAGS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice3, IDXGISwapChain1};
 
 pub const MAX_CLICKS: usize = 6;
 const CLICK_LIFE: f32 = 3.5;
@@ -1538,58 +1526,10 @@ fn shader_body_for_key(key: &str) -> &'static str {
     }
 }
 
-type D3DCompileFn = unsafe extern "system" fn(
-    p_src_data: *const c_void,
-    src_data_size: usize,
-    p_source_name: PCSTR,
-    p_defines: *const c_void,
-    p_include: *const c_void,
-    p_entry_point: PCSTR,
-    p_target: PCSTR,
-    flags1: u32,
-    flags2: u32,
-    pp_code: *mut Option<ID3DBlob>,
-    pp_error_msgs: *mut Option<ID3DBlob>,
-) -> windows::core::HRESULT;
-
 fn compile_hlsl(src: &str, entry: &str, target: &str) -> Result<Vec<u8>, String> {
-    unsafe {
-        let dll_name = to_wide("d3dcompiler_47.dll");
-        let hmod = LoadLibraryW(PCWSTR(dll_name.as_ptr())).map_err(|e| format!("LoadLibrary d3dcompiler_47: {e}"))?;
-        let proc = GetProcAddress(hmod, windows::core::s!("D3DCompile"))
-            .ok_or_else(|| "D3DCompile not found".to_string())?;
-        let d3d_compile: D3DCompileFn = std::mem::transmute(proc);
-
-        let entry_c = std::ffi::CString::new(entry).unwrap();
-        let target_c = std::ffi::CString::new(target).unwrap();
-        let mut blob: Option<ID3DBlob> = None;
-        let mut err_blob: Option<ID3DBlob> = None;
-        let hr = d3d_compile(
-            src.as_ptr() as *const c_void,
-            src.len(),
-            PCSTR::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-            PCSTR(entry_c.as_ptr() as *const u8),
-            PCSTR(target_c.as_ptr() as *const u8),
-            1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
-            0,
-            &mut blob,
-            &mut err_blob,
-        );
-        if hr.is_err() {
-            let msg = err_blob
-                .map(|b| {
-                    let slice = std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
-                    String::from_utf8_lossy(slice).into_owned()
-                })
-                .unwrap_or_else(|| format!("HRESULT 0x{:08X}", hr.0 as u32));
-            return Err(format!("HLSL compile {entry}/{target} failed: {msg}"));
-        }
-        let b = blob.ok_or_else(|| "empty shader blob".to_string())?;
-        let slice = std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
-        Ok(slice.to_vec())
-    }
+    let entry_c = std::ffi::CString::new(entry).unwrap();
+    let target_c = std::ffi::CString::new(target).unwrap();
+    crate::waves_gpu::compile_hlsl_src(src, None, entry_c.as_bytes_with_nul(), target_c.as_bytes_with_nul())
 }
 
 /// Compiles ALL 16 React Bits HLSL pixel shaders (plus shared vertex shader) via `d3dcompiler_47.dll`.
@@ -1651,36 +1591,8 @@ pub struct GpuReactBitsRenderer {
 
 impl GpuReactBitsRenderer {
     fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
-        unsafe {
-            let mut dev = None;
-            let mut ctx = None;
-            let mut hr = D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut dev),
-                None,
-                Some(&mut ctx),
-            );
-            if hr.is_err() {
-                hr = D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_WARP,
-                    None,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut dev),
-                    None,
-                    Some(&mut ctx),
-                );
-            }
-            hr.map_err(|e| format!("D3D11CreateDevice: {e}"))?;
-            Ok((dev.unwrap(), ctx.unwrap()))
-        }
+        crate::waves_gpu::create_d3d11_device_with_warp_fallback()
+            .map_err(|e| format!("D3D11CreateDevice: {e}"))
     }
 
     fn build_pipeline(
@@ -1723,55 +1635,8 @@ impl GpuReactBitsRenderer {
         let w = width.max(64);
         let h = height.max(64);
         unsafe {
-            let dxgi_dev: IDXGIDevice = device.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
-            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
-                .map_err(|e| format!("CreateDXGIFactory2: {e}"))?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: w,
-                Height: h,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: BOOL(0),
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
-            };
-            let sc = factory
-                .CreateSwapChainForComposition(&device, &desc, None)
-                .map_err(|e| format!("CreateSwapChainForComposition: {e}"))?;
-            let dcomp_dev: IDCompositionDevice =
-                DCompositionCreateDevice(&dxgi_dev).map_err(|e| format!("DCompositionCreateDevice: {e}"))?;
-            let dcomp_target = dcomp_dev
-                .CreateTargetForHwnd(hwnd, true)
-                .map_err(|e| format!("CreateTargetForHwnd: {e}"))?;
-            let dcomp_visual = dcomp_dev.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
-            dcomp_visual.SetContent(&sc).map_err(|e| format!("SetContent: {e}"))?;
-            let mut rc = windows::Win32::Foundation::RECT::default();
-            if windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc).is_ok() {
-                let dest_w = (rc.right - rc.left).max(1) as f32;
-                let dest_h = (rc.bottom - rc.top).max(1) as f32;
-                if (dest_w as u32) != w || (dest_h as u32) != h {
-                    let _ = dcomp_visual.SetBitmapInterpolationMode(
-                        windows::Win32::Graphics::DirectComposition::DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    );
-                    let mat = windows::Foundation::Numerics::Matrix3x2 {
-                        M11: dest_w / (w as f32),
-                        M12: 0.0,
-                        M21: 0.0,
-                        M22: dest_h / (h as f32),
-                        M31: 0.0,
-                        M32: 0.0,
-                    };
-                    let _ = dcomp_visual.SetTransform2(&mat);
-                }
-            }
-            dcomp_target.SetRoot(&dcomp_visual).map_err(|e| format!("SetRoot: {e}"))?;
-            dcomp_dev.Commit().map_err(|e| format!("Commit: {e}"))?;
-
-            let bb: ID3D11Texture2D = sc.GetBuffer(0).map_err(|e| format!("GetBuffer: {e}"))?;
+            let bundle = crate::waves_gpu::create_hwnd_swapchain_with_dcomp_fallback(&device, hwnd, w, h)?;
+            let bb: ID3D11Texture2D = bundle.swap_chain.GetBuffer(0).map_err(|e| format!("GetBuffer: {e}"))?;
             let mut rtv = None;
             device.CreateRenderTargetView(&bb, None, Some(&mut rtv)).map_err(|e| format!("RTV: {e}"))?;
 
@@ -1782,10 +1647,10 @@ impl GpuReactBitsRenderer {
                 ps,
                 cb,
                 rs,
-                swap_chain: Some(sc),
-                _dcomp_dev: Some(dcomp_dev),
-                _dcomp_target: Some(dcomp_target),
-                _dcomp_visual: Some(dcomp_visual),
+                swap_chain: Some(bundle.swap_chain),
+                _dcomp_dev: bundle.dcomp,
+                _dcomp_target: bundle.target,
+                _dcomp_visual: bundle.visual,
                 offscreen_tex: None,
                 rtv: rtv.unwrap(),
                 width: w,
@@ -1804,6 +1669,17 @@ impl GpuReactBitsRenderer {
                 next_click: 0,
             })
         }
+    }
+
+    pub fn update_output_size(&self, dest_w: f32, dest_h: f32) {
+        crate::waves_gpu::update_dcomp_visual_size(
+            &self._dcomp_dev,
+            &self._dcomp_visual,
+            self.width,
+            self.height,
+            dest_w,
+            dest_h,
+        );
     }
 
     pub fn new_offscreen(width: u32, height: u32, preset: &ReactBitsPreset) -> Result<Self, String> {

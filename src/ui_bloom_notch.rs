@@ -8,7 +8,8 @@ use crate::renderer::{BloomEdge, DrawCtx, Rect, TextStyle};
 use crate::theme::{self, VectorIcon};
 use crate::ui_calendar;
 use crate::ui_mode_wheel;
-use crate::ui_state::{Action, AppState, BloomNotchPanel, HitRegion, SliderDragKind};
+use crate::ui_radio_popover;
+use crate::ui_state::{Action, AppState, BloomNotchPanel, HitRegion, RadioPopoverKind, SliderDragKind};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 pub const FLARE_W: f32 = 13.0;
@@ -67,6 +68,27 @@ pub fn has_fresh_banner(state: &AppState) -> bool {
         && !state.active_banners.is_empty()
 }
 
+/// Returns right-side Bloom notch status keys, automatically ensuring `"battery"` is visible on laptops.
+pub fn effective_right_keys(state: &AppState) -> Vec<String> {
+    let mut right: Vec<String> = state.settings.bloom_status_right.iter().take(2).cloned().collect();
+    if state.battery_status.is_some() {
+        let has_bat = state
+            .settings
+            .bloom_status_left
+            .iter()
+            .chain(state.settings.bloom_status_right.iter())
+            .any(|k| k.eq_ignore_ascii_case("battery"));
+        if !has_bat {
+            if right.len() >= 2 {
+                right[0] = "battery".to_string();
+            } else {
+                right.insert(0, "battery".to_string());
+            }
+        }
+    }
+    right
+}
+
 pub fn target_notch_dims(state: &AppState) -> (f32, f32, f32) {
     if state.bloom_notch_open {
         return match state.bloom_notch_panel {
@@ -77,7 +99,7 @@ pub fn target_notch_dims(state: &AppState) -> (f32, f32, f32) {
                     (382.0, 188.0, 24.0)
                 }
             }
-            BloomNotchPanel::CommandCenter => (414.0, 242.0, 26.0),
+            BloomNotchPanel::CommandCenter => (438.0, 326.0, 26.0),
             BloomNotchPanel::Calendar => (434.0, 266.0, 28.0),
             BloomNotchPanel::Devices => (432.0, 272.0, 26.0),
             BloomNotchPanel::AuraHub => (446.0, 236.0, 26.0),
@@ -97,13 +119,16 @@ pub fn target_notch_dims(state: &AppState) -> (f32, f32, f32) {
 
     let media = active_media_ref(state);
     if state.settings.bloom_music_compact_notch && (media.is_playing || media.active) {
-        return (298.0 + hover_w, 34.0 + hover_h, 18.0);
+        let bat_w = if state.battery_status.is_some() { 54.0 } else { 0.0 };
+        return (298.0 + bat_w + hover_w, 34.0 + hover_h, 18.0);
     }
 
+    let right_keys = effective_right_keys(state);
     let left_n = state.settings.bloom_status_left.len().min(3) as f32;
-    let right_n = state.settings.bloom_status_right.len().min(3) as f32;
+    let right_n = right_keys.len().min(3) as f32;
     let pomo_w = if state.pomodoro_active { 46.0 } else { 0.0 };
-    let base_w = (128.0 + (left_n + right_n) * 48.0 + pomo_w).clamp(198.0, 392.0);
+    let bat_pad = if state.battery_status.is_some() { 24.0 } else { 0.0 };
+    let base_w = (128.0 + (left_n + right_n) * 48.0 + pomo_w + bat_pad).clamp(198.0, 418.0);
     (base_w + hover_w, 34.0 + hover_h, 18.0)
 }
 
@@ -328,20 +353,30 @@ fn render_collapsed(
             ctx.draw_vector_icon(VectorIcon::MusicNote, art_r.x + 11.0, art_r.y + 11.0, 11.0, bp.accent);
         }
 
-        // Center clock + optional pomodoro badge
+        // Center clock + optional pomodoro badge (leave room for laptop battery badge + visualizer on right)
+        let bat_reserve = if state.battery_status.is_some() { 50.0 } else { 0.0 };
         let clock = format_notch_clock(state.settings.bloom_time_24h);
         let clk_str = if state.pomodoro_active {
             format!("{} · {:02}:{:02}", clock, state.pomodoro_secs_left / 60, state.pomodoro_secs_left % 60)
         } else {
             clock
         };
-        let title_r = Rect::new(pill.x + 40.0, 0.0, (pill.w - 94.0).max(80.0), pill.h);
+        let title_r = Rect::new(pill.x + 40.0, 0.0, (pill.w - 94.0 - bat_reserve).max(76.0), pill.h);
         let center_label = if media.title.is_empty() || media.title == "Sin reproducción activa" {
             clk_str
         } else {
             format!("{}  ·  {}", clk_str, media.title)
         };
         ctx.draw_text_center(&center_label, title_r, TextStyle::Small10Bold, bp.text);
+
+        // Laptop Battery indicator right before the visualizer
+        if let Some((pct, charging)) = state.battery_status {
+            let bx = pill.x + pill.w - if state.settings.bloom_media_visualizer { 92.0 } else { 58.0 };
+            let bcol = DrawCtx::battery_color_for(pct, charging, bp.text);
+            ctx.draw_battery_glyph(bx + 8.0, pill.h * 0.5, 8.2, pct, charging, bcol, bcol);
+            let btxt = if charging { format!("{}%+", pct) } else { format!("{}%", pct) };
+            ctx.draw_text(&btxt, Rect::new(bx + 17.0, 0.0, 32.0, pill.h), TextStyle::Small9Reg, bcol);
+        }
 
         // Right 5-band spring audio visualizer
         if state.settings.bloom_media_visualizer {
@@ -398,11 +433,12 @@ fn render_collapsed(
         bp.text,
     );
 
+    let right_keys = effective_right_keys(state);
     draw_status_cluster(
         ctx,
         state,
         bp,
-        &state.settings.bloom_status_right,
+        &right_keys,
         Rect::new(pill.x + pill.w - side_w - 12.0, 0.0, side_w, pill.h),
         true,
     );
@@ -486,49 +522,86 @@ fn draw_status_cluster(
     area: Rect,
     align_right: bool,
 ) {
-    let mut items: Vec<String> = Vec::new();
+    let mut bat_val: Option<(u8, bool)> = None;
+    let mut text_items: Vec<String> = Vec::new();
     for k in keys.iter().take(2) {
-        let s = match k.to_ascii_lowercase().as_str() {
+        match k.to_ascii_lowercase().as_str() {
+            "battery" => {
+                if let Some((pct, chg)) = state.battery_status {
+                    bat_val = Some((pct, chg));
+                }
+            }
             "weather" => {
-                if state.weather.loaded {
+                text_items.push(if state.weather.loaded {
                     format!("{}°", state.weather.temp_c)
                 } else {
                     "--°".to_string()
-                }
+                });
             }
-            "battery" => {
-                if let Some((pct, chg)) = state.battery_status {
-                    if chg {
-                        format!("{}%+", pct)
-                    } else {
-                        format!("{}%", pct)
-                    }
-                } else {
-                    continue;
-                }
-            }
-            "cpu" => format!("{}%", state.cpu_pct.round() as i32),
-            "ram" => format!("R{}%", state.ram_pct),
+            "cpu" => text_items.push(format!("{}%", state.cpu_pct.round() as i32)),
+            "ram" => text_items.push(format!("R{}%", state.ram_pct)),
             "disk" => {
                 if let Some(d) = state.drives.first() {
-                    format!("{}%D", d.used_pct.round() as i32)
-                } else {
-                    continue;
+                    text_items.push(format!("{}%D", d.used_pct.round() as i32));
                 }
             }
-            "net" => match state.radios.net_kind {
+            "net" => text_items.push(match state.radios.net_kind {
                 crate::radios::NetKind::Ethernet => "ETH".to_string(),
                 crate::radios::NetKind::Wifi => "WiFi".to_string(),
                 crate::radios::NetKind::Offline => "Off".to_string(),
-            },
-            _ => continue,
-        };
-        items.push(s);
+            }),
+            _ => {}
+        }
     }
-    if items.is_empty() {
+    if bat_val.is_none() && text_items.is_empty() {
         return;
     }
-    let joined = items.join(" · ");
+
+    let cy = area.y + area.h * 0.5;
+    if let Some((pct, chg)) = bat_val {
+        let bat_col = DrawCtx::battery_color_for(pct, chg, bp.text);
+        let bat_txt = if chg { format!("{}%+", pct) } else { format!("{}%", pct) };
+        let bat_w = if chg || pct >= 100 { 48.0 } else { 42.0 };
+        if align_right {
+            let bat_x = area.x + area.w - bat_w;
+            ctx.draw_battery_glyph(bat_x + 8.0, cy, 8.6, pct, chg, bat_col, bat_col);
+            ctx.draw_text(
+                &bat_txt,
+                Rect::new(bat_x + 17.0, area.y, (bat_w - 17.0).max(20.0), area.h),
+                TextStyle::Small10Bold,
+                bat_col,
+            );
+            if !text_items.is_empty() && area.w > bat_w + 18.0 {
+                let joined = format!("{} ·", text_items.join(" · "));
+                ctx.draw_text_right(
+                    &joined,
+                    Rect::new(area.x, area.y, (area.w - bat_w - 4.0).max(16.0), area.h),
+                    TextStyle::Small10Bold,
+                    bp.text_muted,
+                );
+            }
+        } else {
+            ctx.draw_battery_glyph(area.x + 8.0, cy, 8.6, pct, chg, bat_col, bat_col);
+            ctx.draw_text(
+                &bat_txt,
+                Rect::new(area.x + 17.0, area.y, (bat_w - 17.0).max(20.0), area.h),
+                TextStyle::Small10Bold,
+                bat_col,
+            );
+            if !text_items.is_empty() && area.w > bat_w + 18.0 {
+                let joined = format!("· {}", text_items.join(" · "));
+                ctx.draw_text(
+                    &joined,
+                    Rect::new(area.x + bat_w + 2.0, area.y, (area.w - bat_w - 2.0).max(16.0), area.h),
+                    TextStyle::Small10Bold,
+                    bp.text_muted,
+                );
+            }
+        }
+        return;
+    }
+
+    let joined = text_items.join(" · ");
     if align_right {
         ctx.draw_text_right(&joined, area, TextStyle::Small10Bold, bp.text_muted);
     } else {
@@ -770,19 +843,97 @@ fn render_panel_cc(
 ) {
     // 6 Quick Toggle Tiles (3 cols x 2 rows)
     let tile_w = (body.w - 16.0) / 3.0;
-    let tile_h = 40.0;
+    let tile_h = 42.0;
+
+    let wifi_sub = if !state.radios.wifi_on {
+        "OFF · Clic der.".to_string()
+    } else if !state.radios.wifi_ssid.is_empty() {
+        state.radios.wifi_ssid.clone()
+    } else if !state.cc_wifi_networks.is_empty() {
+        format!("{} redes ›", state.cc_wifi_networks.len())
+    } else if state.radios.ethernet_up {
+        "Ethernet".to_string()
+    } else {
+        "Clic der. redes".to_string()
+    };
+
+    let bt_conn = state.bt_devices.iter().find(|d| d.connected).map(|d| d.name.as_str());
+    let bt_sub = if !state.radios.bt_on {
+        "OFF · Clic der.".to_string()
+    } else if let Some(name) = bt_conn {
+        name.to_string()
+    } else if !state.bt_devices.is_empty() {
+        format!("{} disp. ›", state.bt_devices.len())
+    } else {
+        "Clic der. disp.".to_string()
+    };
+
     let tiles = [
-        ("bn_cc_wifi", "Wi-Fi", VectorIcon::Wifi, state.radios.wifi_on, Action::ToggleWifiRadio),
-        ("bn_cc_bt", "Bluetooth", VectorIcon::Bluetooth, state.radios.bt_on, Action::ToggleBluetoothRadio),
-        ("bn_cc_dnd", "No Molestar", VectorIcon::Bell, state.settings.aura_notify_dnd, Action::ToggleDndMode),
-        ("bn_cc_nl", "Luz Nocturna", VectorIcon::Moon, state.settings.night_light, Action::ToggleNightLight),
-        ("bn_cc_cafe", "Café Activo", VectorIcon::Coffee, state.settings.keep_awake, Action::ToggleKeepAwake),
-        ("bn_cc_hs", "Hotspot", VectorIcon::Sparkle, state.radios.hotspot.is_on, Action::ToggleHotspot),
+        (
+            "bn_cc_wifi",
+            "Wi-Fi",
+            Some(wifi_sub),
+            VectorIcon::Wifi,
+            state.radios.wifi_on,
+            Action::ToggleWifiRadio,
+            Some(Action::ToggleRadioPopover(RadioPopoverKind::Wifi)),
+            Some("Clic: Wi-Fi ON/OFF · Clic der.: ver redes disponibles"),
+        ),
+        (
+            "bn_cc_bt",
+            "Bluetooth",
+            Some(bt_sub),
+            VectorIcon::Bluetooth,
+            state.radios.bt_on,
+            Action::ToggleBluetoothRadio,
+            Some(Action::ToggleRadioPopover(RadioPopoverKind::Bluetooth)),
+            Some("Clic: Bluetooth ON/OFF · Clic der.: ver dispositivos Bluetooth"),
+        ),
+        (
+            "bn_cc_dnd",
+            "No Molestar",
+            None,
+            VectorIcon::Bell,
+            state.settings.aura_notify_dnd,
+            Action::ToggleDndMode,
+            None,
+            None,
+        ),
+        (
+            "bn_cc_nl",
+            "Luz Nocturna",
+            None,
+            VectorIcon::Moon,
+            state.settings.night_light,
+            Action::ToggleNightLight,
+            None,
+            None,
+        ),
+        (
+            "bn_cc_cafe",
+            "Café Activo",
+            None,
+            VectorIcon::Coffee,
+            state.settings.keep_awake,
+            Action::ToggleKeepAwake,
+            None,
+            None,
+        ),
+        (
+            "bn_cc_hs",
+            "Hotspot",
+            None,
+            VectorIcon::Sparkle,
+            state.radios.hotspot.is_on,
+            Action::ToggleHotspot,
+            None,
+            None,
+        ),
     ];
-    for (i, (id, lbl, ic, on, act)) in tiles.into_iter().enumerate() {
+    for (i, (id, lbl, sub_opt, ic, on, act, right_act, tip)) in tiles.into_iter().enumerate() {
         let col = (i % 3) as f32;
         let row = (i / 3) as f32;
-        let r = Rect::new(body.x + col * (tile_w + 8.0), body.y + row * (tile_h + 8.0), tile_w, tile_h);
+        let r = Rect::new(body.x + col * (tile_w + 8.0), body.y + row * (tile_h + 7.0), tile_w, tile_h);
         let hov = state.hovered_id.as_deref() == Some(id);
         let bg = if on {
             bp.accent
@@ -794,13 +945,23 @@ fn render_panel_cc(
         ctx.fill_card(r, 12.0, bg, if on { bp.accent } else { bp.border });
         let fg = if on { theme::CRISP_WHITE } else { bp.text };
         ctx.draw_vector_icon(ic, r.x + 17.0, r.y + tile_h * 0.5, 13.0, fg);
-        ctx.draw_text(lbl, Rect::new(r.x + 30.0, r.y, r.w - 34.0, tile_h), TextStyle::Small10Bold, fg);
+        if let Some(sub) = sub_opt {
+            ctx.draw_text(lbl, Rect::new(r.x + 30.0, r.y + 5.0, r.w - 34.0, 16.0), TextStyle::Small10Bold, fg);
+            ctx.draw_text(
+                &sub,
+                Rect::new(r.x + 30.0, r.y + 21.0, r.w - 34.0, 14.0),
+                TextStyle::Small9Reg,
+                if on { theme::rgba(255, 255, 255, 0.85) } else { bp.text_muted },
+            );
+        } else {
+            ctx.draw_text(lbl, Rect::new(r.x + 30.0, r.y, r.w - 34.0, tile_h), TextStyle::Small10Bold, fg);
+        }
         hits.push(HitRegion {
             id: id.into(),
             rect: r,
             action: act,
-            right_action: None,
-            tooltip: None,
+            right_action: right_act,
+            tooltip: tip.map(|s| s.to_string()),
             slider: None,
         });
     }
@@ -832,9 +993,9 @@ fn render_panel_cc(
             false,
         ),
     ] {
-        let icon_r = Rect::new(body.x, sy, 28.0, 26.0);
-        ctx.fill_rrect(icon_r, 9.0, bp.pill_bg);
-        ctx.draw_vector_icon(ic, icon_r.x + 14.0, icon_r.y + 13.0, 12.0, bp.text);
+        let icon_r = Rect::new(body.x, sy, 26.0, 24.0);
+        ctx.fill_rrect(icon_r, 8.0, bp.pill_bg);
+        ctx.draw_vector_icon(ic, icon_r.x + 13.0, icon_r.y + 12.0, 11.5, bp.text);
         hits.push(HitRegion {
             id: btn_id.into(),
             rect: icon_r,
@@ -844,13 +1005,13 @@ fn render_panel_cc(
             slider: None,
         });
 
-        let bar_r = Rect::new(body.x + 36.0, sy + 4.0, body.w - 86.0, 18.0);
-        ctx.fill_rrect(bar_r, 9.0, bp.pill_bg);
+        let bar_r = Rect::new(body.x + 34.0, sy + 4.0, body.w - 84.0, 16.0);
+        ctx.fill_rrect(bar_r, 8.0, bp.pill_bg);
         let fill_w = (bar_r.w * frac).max(if frac > 0.02 { 14.0 } else { 0.0 });
         if fill_w > 0.0 {
-            ctx.fill_rrect(Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h), 9.0, bp.accent);
+            ctx.fill_rrect(Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h), 8.0, bp.accent);
         }
-        ctx.draw_text_right(&val_txt, Rect::new(body.x + body.w - 46.0, sy, 46.0, 26.0), TextStyle::Mono11Med, bp.text_muted);
+        ctx.draw_text_right(&val_txt, Rect::new(body.x + body.w - 46.0, sy, 46.0, 24.0), TextStyle::Mono11Med, bp.text_muted);
 
         let sl = if slider_maker {
             SliderDragKind::MasterVolume { x: bar_r.x, w: bar_r.w }
@@ -865,14 +1026,185 @@ fn render_panel_cc(
             tooltip: Some(lbl.into()),
             slider: Some(sl),
         });
-        sy += 34.0;
+        sy += 28.0;
     }
 
-    // Bottom deep link to full Aura Control Center + Per-App Audio Mixer
-    let full_r = Rect::new(body.x, body.y + body.h - 26.0, body.w, 26.0);
+    // Direct 2-Column Live Preview Cards: Available Wi-Fi & Bluetooth Devices inside Bloom Notch!
+    let pv_y = sy + 4.0;
+    let pv_h = (body.y + body.h - 32.0 - pv_y).max(66.0);
+    let pv_w = (body.w - 8.0) * 0.5;
+
+    // Wi-Fi Preview Column
+    let w_box = Rect::new(body.x, pv_y, pv_w, pv_h);
+    ctx.fill_card(w_box, 12.0, bp.group_bg, bp.border);
+    ctx.draw_text(
+        &format!("WI-FI ({})", state.cc_wifi_networks.len()),
+        Rect::new(w_box.x + 8.0, w_box.y + 4.0, w_box.w - 42.0, 15.0),
+        TextStyle::Small9Reg,
+        bp.text_muted,
+    );
+    ctx.draw_text_right(
+        "Ver ›",
+        Rect::new(w_box.x + w_box.w - 40.0, w_box.y + 4.0, 32.0, 15.0),
+        TextStyle::Small9Reg,
+        bp.accent,
+    );
+    hits.push(HitRegion {
+        id: "bn_pv_wifi_hdr".into(),
+        rect: Rect::new(w_box.x, w_box.y, w_box.w, 21.0),
+        action: Action::ToggleRadioPopover(RadioPopoverKind::Wifi),
+        right_action: Some(Action::ToggleRadioPopover(RadioPopoverKind::Wifi)),
+        tooltip: Some("Abrir ventanilla de redes Wi-Fi".into()),
+        slider: None,
+    });
+
+    if !state.radios.wifi_on {
+        ctx.draw_text_center("Wi-Fi apagado", Rect::new(w_box.x + 6.0, w_box.y + 26.0, w_box.w - 12.0, 22.0), TextStyle::Small9Reg, bp.text_muted);
+    } else if state.cc_wifi_networks.is_empty() {
+        ctx.draw_text_center(
+            if state.cc_wifi_scanning { "Escaneando..." } else { "Toca Ver › para buscar" },
+            Rect::new(w_box.x + 6.0, w_box.y + 26.0, w_box.w - 12.0, 22.0),
+            TextStyle::Small9Reg,
+            bp.text_muted,
+        );
+    } else {
+        for (i, net) in state.cc_wifi_networks.iter().take(2).enumerate() {
+            let rr = Rect::new(w_box.x + 6.0, w_box.y + 22.0 + i as f32 * 27.0, w_box.w - 12.0, 24.0);
+            let id = format!("bn_pv_wifi_{}", i);
+            let hov = state.hovered_id.as_deref() == Some(id.as_str());
+            let bg = if net.connected {
+                bp.accent_soft
+            } else if hov {
+                bp.pill_hover
+            } else {
+                bp.pill_bg
+            };
+            ctx.fill_rrect(rr, 7.0, bg);
+            ctx.draw_wifi_signal(
+                rr.x + 11.0,
+                rr.y + 12.0,
+                10.5,
+                net.bars.max(1),
+                if net.connected { theme::EMERALD } else { bp.accent },
+                theme::rgba(255, 255, 255, 0.18),
+            );
+            ctx.draw_text(&net.ssid, Rect::new(rr.x + 22.0, rr.y, rr.w - 54.0, 24.0), TextStyle::Small10Bold, bp.text);
+            let tag = if net.connected { "Act." } else { &format!("{}%", net.signal_pct) };
+            ctx.draw_text_right(tag, Rect::new(rr.x + rr.w - 32.0, rr.y, 26.0, 24.0), TextStyle::Small9Reg, if net.connected { theme::EMERALD } else { bp.text_muted });
+            let act = if net.connected {
+                Action::DisconnectWifi
+            } else if net.saved || !net.secured {
+                Action::ConnectWifi(net.ssid.clone())
+            } else {
+                Action::ToggleRadioPopover(RadioPopoverKind::Wifi)
+            };
+            hits.push(HitRegion {
+                id,
+                rect: rr,
+                action: act,
+                right_action: Some(Action::ToggleRadioPopover(RadioPopoverKind::Wifi)),
+                tooltip: Some(format!("{} · Clic: conectar · Clic der.: ventanilla Wi-Fi", net.ssid)),
+                slider: None,
+            });
+        }
+    }
+
+    // Bluetooth Preview Column
+    let b_box = Rect::new(body.x + pv_w + 8.0, pv_y, pv_w, pv_h);
+    ctx.fill_card(b_box, 12.0, bp.group_bg, bp.border);
+    ctx.draw_text(
+        &format!("BLUETOOTH ({})", state.bt_devices.len()),
+        Rect::new(b_box.x + 8.0, b_box.y + 4.0, b_box.w - 42.0, 15.0),
+        TextStyle::Small9Reg,
+        bp.text_muted,
+    );
+    ctx.draw_text_right(
+        "Ver ›",
+        Rect::new(b_box.x + b_box.w - 40.0, b_box.y + 4.0, 32.0, 15.0),
+        TextStyle::Small9Reg,
+        theme::BLUE,
+    );
+    hits.push(HitRegion {
+        id: "bn_pv_bt_hdr".into(),
+        rect: Rect::new(b_box.x, b_box.y, b_box.w, 21.0),
+        action: Action::ToggleRadioPopover(RadioPopoverKind::Bluetooth),
+        right_action: Some(Action::ToggleRadioPopover(RadioPopoverKind::Bluetooth)),
+        tooltip: Some("Abrir ventanilla de dispositivos Bluetooth".into()),
+        slider: None,
+    });
+
+    if !state.radios.bt_on {
+        ctx.draw_text_center("Bluetooth OFF", Rect::new(b_box.x + 6.0, b_box.y + 26.0, b_box.w - 12.0, 22.0), TextStyle::Small9Reg, bp.text_muted);
+    } else if state.bt_devices.is_empty() {
+        ctx.draw_text_center(
+            if state.bt_scanning { "Buscando..." } else { "Toca Ver › para buscar" },
+            Rect::new(b_box.x + 6.0, b_box.y + 26.0, b_box.w - 12.0, 22.0),
+            TextStyle::Small9Reg,
+            bp.text_muted,
+        );
+    } else {
+        for (i, dev) in state.bt_devices.iter().take(2).enumerate() {
+            let rr = Rect::new(b_box.x + 6.0, b_box.y + 22.0 + i as f32 * 27.0, b_box.w - 12.0, 24.0);
+            let id = format!("bn_pv_bt_{}", i);
+            let hov = state.hovered_id.as_deref() == Some(id.as_str());
+            let bg = if dev.connected {
+                theme::rgba(59, 130, 246, 0.20)
+            } else if hov {
+                bp.pill_hover
+            } else {
+                bp.pill_bg
+            };
+            ctx.fill_rrect(rr, 7.0, bg);
+            ctx.draw_vector_icon(
+                ui_radio_popover::bt_kind_icon(dev.kind),
+                rr.x + 11.0,
+                rr.y + 12.0,
+                10.5,
+                if dev.connected { theme::BLUE } else { bp.text_muted },
+            );
+            ctx.draw_text(&dev.name, Rect::new(rr.x + 22.0, rr.y, rr.w - 54.0, 24.0), TextStyle::Small10Bold, bp.text);
+            let tag = if dev.connected { "ON" } else if dev.paired { "Empar." } else { "Nuevo" };
+            ctx.draw_text_right(tag, Rect::new(rr.x + rr.w - 32.0, rr.y, 26.0, 24.0), TextStyle::Small9Reg, if dev.connected { theme::BLUE } else { bp.text_muted });
+            let act = if dev.paired || dev.connected {
+                Action::ToggleBluetoothDevice {
+                    address: dev.address,
+                    connected: dev.connected,
+                    name: dev.name.clone(),
+                }
+            } else {
+                Action::ToggleRadioPopover(RadioPopoverKind::Bluetooth)
+            };
+            hits.push(HitRegion {
+                id,
+                rect: rr,
+                action: act,
+                right_action: Some(Action::ToggleRadioPopover(RadioPopoverKind::Bluetooth)),
+                tooltip: Some(format!("{} · Clic: conectar/desc. · Clic der.: ventanilla BT", dev.name)),
+                slider: None,
+            });
+        }
+    }
+
+    // Bottom deep link to full Aura Control Center + Per-App Audio Mixer (+ Laptop Battery badge!)
+    let bat_badge_w = if state.battery_status.is_some() { 114.0 } else { 0.0 };
+    let full_r = Rect::new(
+        body.x,
+        body.y + body.h - 26.0,
+        body.w - if bat_badge_w > 0.0 { bat_badge_w + 8.0 } else { 0.0 },
+        26.0,
+    );
     let f_hov = state.hovered_id.as_deref() == Some("bn_cc_full");
     ctx.fill_card(full_r, 10.0, if f_hov { bp.pill_hover } else { bp.group_bg }, bp.border);
-    ctx.draw_text_center("Abrir Mezclador, Wi-Fi y Centro de Control Aura", full_r, TextStyle::Small10Bold, bp.accent);
+    ctx.draw_text_center(
+        if state.battery_status.is_some() {
+            "Abrir Centro de Control Aura"
+        } else {
+            "Abrir Mezclador, Wi-Fi y Centro de Control Aura"
+        },
+        full_r,
+        TextStyle::Small10Bold,
+        bp.accent,
+    );
     hits.push(HitRegion {
         id: "bn_cc_full".into(),
         rect: full_r,
@@ -881,6 +1213,18 @@ fn render_panel_cc(
         tooltip: None,
         slider: None,
     });
+    if let Some((pct, chg)) = state.battery_status {
+        let br = Rect::new(body.x + body.w - bat_badge_w, body.y + body.h - 26.0, bat_badge_w, 26.0);
+        let bcol = DrawCtx::battery_color_for(pct, chg, bp.text);
+        ctx.fill_card(br, 10.0, bp.group_bg, bp.border);
+        ctx.draw_battery_glyph(br.x + 15.0, br.y + 13.0, 9.0, pct, chg, bcol, bcol);
+        let lbl = if chg {
+            format!("{}% · Carg.", pct)
+        } else {
+            format!("{}% · Bat.", pct)
+        };
+        ctx.draw_text(&lbl, Rect::new(br.x + 26.0, br.y, br.w - 30.0, 26.0), TextStyle::Small10Bold, bcol);
+    }
 }
 
 fn render_panel_calendar(
@@ -1020,8 +1364,13 @@ fn render_panel_devices(
     ctx.fill_card(dev_card, 14.0, bp.group_bg, bp.border);
     ctx.draw_text("DISPOSITIVOS DE AUDIO", Rect::new(dev_card.x + 12.0, dev_card.y + 10.0, dev_card.w - 24.0, 14.0), TextStyle::Small9Reg, bp.text_muted);
     let mut dy = dev_card.y + 30.0;
-    for (i, d) in state.output_devices.iter().take(4).enumerate() {
-        let r = Rect::new(dev_card.x + 8.0, dy, dev_card.w - 16.0, 34.0);
+    let vis_count = state.output_devices.len().min(5);
+    let avail_h = (dev_card.h - 36.0).max(60.0);
+    let step = (avail_h / (vis_count.max(1) as f32)).min(38.0);
+    let row_h = (step - 4.0).clamp(24.0, 34.0);
+    let compact = row_h < 30.0;
+    for (i, d) in state.output_devices.iter().take(5).enumerate() {
+        let r = Rect::new(dev_card.x + 8.0, dy, dev_card.w - 16.0, row_h);
         let id = format!("bn_dev_{}", i);
         let hov = state.hovered_id.as_deref() == Some(id.as_str());
         let bg = if d.is_default {
@@ -1035,12 +1384,19 @@ fn render_panel_devices(
         ctx.draw_vector_icon(
             VectorIcon::Volume,
             r.x + 14.0,
-            r.y + 17.0,
+            r.y + row_h * 0.5,
             11.0,
             if d.is_default { bp.accent } else { bp.text_muted },
         );
-        ctx.draw_text(&d.short_name, Rect::new(r.x + 26.0, r.y + 2.0, r.w - 32.0, 16.0), TextStyle::Small10Bold, bp.text);
-        ctx.draw_text(&d.sub_label, Rect::new(r.x + 26.0, r.y + 17.0, r.w - 32.0, 14.0), TextStyle::Small9Reg, bp.text_muted);
+        if compact {
+            ctx.draw_text(&d.short_name, Rect::new(r.x + 26.0, r.y + (row_h - 15.0) * 0.5, r.w - 42.0, 15.0), TextStyle::Small10Bold, bp.text);
+        } else {
+            ctx.draw_text(&d.short_name, Rect::new(r.x + 26.0, r.y + 2.0, r.w - 42.0, 16.0), TextStyle::Small10Bold, bp.text);
+            ctx.draw_text(&d.sub_label, Rect::new(r.x + 26.0, r.y + 17.0, r.w - 42.0, 14.0), TextStyle::Small9Reg, bp.text_muted);
+        }
+        if d.is_default {
+            ctx.fill_circle(r.x + r.w - 11.0, r.y + row_h * 0.5, 3.5, bp.accent);
+        }
         hits.push(HitRegion {
             id,
             rect: r,
@@ -1049,7 +1405,7 @@ fn render_panel_devices(
             tooltip: Some(d.full_name.clone()),
             slider: None,
         });
-        dy += 38.0;
+        dy += step;
     }
 
     // Right top: AuraShare Mobile & PC Transfer Card (LocalSend + Quick Share)
@@ -1378,5 +1734,22 @@ mod tests {
             let cur = notch_window_rect_with_reveal(&state, 1920, rev);
             assert_eq!(cur, full, "notch envelope resized mid-reveal at rev={rev}");
         }
+    }
+
+    #[test]
+    fn bloom_notch_automatically_includes_battery_on_laptops() {
+        let mut state = AppState::new(1920, 1080);
+        state.battery_status = Some((78, false));
+        state.settings.bloom_status_left = vec!["weather".to_string()];
+        state.settings.bloom_status_right = vec!["cpu".to_string()];
+
+        let eff = effective_right_keys(&state);
+        assert!(eff.iter().any(|k| k == "battery"));
+        assert!(eff.iter().any(|k| k == "cpu"));
+
+        // Must not duplicate when already configured on either side
+        state.settings.bloom_status_right = vec!["battery".to_string(), "cpu".to_string()];
+        let eff2 = effective_right_keys(&state);
+        assert_eq!(eff2.iter().filter(|k| k.as_str() == "battery").count(), 1);
     }
 }

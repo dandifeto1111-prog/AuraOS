@@ -4,9 +4,10 @@
 //! - Unified Active-Window macOS Traffic Lights (Close / Genie Min / Max), 4-Mode Switcher, Media, Clock+Pomodoro!
 
 use crate::models::ShellMode;
+use crate::radios::NetKind;
 use crate::renderer::{DrawCtx, Rect, TextStyle};
 use crate::theme::{self, VectorIcon};
-use crate::ui_state::{Action, AppState, HitRegion};
+use crate::ui_state::{Action, AppState, HitRegion, RadioPopoverKind};
 
 pub const TOPBAR_HEIGHT: f32 = 34.0;
 
@@ -402,22 +403,14 @@ pub fn render_topbar_with_reveal(
     // 4. Real Laptop Battery Indicator Pill (auto-shown whenever hardware battery is present!)
     if let Some((pct, charging)) = state.battery_status {
         rx -= 6.0;
-        let bat_w = 58.0;
+        let bat_w = 68.0;
         rx -= bat_w;
         let bat_r = Rect::new(rx, 5.0, bat_w, 24.0);
-        let bat_col = if charging {
-            theme::EMERALD
-        } else if pct <= 20 {
-            theme::CORAL
-        } else if pct <= 45 {
-            theme::AMBER
-        } else {
-            p.text_primary
-        };
+        let bat_col = crate::renderer::DrawCtx::battery_color_for(pct, charging, p.text_primary);
         ctx.fill_card(bat_r, 11.0, p.pill_subtle, p.border);
-        ctx.draw_vector_icon(VectorIcon::Battery, bat_r.x + 14.0, 17.0, 12.0, bat_col);
+        ctx.draw_battery_glyph(bat_r.x + 15.0, 17.0, 10.5, pct, charging, bat_col, bat_col);
         let b_txt = if charging { format!("{}%+", pct) } else { format!("{}%", pct) };
-        ctx.draw_text(&b_txt, Rect::new(bat_r.x + 24.0, 5.0, 32.0, 24.0), TextStyle::Small10Bold, bat_col);
+        ctx.draw_text(&b_txt, Rect::new(bat_r.x + 26.0, 5.0, 38.0, 24.0), TextStyle::Small10Bold, bat_col);
         hits.push(HitRegion {
             id: "top_bat".into(),
             rect: bat_r,
@@ -432,16 +425,24 @@ pub fn render_topbar_with_reveal(
         });
     }
 
-    // 5. Integrated System Tray Cluster (Language + Volume% + Wifi + Chevron)
+    // 5. Integrated System Tray Cluster (Language + Volume% + Wi-Fi + Bluetooth + Chevron)
     rx -= 8.0;
-    let sys_w = 132.0;
+    let sys_w = 166.0;
     rx -= sys_w;
     let sys_rect = Rect::new(rx, 5.0, sys_w, 24.0);
     ctx.fill_card(
         sys_rect,
         11.0,
-        if state.cc_open { p.accent_tint } else { p.pill_subtle },
-        if state.cc_open { p.accent_border } else { p.border },
+        if state.cc_open || state.radio_popover_open {
+            p.accent_tint
+        } else {
+            p.pill_subtle
+        },
+        if state.cc_open || state.radio_popover_open {
+            p.accent_border
+        } else {
+            p.border
+        },
     );
 
     let lang_rect = Rect::new(rx + 3.0, 6.0, 32.0, 22.0);
@@ -458,29 +459,48 @@ pub fn render_topbar_with_reveal(
         slider: None,
     });
 
-    let cc_rect = Rect::new(rx + 36.0, 6.0, sys_w - 39.0, 22.0);
-    if state.hovered_id.as_deref() == Some("top_cc") {
-        ctx.fill_rrect(cc_rect, 8.0, p.elevated);
+    // Volume % button (Left: Control Center · Right: Mute)
+    let vol_rect = Rect::new(rx + 36.0, 6.0, 56.0, 22.0);
+    if state.hovered_id.as_deref() == Some("top_vol") {
+        ctx.fill_rrect(vol_rect, 8.0, p.elevated);
     }
     ctx.draw_vector_icon(
         if state.master_muted { VectorIcon::VolumeMute } else { VectorIcon::Volume },
-        cc_rect.x + 11.0,
+        vol_rect.x + 11.0,
         17.0,
         11.5,
         if state.master_muted { theme::CORAL } else { p.text_primary },
     );
     let vol_lbl = if state.master_muted { "MUTE".into() } else { format!("{}%", state.master_vol) };
-    ctx.draw_text(&vol_lbl, Rect::new(cc_rect.x + 21.0, 6.0, 38.0, 22.0), TextStyle::Mono11Med, p.text_secondary);
+    ctx.draw_text(&vol_lbl, Rect::new(vol_rect.x + 21.0, 6.0, 35.0, 22.0), TextStyle::Mono11Med, p.text_secondary);
+    hits.push(HitRegion {
+        id: "top_vol".into(),
+        rect: vol_rect,
+        action: Action::ToggleControlCenter,
+        right_action: Some(Action::ToggleMasterMute),
+        tooltip: Some("Volumen · Clic: Centro de Control · Clic der.: Silenciar".into()),
+        slider: None,
+    });
+
+    // Wi-Fi / Network indicator button (Left: Control Center · Right: Wi-Fi Popover)
+    let wifi_rect = Rect::new(rx + 93.0, 6.0, 24.0, 22.0);
+    let wifi_pop_active =
+        state.radio_popover_open && state.radio_popover_kind == RadioPopoverKind::Wifi;
+    if wifi_pop_active {
+        ctx.fill_rrect(wifi_rect, 8.0, p.accent_tint);
+    } else if state.hovered_id.as_deref() == Some("top_wifi") {
+        ctx.fill_rrect(wifi_rect, 8.0, p.elevated);
+    }
     let net_kind = state.radios.net_kind;
     match net_kind {
-        crate::radios::NetKind::Ethernet => {
-            ctx.draw_vector_icon(VectorIcon::Ethernet, cc_rect.x + 67.0, 17.0, 12.0, theme::EMERALD);
+        NetKind::Ethernet => {
+            ctx.draw_vector_icon(VectorIcon::Ethernet, wifi_rect.x + 12.0, 17.0, 12.0, theme::EMERALD);
         }
-        crate::radios::NetKind::Wifi => {
+        NetKind::Wifi => {
             let bars = state.radios.wifi_bars.max(1);
             let active_col = if bars >= 2 { p.text_primary } else { theme::AMBER };
             ctx.draw_wifi_signal(
-                cc_rect.x + 67.0,
+                wifi_rect.x + 12.0,
                 16.5,
                 12.0,
                 bars,
@@ -488,22 +508,95 @@ pub fn render_topbar_with_reveal(
                 theme::rgba(245, 245, 250, 0.20),
             );
         }
-        crate::radios::NetKind::Offline => {
-            ctx.draw_vector_icon(VectorIcon::NoInternet, cc_rect.x + 67.0, 17.0, 12.0, theme::CORAL);
+        NetKind::Offline => {
+            ctx.draw_vector_icon(VectorIcon::NoInternet, wifi_rect.x + 12.0, 17.0, 12.0, theme::CORAL);
         }
     }
-    ctx.draw_vector_icon(VectorIcon::ChevronDown, cc_rect.x + 83.0, 17.0, 9.0, p.text_tertiary);
-    let net_tip = match net_kind {
-        crate::radios::NetKind::Ethernet => "Ethernet conectado · Centro de Control",
-        crate::radios::NetKind::Wifi => "Wi-Fi conectado · Centro de Control",
-        crate::radios::NetKind::Offline => "Sin conexión a Internet · Centro de Control",
+    let wifi_tip = if !state.radios.wifi_on {
+        "Wi-Fi desactivado · Clic der.: abrir panel Wi-Fi".to_string()
+    } else if !state.radios.wifi_ssid.is_empty() {
+        format!(
+            "Wi-Fi: {} ({}%) · {} redes · Clic der.: redes",
+            state.radios.wifi_ssid,
+            state.radios.wifi_signal_pct,
+            state.cc_wifi_networks.len()
+        )
+    } else if net_kind == NetKind::Ethernet {
+        format!(
+            "Ethernet conectado · {} redes Wi-Fi · Clic der.: ver redes",
+            state.cc_wifi_networks.len()
+        )
+    } else {
+        format!(
+            "Wi-Fi · {} redes disponibles · Clic der.: abrir ventanilla",
+            state.cc_wifi_networks.len()
+        )
     };
     hits.push(HitRegion {
+        id: "top_wifi".into(),
+        rect: wifi_rect,
+        action: Action::ToggleControlCenter,
+        right_action: Some(Action::ToggleRadioPopover(RadioPopoverKind::Wifi)),
+        tooltip: Some(wifi_tip),
+        slider: None,
+    });
+
+    // Bluetooth indicator button (Left: Control Center · Right: Bluetooth Popover)
+    let bt_rect = Rect::new(rx + 118.0, 6.0, 24.0, 22.0);
+    let bt_pop_active =
+        state.radio_popover_open && state.radio_popover_kind == RadioPopoverKind::Bluetooth;
+    if bt_pop_active {
+        ctx.fill_rrect(bt_rect, 8.0, p.accent_tint);
+    } else if state.hovered_id.as_deref() == Some("top_bt") {
+        ctx.fill_rrect(bt_rect, 8.0, p.elevated);
+    }
+    let bt_conn_name = state
+        .bt_devices
+        .iter()
+        .find(|d| d.connected)
+        .map(|d| d.name.as_str());
+    let bt_col = if !state.radios.bt_on {
+        p.text_tertiary
+    } else if bt_conn_name.is_some() {
+        theme::BLUE
+    } else {
+        p.text_primary
+    };
+    ctx.draw_vector_icon(VectorIcon::Bluetooth, bt_rect.x + 12.0, 17.0, 11.5, bt_col);
+    if state.radios.bt_on && bt_conn_name.is_some() {
+        ctx.fill_circle(bt_rect.x + 18.0, 22.0, 2.3, theme::EMERALD);
+    }
+    let bt_tip = if !state.radios.bt_on {
+        "Bluetooth desactivado · Clic der.: abrir ventanilla Bluetooth".to_string()
+    } else if let Some(name) = bt_conn_name {
+        format!("Bluetooth: {} conectado · Clic der.: dispositivos", name)
+    } else {
+        format!(
+            "Bluetooth activo · {} dispositivos · Clic der.: dispositivos",
+            state.bt_devices.len()
+        )
+    };
+    hits.push(HitRegion {
+        id: "top_bt".into(),
+        rect: bt_rect,
+        action: Action::ToggleControlCenter,
+        right_action: Some(Action::ToggleRadioPopover(RadioPopoverKind::Bluetooth)),
+        tooltip: Some(bt_tip),
+        slider: None,
+    });
+
+    // Control Center Chevron button
+    let cc_chev_rect = Rect::new(rx + 143.0, 6.0, 20.0, 22.0);
+    if state.hovered_id.as_deref() == Some("top_cc") {
+        ctx.fill_rrect(cc_chev_rect, 8.0, p.elevated);
+    }
+    ctx.draw_vector_icon(VectorIcon::ChevronDown, cc_chev_rect.x + 10.0, 17.0, 9.0, p.text_tertiary);
+    hits.push(HitRegion {
         id: "top_cc".into(),
-        rect: cc_rect,
+        rect: cc_chev_rect,
         action: Action::ToggleControlCenter,
         right_action: Some(Action::ToggleMasterMute),
-        tooltip: Some(net_tip.into()),
+        tooltip: Some("Centro de Control AuraOS".into()),
         slider: None,
     });
 

@@ -7,7 +7,8 @@
 
 use crate::renderer::{DrawCtx, Rect, TextStyle};
 use crate::theme::{self, VectorIcon};
-use crate::ui_state::{Action, AppState, HitRegion, SliderDragKind};
+use crate::ui_radio_popover;
+use crate::ui_state::{Action, AppState, HitRegion, RadioPopoverKind, SliderDragKind};
 
 pub const CC_WIDTH: f32 = 424.0;
 pub const CC_MAX_H: f32 = 860.0;
@@ -174,7 +175,7 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
 
     // 3. VOLUME + REAL DISPLAY BRIGHTNESS + INLINE AUDIO SWITCHER CARD
     let devices = if state.cc_showing_mics { &state.mic_devices } else { &state.output_devices };
-    let dev_rows = devices.len().max(1).min(3) as f32;
+    let dev_rows = devices.len().max(1).min(6) as f32;
     let vol_card_h = 162.0 + dev_rows * 42.0;
     let vol_card = Rect::new(lx, y, cw, vol_card_h);
     ctx.fill_card(vol_card, 16.0, p.elevated, p.border);
@@ -269,6 +270,24 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
     hits.push(HitRegion { id: "cc_tab_out".into(), rect: out_tab, action: Action::SwitchAudioDeviceTab(false), right_action: None, tooltip: None, slider: None });
     hits.push(HitRegion { id: "cc_tab_mic".into(), rect: mic_tab, action: Action::SwitchAudioDeviceTab(true), right_action: None, tooltip: None, slider: None });
 
+    if let Some((pct, charging)) = state.battery_status {
+        let b_pill = Rect::new(lx + 214.0, y + 113.0, (cw - 276.0).max(74.0), 24.0);
+        let b_col = DrawCtx::battery_color_for(pct, charging, p.text_primary);
+        ctx.fill_card(b_pill, 10.0, p.pill_subtle, p.border);
+        ctx.draw_battery_glyph(b_pill.x + 15.0, b_pill.y + 12.0, 9.0, pct, charging, b_col, b_col);
+        let b_lbl = if charging {
+            format!("{}% Carg.", pct)
+        } else {
+            format!("{}% Bat.", pct)
+        };
+        ctx.draw_text(
+            &b_lbl,
+            Rect::new(b_pill.x + 26.0, b_pill.y, b_pill.w - 30.0, 24.0),
+            TextStyle::Small10Bold,
+            b_col,
+        );
+    }
+
     let panel_lnk = Rect::new(lx + cw - 58.0, y + 112.0, 46.0, 26.0);
     ctx.draw_text_right("Panel", panel_lnk, TextStyle::Small10Med, p.text_tertiary);
     hits.push(HitRegion { id: "cc_snd_panel".into(), rect: panel_lnk, action: Action::LaunchAuraSettings(Some("sound".into())), right_action: None, tooltip: None, slider: None });
@@ -277,7 +296,7 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
     if devices.is_empty() {
         ctx.draw_text("Sin dispositivos detectados.", Rect::new(lx + 14.0, dy_dev, cw - 28.0, 28.0), TextStyle::Body11Reg, p.text_tertiary);
     } else {
-        for (i, d) in devices.iter().take(3).enumerate() {
+        for (i, d) in devices.iter().take(6).enumerate() {
             let dr = Rect::new(lx + 12.0, dy_dev, cw - 24.0, 36.0);
             let id = format!("cc_dev_{}", i);
             let hov = state.hovered_id.as_deref() == Some(&id);
@@ -331,7 +350,11 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
         crate::radios::NetKind::Wifi => ("Red · Wi-Fi", VectorIcon::Wifi, p.accent),
         crate::radios::NetKind::Offline => ("Sin internet", VectorIcon::NoInternet, theme::CORAL),
     };
-    let wifi_sub = if !state.radios.net_label.is_empty() {
+    let wifi_sub = if !state.radios.wifi_ssid.is_empty() {
+        format!("{} · {}% ›", state.radios.wifi_ssid, state.radios.wifi_signal_pct)
+    } else if !state.cc_wifi_networks.is_empty() && state.radios.wifi_on {
+        format!("{} redes disp. ›", state.cc_wifi_networks.len())
+    } else if !state.radios.net_label.is_empty() {
         format!("{} ›", state.radios.net_label)
     } else {
         format!("{} ›", state.net_status)
@@ -347,12 +370,17 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
         "Apagado".to_string()
     };
     let bt_active = state.radios.bt_on;
+    let bt_conn_name = state.bt_devices.iter().find(|d| d.connected).map(|d| d.name.as_str());
     let bt_sub = if !state.radios.bt_available {
         "No disponible".to_string()
-    } else if bt_active {
-        "Activado".to_string()
+    } else if !bt_active {
+        "Desactivado · Clic der.".to_string()
+    } else if let Some(name) = bt_conn_name {
+        format!("{} ›", name)
+    } else if !state.bt_devices.is_empty() {
+        format!("{} disp. · Clic der.", state.bt_devices.len())
     } else {
-        "Desactivado".to_string()
+        "Activado · Clic der.".to_string()
     };
     let air_on = state.radios.airplane_mode;
 
@@ -366,7 +394,8 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
             wifi_active || state.cc_network_drawer_open,
             net_accent,
             Action::ToggleNetworkDrawer,
-            Some(Action::ToggleWifiRadio),
+            Some(Action::ToggleRadioPopover(RadioPopoverKind::Wifi)),
+            Some("Clic: panel de red · Clic der.: ventanilla Wi-Fi"),
         ),
         (
             "cc_q_hotspot",
@@ -377,6 +406,7 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
             theme::EMERALD,
             Action::ToggleHotspot,
             Some(Action::LaunchAuraSettings(Some("network".into()))),
+            None,
         ),
         (
             "cc_q_bt",
@@ -386,7 +416,8 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
             bt_active,
             theme::BLUE,
             Action::ToggleBluetoothRadio,
-            Some(Action::LaunchAuraSettings(Some("network".into()))),
+            Some(Action::ToggleRadioPopover(RadioPopoverKind::Bluetooth)),
+            Some("Clic: Bluetooth ON/OFF · Clic der.: dispositivos Bluetooth"),
         ),
         (
             "cc_q_air",
@@ -396,6 +427,7 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
             air_on,
             theme::AMBER,
             Action::ToggleAirplaneMode,
+            None,
             None,
         ),
         (
@@ -407,6 +439,7 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
             theme::AMBER,
             Action::ToggleNightLight,
             None,
+            None,
         ),
         (
             "cc_q_awake",
@@ -416,6 +449,7 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
             state.settings.keep_awake,
             theme::EMERALD,
             Action::ToggleKeepAwake,
+            None,
             None,
         ),
         (
@@ -427,6 +461,7 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
             p.accent,
             Action::ToggleKeyboardMenu,
             Some(Action::CycleKeyboardLayout),
+            None,
         ),
         (
             "cc_q_shot",
@@ -437,10 +472,11 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
             theme::CORAL,
             Action::LaunchAuraShot,
             Some(Action::ToggleClipboard),
+            None,
         ),
     ];
 
-    for (idx, (id, title, sub, icon, is_on, accent, act, right_act)) in tiles.into_iter().enumerate() {
+    for (idx, (id, title, sub, icon, is_on, accent, act, right_act, tip)) in tiles.into_iter().enumerate() {
         let col = (idx % 2) as f32;
         let row = (idx / 2) as f32;
         let tr = Rect::new(lx + col * (tile_w + 8.0), y + row * 52.0, tile_w, 45.0);
@@ -470,11 +506,18 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
         }
         ctx.draw_text(title, Rect::new(tr.x + 44.0, tr.y + 6.0, tr.w - 50.0, 16.0), TextStyle::Body11Med, p.text_primary);
         ctx.draw_text(&sub, Rect::new(tr.x + 44.0, tr.y + 23.0, tr.w - 50.0, 14.0), TextStyle::Small9Reg, if is_on { theme::rgba(240, 240, 252, 0.88) } else { p.text_tertiary });
-        hits.push(HitRegion { id: id.into(), rect: tr, action: act, right_action: right_act, tooltip: None, slider: None });
+        hits.push(HitRegion {
+            id: id.into(),
+            rect: tr,
+            action: act,
+            right_action: right_act,
+            tooltip: tip.map(|s| s.to_string()),
+            slider: None,
+        });
     }
     y += 214.0;
 
-    // Inline status toast inside Control Center (Hotspot / Wi-Fi / VPN feedback)
+    // Inline status toast inside Control Center (Hotspot / Wi-Fi / BT / VPN feedback)
     if let Some((ref msg, ok, at)) = state.cc_status_toast {
         if at.elapsed().as_secs_f32() < 4.0 {
             let tr = Rect::new(lx, y, cw, 28.0);
@@ -482,6 +525,148 @@ pub fn render_control_center(ctx: &mut DrawCtx<'_>, state: &AppState, win_h: f32
             ctx.draw_text(msg, Rect::new(tr.x + 10.0, tr.y, tr.w - 20.0, 28.0), TextStyle::Small10Med, if ok { theme::EMERALD } else { theme::CORAL });
             y += 34.0;
         }
+    }
+
+    // Direct 2-Column Live Preview Card: Available Wi-Fi & Bluetooth Devices!
+    if !state.cc_network_drawer_open {
+        let col_w = (cw - 8.0) * 0.5;
+        let pv_h = 98.0;
+
+        // Left Preview Column: Wi-Fi
+        let w_card = Rect::new(lx, y, col_w, pv_h);
+        ctx.fill_card(w_card, 14.0, p.card_bg, p.border);
+        let w_hdr = Rect::new(w_card.x + 8.0, w_card.y + 5.0, w_card.w - 16.0, 18.0);
+        ctx.draw_text("WI-FI DISPONIBLE", w_hdr, TextStyle::Small9Reg, p.text_tertiary);
+        let w_more = Rect::new(w_card.x + w_card.w - 48.0, w_card.y + 5.0, 40.0, 18.0);
+        ctx.draw_text_right("Ver ›", w_more, TextStyle::Small9Reg, p.accent_light);
+        hits.push(HitRegion {
+            id: "cc_pv_wifi_hdr".into(),
+            rect: Rect::new(w_card.x, w_card.y, w_card.w, 25.0),
+            action: Action::ToggleRadioPopover(RadioPopoverKind::Wifi),
+            right_action: Some(Action::ToggleRadioPopover(RadioPopoverKind::Wifi)),
+            tooltip: Some("Abrir ventanilla completa de Wi-Fi".into()),
+            slider: None,
+        });
+
+        if !state.radios.wifi_on {
+            ctx.draw_text_center("Wi-Fi apagado", Rect::new(w_card.x + 8.0, w_card.y + 34.0, w_card.w - 16.0, 22.0), TextStyle::Small10Med, p.text_tertiary);
+        } else if state.cc_wifi_networks.is_empty() {
+            ctx.draw_text_center(
+                if state.cc_wifi_scanning { "Escaneando..." } else { "Sin redes · Ver ›" },
+                Rect::new(w_card.x + 8.0, w_card.y + 34.0, w_card.w - 16.0, 22.0),
+                TextStyle::Small10Med,
+                p.text_tertiary,
+            );
+        } else {
+            for (i, net) in state.cc_wifi_networks.iter().take(2).enumerate() {
+                let row_r = Rect::new(w_card.x + 7.0, w_card.y + 27.0 + i as f32 * 32.0, w_card.w - 14.0, 28.0);
+                let id = format!("cc_pv_wifi_{}", i);
+                let hov = state.hovered_id.as_deref() == Some(id.as_str());
+                let bg = if net.connected {
+                    p.accent_tint
+                } else if hov {
+                    p.elevated_hover
+                } else {
+                    p.elevated
+                };
+                ctx.fill_rrect(row_r, 8.0, bg);
+                ctx.draw_wifi_signal(
+                    row_r.x + 12.0,
+                    row_r.y + 14.0,
+                    11.0,
+                    net.bars.max(1),
+                    if net.connected { theme::EMERALD } else { p.accent_light },
+                    theme::rgba(255, 255, 255, 0.18),
+                );
+                ctx.draw_text(&net.ssid, Rect::new(row_r.x + 24.0, row_r.y, row_r.w - 60.0, 28.0), TextStyle::Small10Med, p.text_primary);
+                let tag = if net.connected { "Act." } else { &format!("{}%", net.signal_pct) };
+                ctx.draw_text_right(tag, Rect::new(row_r.x + row_r.w - 36.0, row_r.y, 30.0, 28.0), TextStyle::Small9Reg, if net.connected { theme::EMERALD } else { p.text_tertiary });
+                let act = if net.connected {
+                    Action::DisconnectWifi
+                } else if net.saved || !net.secured {
+                    Action::ConnectWifi(net.ssid.clone())
+                } else {
+                    Action::ToggleRadioPopover(RadioPopoverKind::Wifi)
+                };
+                hits.push(HitRegion {
+                    id,
+                    rect: row_r,
+                    action: act,
+                    right_action: Some(Action::ToggleRadioPopover(RadioPopoverKind::Wifi)),
+                    tooltip: Some(format!("{} · Clic: conectar · Clic der.: ver todas", net.ssid)),
+                    slider: None,
+                });
+            }
+        }
+
+        // Right Preview Column: Bluetooth
+        let b_card = Rect::new(lx + col_w + 8.0, y, col_w, pv_h);
+        ctx.fill_card(b_card, 14.0, p.card_bg, p.border);
+        let b_hdr = Rect::new(b_card.x + 8.0, b_card.y + 5.0, b_card.w - 16.0, 18.0);
+        ctx.draw_text("BLUETOOTH", b_hdr, TextStyle::Small9Reg, p.text_tertiary);
+        let b_more = Rect::new(b_card.x + b_card.w - 48.0, b_card.y + 5.0, 40.0, 18.0);
+        ctx.draw_text_right("Ver ›", b_more, TextStyle::Small9Reg, theme::BLUE);
+        hits.push(HitRegion {
+            id: "cc_pv_bt_hdr".into(),
+            rect: Rect::new(b_card.x, b_card.y, b_card.w, 25.0),
+            action: Action::ToggleRadioPopover(RadioPopoverKind::Bluetooth),
+            right_action: Some(Action::ToggleRadioPopover(RadioPopoverKind::Bluetooth)),
+            tooltip: Some("Abrir ventanilla de dispositivos Bluetooth".into()),
+            slider: None,
+        });
+
+        if !state.radios.bt_on {
+            ctx.draw_text_center("Bluetooth OFF", Rect::new(b_card.x + 8.0, b_card.y + 34.0, b_card.w - 16.0, 22.0), TextStyle::Small10Med, p.text_tertiary);
+        } else if state.bt_devices.is_empty() {
+            ctx.draw_text_center(
+                if state.bt_scanning { "Buscando..." } else { "Sin disp. · Ver ›" },
+                Rect::new(b_card.x + 8.0, b_card.y + 34.0, b_card.w - 16.0, 22.0),
+                TextStyle::Small10Med,
+                p.text_tertiary,
+            );
+        } else {
+            for (i, dev) in state.bt_devices.iter().take(2).enumerate() {
+                let row_r = Rect::new(b_card.x + 7.0, b_card.y + 27.0 + i as f32 * 32.0, b_card.w - 14.0, 28.0);
+                let id = format!("cc_pv_bt_{}", i);
+                let hov = state.hovered_id.as_deref() == Some(id.as_str());
+                let bg = if dev.connected {
+                    theme::rgba(59, 130, 246, 0.20)
+                } else if hov {
+                    p.elevated_hover
+                } else {
+                    p.elevated
+                };
+                ctx.fill_rrect(row_r, 8.0, bg);
+                ctx.draw_vector_icon(
+                    ui_radio_popover::bt_kind_icon(dev.kind),
+                    row_r.x + 12.0,
+                    row_r.y + 14.0,
+                    11.0,
+                    if dev.connected { theme::BLUE } else { p.text_secondary },
+                );
+                ctx.draw_text(&dev.name, Rect::new(row_r.x + 24.0, row_r.y, row_r.w - 58.0, 28.0), TextStyle::Small10Med, p.text_primary);
+                let tag = if dev.connected { "ON" } else if dev.paired { "Empar." } else { "Nuevo" };
+                ctx.draw_text_right(tag, Rect::new(row_r.x + row_r.w - 36.0, row_r.y, 30.0, 28.0), TextStyle::Small9Reg, if dev.connected { theme::BLUE } else { p.text_tertiary });
+                let act = if dev.paired || dev.connected {
+                    Action::ToggleBluetoothDevice {
+                        address: dev.address,
+                        connected: dev.connected,
+                        name: dev.name.clone(),
+                    }
+                } else {
+                    Action::ToggleRadioPopover(RadioPopoverKind::Bluetooth)
+                };
+                hits.push(HitRegion {
+                    id,
+                    rect: row_r,
+                    action: act,
+                    right_action: Some(Action::ToggleRadioPopover(RadioPopoverKind::Bluetooth)),
+                    tooltip: Some(format!("{} · Clic: conectar/desc. · Clic der.: ver todos", dev.name)),
+                    slider: None,
+                });
+            }
+        }
+        y += pv_h + 10.0;
     }
 
     // Inline Windows-11-Style Quick Network & Hotspot Drawer!

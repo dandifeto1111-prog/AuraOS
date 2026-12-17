@@ -54,7 +54,7 @@ pub fn render_desktop_widget(
     }
 
     match kind {
-        WidgetKind::Clock => render_clock_widget(ctx, state, bw, bh),
+        WidgetKind::Clock => render_clock_widget(ctx, state, bw, bh, hits),
         WidgetKind::Music => render_music_widget(ctx, state, bw, bh, hits),
         WidgetKind::Weather => render_weather_widget(ctx, state, bw, bh),
         WidgetKind::Monitor => render_monitor_widget(ctx, state, bw, bh),
@@ -111,41 +111,43 @@ pub fn render_desktop_widget(
 
 // ==================== 1. CLOCK WIDGET (VERTICAL / COOKIE / HORIZONTAL) ====================
 
-fn render_clock_widget(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32) {
-    use windows::Win32::System::SystemInformation::GetLocalTime;
+fn render_clock_widget(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32, hits: &mut Vec<HitRegion>) {
     let p = theme::pal();
-    let st = unsafe { GetLocalTime() };
-    let hh = format!("{:02}", st.wHour);
-    let mm = format!("{:02}", st.wMinute);
+    let (hh, mm, am_pm, date_str) = crate::system::format_local_clock_parts(state.settings.bloom_time_24h);
     let time_str = format!("{}:{}", hh, mm);
-    let dow = match st.wDayOfWeek {
-        0 => "domingo",
-        1 => "lunes",
-        2 => "martes",
-        3 => "miércoles",
-        4 => "jueves",
-        5 => "viernes",
-        _ => "sábado",
-    };
-    let mon = match st.wMonth {
-        1 => "enero",
-        2 => "febrero",
-        3 => "marzo",
-        4 => "abril",
-        5 => "mayo",
-        6 => "junio",
-        7 => "julio",
-        8 => "agosto",
-        9 => "septiembre",
-        10 => "octubre",
-        11 => "noviembre",
-        _ => "diciembre",
-    };
-    let date_str = format!("{}, {} de {}", dow, st.wDay, mon);
-    let w_txt = if state.weather.loaded && !state.weather.city.is_empty() {
-        format!("{}°C · {} · {}", state.weather.temp_c, state.weather.condition, state.weather.city)
+
+    let raw_city = state.weather.city.trim();
+    let tz_fallback = if raw_city.is_empty() {
+        crate::system::local_timezone_fallback_label()
     } else {
-        "Clima en vivo...".to_string()
+        String::new()
+    };
+    let loc_label = if !raw_city.is_empty() { raw_city } else { tz_fallback.as_str() };
+    let loc_pill_txt = if state.weather.loaded {
+        format!("{} · {}°C", loc_label, state.weather.temp_c)
+    } else {
+        format!("{} · Ubicando...", loc_label)
+    };
+    let cond_stat_txt = if state.weather.loaded {
+        format!(
+            "{} · CPU {}% · RAM {}%",
+            state.weather.condition,
+            state.cpu_pct.round() as i32,
+            state.ram_pct
+        )
+    } else {
+        format!("CPU {}% · RAM {}%", state.cpu_pct.round() as i32, state.ram_pct)
+    };
+
+    let push_loc_hit = |hits: &mut Vec<HitRegion>, rect: Rect| {
+        hits.push(HitRegion {
+            id: "wg_clock_loc".into(),
+            rect,
+            action: Action::RefreshWeather,
+            right_action: Some(Action::LaunchAuraSettings(Some("personalize".into()))),
+            tooltip: Some("Clic: actualizar ubicación y clima · Clic der.: elegir ciudad".into()),
+            slider: None,
+        });
     };
 
     match state.settings.clock_widget_style.to_lowercase().as_str() {
@@ -157,23 +159,34 @@ fn render_clock_widget(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32) 
             // Left stacked giant digits pill
             let dig_box = Rect::new(16.0, 32.0, 142.0, h - 46.0);
             ctx.fill_rrect(dig_box, 20.0, theme::with_alpha(p.accent_tint, 0.85));
-            ctx.draw_text_center(&hh, Rect::new(dig_box.x, dig_box.y - 4.0, dig_box.w, 82.0), TextStyle::Clock72Light, p.text_primary);
-            ctx.draw_text_center(&mm, Rect::new(dig_box.x, dig_box.y + 66.0, dig_box.w, 82.0), TextStyle::Clock72Light, p.accent_light);
+            ctx.draw_text_center(&hh, Rect::new(dig_box.x, dig_box.y + 4.0, dig_box.w, 72.0), TextStyle::Clock72Light, p.text_primary);
+            ctx.draw_text_center(&mm, Rect::new(dig_box.x, dig_box.y + 70.0, dig_box.w, 72.0), TextStyle::Clock72Light, p.accent_light);
+            if let Some(ap) = am_pm {
+                let ap_r = Rect::new(dig_box.x + dig_box.w - 34.0, dig_box.y + 8.0, 26.0, 15.0);
+                ctx.fill_rrect(ap_r, 6.0, theme::with_alpha(p.canvas, 0.55));
+                ctx.draw_text_center(ap, ap_r, TextStyle::Small9Reg, p.text_secondary);
+            }
 
-            // Right date + weather + status column
+            // Right date + exact location/weather + status column
             let rx = 174.0;
             let rw = w - rx - 20.0;
-            ctx.draw_text("AURAOS", Rect::new(rx, 40.0, rw, 16.0), TextStyle::Small10Bold, p.accent_light);
-            ctx.draw_text(&date_str, Rect::new(rx, 60.0, rw, 26.0), TextStyle::Title16Semi, p.text_primary);
+            ctx.draw_text("AURAOS", Rect::new(rx, 38.0, rw, 16.0), TextStyle::Small10Bold, p.accent_light);
+            ctx.draw_text(&date_str, Rect::new(rx, 58.0, rw, 26.0), TextStyle::Title16Semi, p.text_primary);
 
-            let wp = Rect::new(rx, 96.0, rw, 30.0);
-            ctx.fill_card(wp, 12.0, theme::with_alpha(p.card_bg, 0.88), p.border);
-            ctx.draw_text(&w_txt, Rect::new(wp.x + 10.0, wp.y, wp.w - 16.0, 30.0), TextStyle::Body11Med, p.text_secondary);
+            let wp = Rect::new(rx, 94.0, rw, 30.0);
+            let w_hov = state.hovered_id.as_deref() == Some("wg_clock_loc");
+            ctx.fill_card(
+                wp,
+                12.0,
+                theme::with_alpha(if w_hov { p.elevated_hover } else { p.card_bg }, 0.90),
+                if w_hov { p.accent_border } else { p.border },
+            );
+            ctx.draw_text(&loc_pill_txt, Rect::new(wp.x + 10.0, wp.y, wp.w - 16.0, 30.0), TextStyle::Body11Med, p.text_primary);
+            push_loc_hit(hits, wp);
 
-            let up = Rect::new(rx, 136.0, rw, 28.0);
+            let up = Rect::new(rx, 134.0, rw, 28.0);
             ctx.fill_rrect(up, 11.0, theme::with_alpha(p.pill_subtle, 0.82));
-            let stat_line = format!("CPU {}% · RAM {}%", state.cpu_pct.round() as i32, state.ram_pct);
-            ctx.draw_text(&stat_line, Rect::new(up.x + 10.0, up.y, up.w - 16.0, 28.0), TextStyle::Mono11Med, p.text_tertiary);
+            ctx.draw_text(&cond_stat_txt, Rect::new(up.x + 10.0, up.y, up.w - 16.0, 28.0), TextStyle::Mono11Med, p.text_tertiary);
         }
         "cookie" => {
             // Expressive Material 3 Scalloped Cookie / Rosette Clock Badge!
@@ -182,23 +195,38 @@ fn render_clock_widget(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32) 
 
             let cx = 104.0;
             let cy = h * 0.5 + 4.0;
-            // 10 scalloped cookie petals around center
             for i in 0..10 {
                 let ang = (i as f32) * (std::f32::consts::TAU / 10.0);
                 ctx.fill_circle(cx + ang.cos() * 48.0, cy + ang.sin() * 48.0, 26.0, p.accent_tint);
             }
             ctx.fill_circle(cx, cy, 58.0, p.accent_tint);
             ctx.stroke_circle(cx, cy, 62.0, theme::with_alpha(p.accent_light, 0.45), 1.6);
-            ctx.draw_text_center(&hh, Rect::new(cx - 50.0, cy - 46.0, 100.0, 46.0), TextStyle::HeroTemp34Bold, p.text_primary);
-            ctx.draw_text_center(&mm, Rect::new(cx - 50.0, cy - 2.0, 100.0, 46.0), TextStyle::HeroTemp34Bold, p.accent_light);
+            ctx.draw_text_center(&hh, Rect::new(cx - 50.0, cy - 44.0, 100.0, 44.0), TextStyle::HeroTemp34Bold, p.text_primary);
+            ctx.draw_text_center(&mm, Rect::new(cx - 50.0, cy, 100.0, 44.0), TextStyle::HeroTemp34Bold, p.accent_light);
+            if let Some(ap) = am_pm {
+                ctx.draw_text_center(ap, Rect::new(cx - 24.0, cy + 36.0, 48.0, 14.0), TextStyle::Small9Reg, p.text_secondary);
+            }
 
             let rx = 192.0;
             let rw = w - rx - 18.0;
-            ctx.draw_text(&date_str, Rect::new(rx, 52.0, rw, 26.0), TextStyle::Title14Semi, p.text_primary);
-            let pill = Rect::new(rx, 88.0, rw, 30.0);
-            ctx.fill_card(pill, 14.0, theme::with_alpha(p.surface, 0.88), p.accent_border);
-            ctx.draw_text(&w_txt, Rect::new(pill.x + 10.0, pill.y, pill.w - 16.0, 30.0), TextStyle::Body11Med, p.text_primary);
-            ctx.draw_text(&state.uptime_label, Rect::new(rx, 128.0, rw, 20.0), TextStyle::Small10Med, p.text_tertiary);
+            ctx.draw_text(&date_str, Rect::new(rx, 46.0, rw, 26.0), TextStyle::Title14Semi, p.text_primary);
+            let pill = Rect::new(rx, 82.0, rw, 30.0);
+            let w_hov = state.hovered_id.as_deref() == Some("wg_clock_loc");
+            ctx.fill_card(
+                pill,
+                14.0,
+                theme::with_alpha(if w_hov { p.elevated_hover } else { p.surface }, 0.88),
+                p.accent_border,
+            );
+            ctx.draw_text(&loc_pill_txt, Rect::new(pill.x + 10.0, pill.y, pill.w - 16.0, 30.0), TextStyle::Body11Med, p.text_primary);
+            push_loc_hit(hits, pill);
+
+            let sub_line = if state.weather.loaded {
+                format!("{} · {}", state.weather.condition, state.uptime_label)
+            } else {
+                state.uptime_label.clone()
+            };
+            ctx.draw_text(&sub_line, Rect::new(rx, 124.0, rw, 20.0), TextStyle::Small10Med, p.text_tertiary);
         }
         _ => {
             // Classic Horizontal Translucent Clock
@@ -208,12 +236,29 @@ fn render_clock_widget(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32) 
                 theme::with_alpha(p.canvas, 0.60),
                 theme::rgba(255, 255, 255, 0.10),
             );
-            ctx.draw_text_center(&time_str, Rect::new(2.0, 16.0, w, 86.0), TextStyle::Clock72Light, theme::rgba(0, 0, 0, 0.40));
-            ctx.draw_text_center(&time_str, Rect::new(0.0, 14.0, w, 86.0), TextStyle::Clock72Light, p.text_primary);
-            ctx.draw_text_center(&date_str, Rect::new(0.0, 104.0, w, 24.0), TextStyle::Title14Semi, p.text_secondary);
-            let pill = Rect::new((w - 280.0) * 0.5, 138.0, 280.0, 28.0);
-            ctx.fill_card(pill, 14.0, theme::with_alpha(p.surface, 0.84), p.accent_border);
-            ctx.draw_text_center(&w_txt, pill, TextStyle::Body11Med, p.text_primary);
+            ctx.draw_text_center(&time_str, Rect::new(2.0, 16.0, w, 78.0), TextStyle::Clock72Light, theme::rgba(0, 0, 0, 0.40));
+            ctx.draw_text_center(&time_str, Rect::new(0.0, 14.0, w, 78.0), TextStyle::Clock72Light, p.text_primary);
+            if let Some(ap) = am_pm {
+                let ap_r = Rect::new(w - 58.0, 18.0, 36.0, 18.0);
+                ctx.fill_rrect(ap_r, 8.0, theme::with_alpha(p.surface, 0.72));
+                ctx.draw_text_center(ap, ap_r, TextStyle::Small10Bold, p.text_secondary);
+            }
+            ctx.draw_text_center(&date_str, Rect::new(0.0, 100.0, w, 24.0), TextStyle::Title14Semi, p.text_secondary);
+            let pill_txt = if state.weather.loaded {
+                format!("{} · {}°C · {}", loc_label, state.weather.temp_c, state.weather.condition)
+            } else {
+                loc_pill_txt.clone()
+            };
+            let pill = Rect::new((w - 360.0) * 0.5, 134.0, 360.0, 30.0);
+            let w_hov = state.hovered_id.as_deref() == Some("wg_clock_loc");
+            ctx.fill_card(
+                pill,
+                15.0,
+                theme::with_alpha(if w_hov { p.elevated_hover } else { p.surface }, 0.86),
+                p.accent_border,
+            );
+            ctx.draw_text_center(&pill_txt, Rect::new(pill.x + 10.0, pill.y, pill.w - 20.0, pill.h), TextStyle::Body11Med, p.text_primary);
+            push_loc_hit(hits, pill);
         }
     }
 }
@@ -386,13 +431,27 @@ fn render_monitor_widget(ctx: &mut DrawCtx<'_>, state: &AppState, w: f32, h: f32
     let card = Rect::new(4.0, 4.0, w - 8.0, h - 8.0);
     ctx.fill_card(card, 22.0, theme::with_alpha(p.surface, 0.90), p.border_strong);
 
-    ctx.draw_text("MONITOR", Rect::new(card.x + 66.0, card.y + 10.0, 76.0, 15.0), TextStyle::Small9Reg, p.text_tertiary);
-    ctx.draw_text_right(
-        &format!("CPU {}% · RAM {}%", state.cpu_pct.round() as i32, state.ram_pct),
-        Rect::new(card.x + 132.0, card.y + 9.0, card.w - 148.0, 18.0),
-        TextStyle::Mono11Med,
-        p.accent_light,
-    );
+    if let Some((pct, charging)) = state.battery_status {
+        let bcol = DrawCtx::battery_color_for(pct, charging, p.text_primary);
+        ctx.draw_text("MON", Rect::new(card.x + 64.0, card.y + 10.0, 34.0, 15.0), TextStyle::Small9Reg, p.text_tertiary);
+        ctx.draw_battery_glyph(card.x + 105.0, card.y + 17.5, 8.2, pct, charging, bcol, bcol);
+        let btxt = if charging { format!("{}%+", pct) } else { format!("{}%", pct) };
+        ctx.draw_text(&btxt, Rect::new(card.x + 115.0, card.y + 10.0, 42.0, 16.0), TextStyle::Small10Bold, bcol);
+        ctx.draw_text_right(
+            &format!("CPU {}% · R {}%", state.cpu_pct.round() as i32, state.ram_pct),
+            Rect::new(card.x + 158.0, card.y + 9.0, card.w - 174.0, 18.0),
+            TextStyle::Mono11Med,
+            p.accent_light,
+        );
+    } else {
+        ctx.draw_text("MONITOR", Rect::new(card.x + 66.0, card.y + 10.0, 76.0, 15.0), TextStyle::Small9Reg, p.text_tertiary);
+        ctx.draw_text_right(
+            &format!("CPU {}% · RAM {}%", state.cpu_pct.round() as i32, state.ram_pct),
+            Rect::new(card.x + 132.0, card.y + 9.0, card.w - 148.0, 18.0),
+            TextStyle::Mono11Med,
+            p.accent_light,
+        );
+    }
 
     ctx.draw_area_graph(Rect::new(card.x + 16.0, card.y + 38.0, card.w - 32.0, 58.0), &state.cpu_history, p.accent);
 

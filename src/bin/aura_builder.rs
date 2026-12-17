@@ -675,6 +675,11 @@ fn build_and_stage(
             r"D:\AuraYTM\target\release\ytm-rs.exe",
             r"D:\AuraYTM\LICENSE",
         ),
+        (
+            "AuraPDF",
+            r"D:\AuraPdfCraft\pdfcraft.exe",
+            r"D:\AuraPdfCraft\AuraPDF-LICENSE.txt",
+        ),
         ("AuraTube", r"D:\AuraTube\target\release\aura_tube.exe", ""),
     ];
 
@@ -701,12 +706,18 @@ fn build_and_stage(
             "AuraLock",
             "AuraSettings",
             "AuraTasks",
-            "AuraPDF",
             "AuraShot",
             "AuraAPK",
             "AuraRestore",
             "AuraShell-Setup",
         ];
+        let external_pdfcraft = Path::new(r"D:\AuraPdfCraft\pdfcraft.exe").exists();
+        let has_prebuilt_pdfcraft = fs::metadata(app_dir.join("AuraPDF.exe"))
+            .map(|m| m.len() > 10 * 1024 * 1024)
+            .unwrap_or(false);
+        if !external_pdfcraft && !has_prebuilt_pdfcraft {
+            os_bins.push("AuraPDF");
+        }
         let has_prebuilt_gpui_af = fs::metadata(app_dir.join("AuraFiles.exe"))
             .map(|m| m.len() > 10 * 1024 * 1024)
             .unwrap_or(false);
@@ -758,6 +769,11 @@ fn build_and_stage(
         if !lic.is_empty() && Path::new(lic).exists() {
             let _ = fs::copy(lic, app_dir.join(format!("{}-LICENSE.txt", name)));
         }
+    }
+
+    let pdfcraft_models = Path::new(r"D:\AuraPdfCraft\models");
+    if pdfcraft_models.is_dir() {
+        copy_dir_recursive(pdfcraft_models, &app_dir.join("models"))?;
     }
 
     let autoupdate_script = root.join("scripts").join("aura_spotifast_autoupdate.ps1");

@@ -10,6 +10,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use windows::core::PCWSTR;
+use windows::Devices::Geolocation::{Geolocator, PositionAccuracy};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
@@ -18,16 +19,17 @@ use windows::Win32::Networking::WinHttp::{
 };
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
     GetSystemTimes, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
 };
+use windows::Win32::System::Time::{GetDynamicTimeZoneInformation, DYNAMIC_TIME_ZONE_INFORMATION};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHGetKnownFolderItem,
     KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
@@ -140,6 +142,120 @@ pub fn get_local_drives() -> Vec<DriveInfo> {
     }
     drives.truncate(4);
     drives
+}
+
+// ==================== LOCAL CLOCK & TIMEZONE FALLBACK ====================
+
+pub fn format_clock_parts_from_components(
+    hour24: u16,
+    minute: u16,
+    day_of_week: u16,
+    day: u16,
+    month: u16,
+    use_24h: bool,
+) -> (String, String, Option<&'static str>, String) {
+    let (hh, am_pm) = if use_24h {
+        (format!("{:02}", hour24 % 24), None)
+    } else {
+        let h12 = match hour24 % 12 {
+            0 => 12,
+            v => v,
+        };
+        let suffix = if hour24 >= 12 { "PM" } else { "AM" };
+        (format!("{}", h12), Some(suffix))
+    };
+    let mm = format!("{:02}", minute % 60);
+    let dow = match day_of_week {
+        0 => "domingo",
+        1 => "lunes",
+        2 => "martes",
+        3 => "miércoles",
+        4 => "jueves",
+        5 => "viernes",
+        _ => "sábado",
+    };
+    let mon = match month {
+        1 => "enero",
+        2 => "febrero",
+        3 => "marzo",
+        4 => "abril",
+        5 => "mayo",
+        6 => "junio",
+        7 => "julio",
+        8 => "agosto",
+        9 => "septiembre",
+        10 => "octubre",
+        11 => "noviembre",
+        _ => "diciembre",
+    };
+    let date_es = format!("{}, {} de {}", dow, day, mon);
+    (hh, mm, am_pm, date_es)
+}
+
+pub fn format_local_clock_parts(use_24h: bool) -> (String, String, Option<&'static str>, String) {
+    let st = unsafe { GetLocalTime() };
+    format_clock_parts_from_components(st.wHour, st.wMinute, st.wDayOfWeek, st.wDay, st.wMonth, use_24h)
+}
+
+fn utf16_z_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+pub fn map_windows_tz_key_to_label(tz_key: &str, std_name: &str, bias_minutes: i32) -> String {
+    let mapped = match tz_key.trim() {
+        "SA Pacific Standard Time" => Some("Bogotá"),
+        "Central Standard Time (Mexico)" | "Mexico Standard Time" => Some("Ciudad de México"),
+        "Argentina Standard Time" => Some("Buenos Aires"),
+        "Pacific SA Standard Time" => Some("Santiago"),
+        "E. South America Standard Time" => Some("São Paulo"),
+        "Venezuela Standard Time" => Some("Caracas"),
+        "SA Western Standard Time" => Some("La Paz"),
+        "Montevideo Standard Time" => Some("Montevideo"),
+        "Paraguay Standard Time" => Some("Asunción"),
+        "Central America Standard Time" => Some("Centroamérica"),
+        "Eastern Standard Time" => Some("Nueva York"),
+        "Central Standard Time" => Some("Chicago"),
+        "Mountain Standard Time" => Some("Denver"),
+        "Pacific Standard Time" => Some("Los Ángeles"),
+        "Romance Standard Time" => Some("Madrid"),
+        "GMT Standard Time" => Some("Londres"),
+        "W. Europe Standard Time" => Some("Berlín"),
+        "Central European Standard Time" => Some("Varsovia"),
+        "Tokyo Standard Time" => Some("Tokio"),
+        "UTC" => Some("UTC"),
+        _ => None,
+    };
+    if let Some(city) = mapped {
+        return city.to_string();
+    }
+    let offset_min = -bias_minutes;
+    let sign = if offset_min >= 0 { "+" } else { "-" };
+    let abs_m = offset_min.abs();
+    let utc_tag = if abs_m % 60 == 0 {
+        format!("UTC{}{}", sign, abs_m / 60)
+    } else {
+        format!("UTC{}{}:{:02}", sign, abs_m / 60, abs_m % 60)
+    };
+    let clean_std = std_name.trim();
+    if clean_std.is_empty() || clean_std.eq_ignore_ascii_case("UTC") {
+        utc_tag
+    } else {
+        format!("{} ({})", clean_std, utc_tag)
+    }
+}
+
+pub fn local_timezone_fallback_label() -> String {
+    unsafe {
+        let mut dtzi = DYNAMIC_TIME_ZONE_INFORMATION::default();
+        let state = GetDynamicTimeZoneInformation(&mut dtzi);
+        if state == u32::MAX {
+            return "Hora local".to_string();
+        }
+        let tz_key = utf16_z_to_string(&dtzi.TimeZoneKeyName);
+        let std_name = utf16_z_to_string(&dtzi.StandardName);
+        map_windows_tz_key_to_label(&tz_key, &std_name, dtzi.Bias)
+    }
 }
 
 // ==================== NATIVE WINHTTP AUTO-GEOLOCATION & OPEN-METEO WEATHER ====================
@@ -274,13 +390,114 @@ fn geocode_city(city_name: &str) -> Option<(String, f64, f64)> {
     geocode_city_debug(city_name).ok()
 }
 
+pub fn parse_bigdatacloud_city(body: &str) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    for key in ["city", "locality", "principalSubdivision", "countryName"] {
+        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_nominatim_city(body: &str) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let addr = v.get("address")?;
+    for key in ["city", "town", "village", "municipality", "county", "state"] {
+        if let Some(s) = addr.get(key).and_then(|x| x.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_ipinfo_response(body: &str) -> Option<(String, f64, f64)> {
+    let v = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let loc = v.get("loc").and_then(|x| x.as_str())?;
+    let (lat_s, lon_s) = loc.split_once(',')?;
+    let lat = lat_s.trim().parse::<f64>().ok()?;
+    let lon = lon_s.trim().parse::<f64>().ok()?;
+    let city = v
+        .get("city")
+        .or_else(|| v.get("region"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    Some((city, lat, lon))
+}
+
+fn reverse_geocode_coords(lat: f64, lon: f64) -> Option<String> {
+    let bdc_path = format!(
+        "/data/reverse-geocode-client?latitude={:.5}&longitude={:.5}&localityLanguage=es",
+        lat, lon
+    );
+    if let Some(body) = winhttp_get_https("api.bigdatacloud.net", &bdc_path) {
+        if let Some(city) = parse_bigdatacloud_city(&body) {
+            return Some(city);
+        }
+    }
+    let nom_path = format!(
+        "/reverse?format=jsonv2&lat={:.5}&lon={:.5}&accept-language=es",
+        lat, lon
+    );
+    if let Some(body) = winhttp_get_https("nominatim.openstreetmap.org", &nom_path) {
+        if let Some(city) = parse_nominatim_city(&body) {
+            return Some(city);
+        }
+    }
+    None
+}
+
+fn detect_location_by_windows_geolocator() -> Option<(String, f64, f64)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let coords = (|| -> Option<(f64, f64)> {
+            let locator = Geolocator::new().ok()?;
+            let _ = locator.SetDesiredAccuracy(PositionAccuracy::Default);
+            let op = locator.GetGeopositionAsync().ok()?;
+            let pos = op.get().ok()?;
+            let coord = pos.Coordinate().ok()?;
+            let point = coord.Point().ok()?;
+            let bp = point.Position().ok()?;
+            if bp.Latitude.is_finite() && bp.Longitude.is_finite() {
+                Some((bp.Latitude, bp.Longitude))
+            } else {
+                None
+            }
+        })();
+        unsafe {
+            CoUninitialize();
+        }
+        let _ = tx.send(coords);
+    });
+
+    let (lat, lon) = rx.recv_timeout(Duration::from_millis(3500)).ok()??;
+    let city = reverse_geocode_coords(lat, lon)?;
+    Some((city, lat, lon))
+}
+
 fn detect_location_by_ip() -> Option<(String, f64, f64)> {
     // Provider 1: ipwho.is (HTTPS, clean UTF-8 city names worldwide, no API key)
     if let Some(body) = winhttp_get_https("ipwho.is", "/") {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
             if v.get("success").and_then(|x| x.as_bool()).unwrap_or(true) {
+                let city_opt = v
+                    .get("city")
+                    .or_else(|| v.get("region"))
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 if let (Some(city), Some(lat), Some(lon)) = (
-                    v.get("city").and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                    city_opt,
                     parse_json_f64(&v, "latitude"),
                     parse_json_f64(&v, "longitude"),
                 ) {
@@ -292,8 +509,14 @@ fn detect_location_by_ip() -> Option<(String, f64, f64)> {
     // Provider 2: get.geojs.io (HTTPS, very fast, no strict rate limits)
     if let Some(body) = winhttp_get_https("get.geojs.io", "/v1/ip/geo.json") {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            let city_opt = v
+                .get("city")
+                .or_else(|| v.get("region"))
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             if let (Some(city), Some(lat), Some(lon)) = (
-                v.get("city").and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                city_opt,
                 parse_json_f64(&v, "latitude"),
                 parse_json_f64(&v, "longitude"),
             ) {
@@ -301,11 +524,23 @@ fn detect_location_by_ip() -> Option<(String, f64, f64)> {
             }
         }
     }
-    // Provider 3: ipapi.co (HTTPS)
+    // Provider 3: ipinfo.io (HTTPS)
+    if let Some(body) = winhttp_get_https("ipinfo.io", "/json") {
+        if let Some(res) = parse_ipinfo_response(&body) {
+            return Some(res);
+        }
+    }
+    // Provider 4: ipapi.co (HTTPS)
     if let Some(body) = winhttp_get_https("ipapi.co", "/json/") {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            let city_opt = v
+                .get("city")
+                .or_else(|| v.get("region"))
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             if let (Some(city), Some(lat), Some(lon)) = (
-                v.get("city").and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                city_opt,
                 parse_json_f64(&v, "latitude"),
                 parse_json_f64(&v, "longitude"),
             ) {
@@ -313,12 +548,18 @@ fn detect_location_by_ip() -> Option<(String, f64, f64)> {
             }
         }
     }
-    // Provider 4: ip-api.com (HTTP fallback)
-    if let Some(body) = winhttp_get("ip-api.com", 80, "/json/?fields=status,city,lat,lon", false) {
+    // Provider 5: ip-api.com (HTTP fallback)
+    if let Some(body) = winhttp_get("ip-api.com", 80, "/json/?fields=status,city,regionName,lat,lon", false) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
             if v.get("status").and_then(|x| x.as_str()) == Some("success") {
+                let city_opt = v
+                    .get("city")
+                    .or_else(|| v.get("regionName"))
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 if let (Some(city), Some(lat), Some(lon)) = (
-                    v.get("city").and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                    city_opt,
                     parse_json_f64(&v, "lat"),
                     parse_json_f64(&v, "lon"),
                 ) {
@@ -359,12 +600,17 @@ pub fn fetch_weather_for_city(override_city: &str) -> WeatherInfo {
         WeatherInfo::default()
     };
     let loc = if !override_city.trim().is_empty() {
-        geocode_city(override_city).or_else(detect_location_by_ip)
+        geocode_city(override_city)
+            .or_else(detect_location_by_windows_geolocator)
+            .or_else(detect_location_by_ip)
     } else {
-        detect_location_by_ip()
+        detect_location_by_windows_geolocator().or_else(detect_location_by_ip)
     };
 
     let Some((city, lat, lon)) = loc else {
+        if info.city.trim().is_empty() {
+            info.city = local_timezone_fallback_label();
+        }
         return info;
     };
 
@@ -499,7 +745,7 @@ pub fn scan_all_apps(custom: &CustomItemsStore) -> Vec<AppEntry> {
         ("AuraSpotify", "AuraSpotify.exe", "Media"),
         ("AuraMusic", "AuraMusic.exe", "Media"),
         ("AuraTube", "AuraTube.exe", "Media"),
-        ("AuraPDF Studio", "AuraPDF.exe", "AuraOS"),
+        ("AuraPDF (PdfCraft)", "AuraPDF.exe", "AuraOS"),
         ("AuraPhotos Studio", "AuraPhotos.exe", "AuraOS"),
         ("AuraShot Capturas", "AuraShot.exe", "AuraOS"),
         ("AuraTasks Monitor", "AuraTasks.exe", "AuraOS"),
@@ -1518,5 +1764,29 @@ mod tests {
             apps_folder_entries.iter().all(|a| !a.name.trim().is_empty()),
             "Expected discovered shell:AppsFolder entries to have non-empty names"
         );
+    }
+
+    #[test]
+    fn clock_and_location_parsers_work() {
+        let (hh24, mm24, suf24, date24) = format_clock_parts_from_components(0, 7, 3, 16, 12, true);
+        assert_eq!((hh24.as_str(), mm24.as_str(), suf24), ("00", "07", None));
+        assert_eq!(date24, "miércoles, 16 de diciembre");
+
+        let (hh12, mm12, suf12, _) = format_clock_parts_from_components(23, 35, 3, 16, 12, false);
+        assert_eq!((hh12.as_str(), mm12.as_str(), suf12), ("11", "35", Some("PM")));
+
+        let bdc = r#"{"city":"Barranquilla","locality":"Sur Oriente","principalSubdivision":"Atlántico"}"#;
+        assert_eq!(parse_bigdatacloud_city(bdc).as_deref(), Some("Barranquilla"));
+
+        let nom = r#"{"address":{"town":"Chía","state":"Cundinamarca"}}"#;
+        assert_eq!(parse_nominatim_city(nom).as_deref(), Some("Chía"));
+
+        let ipinfo = r#"{"city":"Medellín","region":"Antioquia","loc":"6.2518,-75.5636"}"#;
+        let parsed = parse_ipinfo_response(ipinfo).unwrap();
+        assert_eq!(parsed.0, "Medellín");
+        assert!((parsed.1 - 6.2518).abs() < 1e-4);
+
+        assert_eq!(map_windows_tz_key_to_label("SA Pacific Standard Time", "", 300), "Bogotá");
+        assert!(!local_timezone_fallback_label().is_empty());
     }
 }

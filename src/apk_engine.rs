@@ -64,6 +64,7 @@ pub struct InstalledAndroidApp {
 pub enum RuntimeKind {
     Wsa,
     WsaNeedsAdb,
+    WsaCorrupted,
     WsaMissing,
     AdbDevice,
 }
@@ -73,10 +74,12 @@ pub struct RuntimeInfo {
     pub kind: RuntimeKind,
     pub label: String,
     pub wsa_client_exe: Option<PathBuf>,
+    pub wsa_install_root: Option<PathBuf>,
     pub adb_exe: PathBuf,
     pub wsa_installed: bool,
     pub adb_available: bool,
     pub wsa_connected: bool,
+    pub wsa_unauthorized: bool,
     pub ready: bool,
 }
 
@@ -105,6 +108,9 @@ pub fn runtime_root_dir() -> PathBuf {
 }
 
 pub fn wsa_install_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("AuraWSA");
+    }
     android_data_dir().join("wsa")
 }
 
@@ -398,9 +404,52 @@ fn find_wsa_in_dir(root: &Path, depth: usize) -> Option<PathBuf> {
     None
 }
 
-fn find_wsa_appx_in_registry() -> Option<PathBuf> {
+/// Verifies that a WSA package root actually contains manifest, client, settings, and system image files.
+pub fn is_wsa_root_intact(root: &Path) -> bool {
+    if !root.is_dir() || !root.join("AppxManifest.xml").is_file() {
+        return false;
+    }
+    let has_client =
+        root.join("WsaClient").join("WsaClient.exe").is_file() || root.join("WsaClient.exe").is_file();
+    let has_settings =
+        root.join("WsaSettings.exe").is_file() || root.join("WsaClient").join("WsaSettings.exe").is_file();
+    let has_system_img =
+        root.join("system.vhdx").is_file() || root.join("Images").join("system.vhdx").is_file();
+    has_client && has_settings && has_system_img
+}
+
+fn is_alias_present(path: &Path) -> bool {
+    path.is_file() || fs::symlink_metadata(path).is_ok()
+}
+
+pub fn is_windowsapps_alias_path(path: &Path) -> bool {
+    path.to_string_lossy().to_ascii_lowercase().contains("\\windowsapps\\")
+}
+
+fn find_windowsapps_wsa_alias() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let local_p = PathBuf::from(local);
+    let alias = local_p.join("Microsoft").join("WindowsApps").join("WsaClient.exe");
+    if is_alias_present(&alias) {
+        return Some(alias);
+    }
+    let pkg_alias = local_p
+        .join("Microsoft")
+        .join("WindowsApps")
+        .join("MicrosoftCorporationII.WindowsSubsystemForAndroid_8wekyb3d8bbwe")
+        .join("WsaClient.exe");
+    if is_alias_present(&pkg_alias) {
+        return Some(pkg_alias);
+    }
+    None
+}
+
+fn find_wsa_package_root_in_registry() -> Option<PathBuf> {
     use windows::core::PCWSTR;
-    use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_VALUE_TYPE,
+    };
 
     let sub = win32_shell::to_wide(
         r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
@@ -411,7 +460,7 @@ fn find_wsa_appx_in_registry() -> Option<PathBuf> {
         return None;
     }
     let mut idx = 0u32;
-    let mut found_pkg = false;
+    let mut found_key: Option<String> = None;
     loop {
         let mut name_buf = [0u16; 260];
         let mut name_len = name_buf.len() as u32;
@@ -432,43 +481,70 @@ fn find_wsa_appx_in_registry() -> Option<PathBuf> {
         }
         let key_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
         if key_name.to_ascii_lowercase().contains("windowssubsystemforandroid") {
-            found_pkg = true;
+            found_key = Some(key_name);
             break;
         }
         idx += 1;
     }
+    let mut root_folder = None;
+    if let Some(pkg_key) = found_key {
+        let pkg_wide = win32_shell::to_wide(&pkg_key);
+        let mut pkg_hkey = HKEY::default();
+        if unsafe { RegOpenKeyExW(hkey, PCWSTR(pkg_wide.as_ptr()), 0, KEY_READ, &mut pkg_hkey).is_ok() } {
+            let val_name = win32_shell::to_wide("PackageRootFolder");
+            let mut buf = [0u16; 520];
+            let mut bytes = (buf.len() * 2) as u32;
+            let mut ty = REG_VALUE_TYPE::default();
+            if unsafe {
+                RegQueryValueExW(
+                    pkg_hkey,
+                    PCWSTR(val_name.as_ptr()),
+                    None,
+                    Some(&mut ty),
+                    Some(buf.as_mut_ptr() as *mut u8),
+                    Some(&mut bytes),
+                )
+                .is_ok()
+            } {
+                let u16_len = (bytes as usize) / 2;
+                let s = String::from_utf16_lossy(&buf[..u16_len.min(buf.len())])
+                    .trim_end_matches('\0')
+                    .trim()
+                    .to_string();
+                if !s.is_empty() {
+                    root_folder = Some(PathBuf::from(s));
+                }
+            }
+            unsafe {
+                let _ = RegCloseKey(pkg_hkey);
+            }
+        }
+    }
     unsafe {
         let _ = RegCloseKey(hkey);
     }
-    if !found_pkg {
-        return None;
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let alias = PathBuf::from(local).join("Microsoft").join("WindowsApps").join("WsaClient.exe");
-        if alias.is_file() {
-            return Some(alias);
-        }
-    }
-    None
+    root_folder
 }
 
-/// Locates `WsaClient.exe` across WindowsApps aliases, WSABuilds custom folders, and Appx registry metadata.
+/// Locates `WsaClient.exe`, strongly preferring the MSIX AppExecutionAlias so DLL loading (`gfxstream_backend.dll`) succeeds.
 pub fn find_wsa_client() -> Option<PathBuf> {
+    if let Some(reg_root) = find_wsa_package_root_in_registry() {
+        if is_wsa_root_intact(&reg_root) {
+            return find_windowsapps_wsa_alias().or_else(|| find_wsa_in_dir(&reg_root, 1));
+        }
+        return None;
+    }
+    if let Some(alias) = find_windowsapps_wsa_alias() {
+        return Some(alias);
+    }
+    let permanent_wsa = wsa_install_dir();
+    if is_wsa_root_intact(&permanent_wsa) {
+        if let Some(found) = find_wsa_in_dir(&permanent_wsa, 1) {
+            return Some(found);
+        }
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let local_p = PathBuf::from(local);
-        let alias = local_p.join("Microsoft").join("WindowsApps").join("WsaClient.exe");
-        if alias.is_file() {
-            return Some(alias);
-        }
-        let pkg_alias = local_p
-            .join("Microsoft")
-            .join("WindowsApps")
-            .join("MicrosoftCorporationII.WindowsSubsystemForAndroid_8wekyb3d8bbwe")
-            .join("WsaClient.exe");
-        if pkg_alias.is_file() {
-            return Some(pkg_alias);
-        }
-        let local_wsa = local_p.join("WSA");
+        let local_wsa = PathBuf::from(local).join("WSA");
         if local_wsa.is_dir() {
             if let Some(found) = find_wsa_in_dir(&local_wsa, 2) {
                 return Some(found);
@@ -491,7 +567,7 @@ pub fn find_wsa_client() -> Option<PathBuf> {
             }
         }
     }
-    find_wsa_appx_in_registry()
+    None
 }
 
 /// Parses `adb devices` stdout into online `device` serials (filtering out `offline` / `unauthorized`).
@@ -516,20 +592,60 @@ pub fn parse_adb_devices_has_unauthorized(stdout: &str, target: &str) -> bool {
     })
 }
 
-/// Automatically inspects whether Windows Subsystem for Android (WSA) + `adb.exe` are available.
+/// Returns `true` if `target` appears in `adb devices` with state `offline` (stale ADB socket).
+pub fn parse_adb_devices_has_offline(stdout: &str, target: &str) -> bool {
+    stdout.lines().skip(1).any(|line| {
+        let mut parts = line.split_whitespace();
+        let Some(serial) = parts.next() else { return false };
+        let Some(state) = parts.next() else { return false };
+        serial.eq_ignore_ascii_case(target) && state.eq_ignore_ascii_case("offline")
+    })
+}
+
+/// Automatically inspects whether Windows Subsystem for Android (WSA) + `adb.exe` are intact and available.
 pub fn detect_runtime() -> RuntimeInfo {
     let default_adb = runtime_root_dir().join("platform-tools").join("adb.exe");
     let adb_opt = find_any_adb_exe();
     let adb_exe = adb_opt.clone().unwrap_or(default_adb);
     let adb_available = adb_exe.is_file();
+
+    let reg_root = find_wsa_package_root_in_registry();
+    if let Some(ref root) = reg_root {
+        if !is_wsa_root_intact(root) {
+            return RuntimeInfo {
+                kind: RuntimeKind::WsaCorrupted,
+                label: "WSA dañado o incompleto · Requiere reparación".into(),
+                wsa_client_exe: find_wsa_in_dir(root, 1),
+                wsa_install_root: Some(root.clone()),
+                adb_exe,
+                wsa_installed: false,
+                adb_available,
+                wsa_connected: false,
+                wsa_unauthorized: false,
+                ready: false,
+            };
+        }
+    }
+
     let wsa_client_exe = find_wsa_client();
     let wsa_installed = wsa_client_exe.is_some();
+    let wsa_install_root = reg_root.or_else(|| {
+        let permanent = wsa_install_dir();
+        if is_wsa_root_intact(&permanent) {
+            Some(permanent)
+        } else {
+            None
+        }
+    });
 
     let mut wsa_connected = false;
+    let mut wsa_unauthorized = false;
     let mut connected_devs = Vec::new();
     if adb_available {
-        if let Ok(devs) = list_adb_devices(&adb_exe) {
+        if let Ok((0, raw_devs, _)) = run_hidden_cmd(&adb_exe, &["devices"], &[]) {
+            let devs = parse_adb_devices_output(&raw_devs);
             wsa_connected = devs.iter().any(|d| d.eq_ignore_ascii_case(WSA_ADB_TARGET));
+            wsa_unauthorized = !wsa_connected && parse_adb_devices_has_unauthorized(&raw_devs, WSA_ADB_TARGET);
             connected_devs = devs;
         }
     }
@@ -539,10 +655,12 @@ pub fn detect_runtime() -> RuntimeInfo {
             kind: RuntimeKind::Wsa,
             label: "Windows Subsystem for Android (WSA)".into(),
             wsa_client_exe,
+            wsa_install_root,
             adb_exe,
             wsa_installed: true,
             adb_available: true,
             wsa_connected,
+            wsa_unauthorized,
             ready: true,
         };
     }
@@ -552,10 +670,12 @@ pub fn detect_runtime() -> RuntimeInfo {
             kind: RuntimeKind::WsaNeedsAdb,
             label: "WSA detectado · Falta ADB ligero (~6 MB)".into(),
             wsa_client_exe,
+            wsa_install_root,
             adb_exe,
             wsa_installed: true,
             adb_available: false,
             wsa_connected: false,
+            wsa_unauthorized: false,
             ready: false,
         };
     }
@@ -570,10 +690,12 @@ pub fn detect_runtime() -> RuntimeInfo {
                 format!("Dispositivo ADB ({})", first)
             },
             wsa_client_exe: None,
+            wsa_install_root: None,
             adb_exe,
             wsa_installed: is_wsa_port,
             adb_available: true,
             wsa_connected: is_wsa_port,
+            wsa_unauthorized: false,
             ready: true,
         };
     }
@@ -582,10 +704,12 @@ pub fn detect_runtime() -> RuntimeInfo {
         kind: RuntimeKind::WsaMissing,
         label: "Windows Subsystem for Android (WSA) no instalado".into(),
         wsa_client_exe: None,
+        wsa_install_root: None,
         adb_exe,
         wsa_installed: false,
         adb_available,
         wsa_connected: false,
+        wsa_unauthorized: false,
         ready: false,
     }
 }
@@ -1020,22 +1144,35 @@ try {
         }
     }
 
-    $existing = Get-AppxPackage -Name $PkgName -ErrorAction SilentlyContinue
-    if ($existing -and -not $existing.IsDevelopmentMode) {
-        Remove-AppxPackage -PreserveApplicationData -Package $existing.PackageFullName -ErrorAction SilentlyContinue
-    }
     try { Start-Process 'WsaClient.exe' -ArgumentList '/shutdown' -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue } catch {}
-    Stop-Process -Name 'WsaClient' -Force -ErrorAction SilentlyContinue
+    Stop-Service -Name 'WsaService' -Force -ErrorAction SilentlyContinue
+    Stop-Process -Name 'WsaClient','WsaService' -Force -ErrorAction SilentlyContinue
+
+    $existing = Get-AppxPackage -Name $PkgName -ErrorAction SilentlyContinue
+    if ($existing) {
+        $oldLoc = $existing.InstallLocation
+        $oldBroken = (-not $oldLoc) -or (-not (Test-Path (Join-Path $oldLoc 'AppxManifest.xml')))
+        $diffLoc = ($oldLoc -and ($oldLoc.TrimEnd('\') -ine $wsaDir.TrimEnd('\')))
+        if ((-not $existing.IsDevelopmentMode) -or $oldBroken -or $diffLoc) {
+            Remove-AppxPackage -PreserveApplicationData -Package $existing.PackageFullName -ErrorAction SilentlyContinue
+        }
+    }
 
     try {
         Add-AppxPackage -ForceApplicationShutdown -ForceUpdateFromAnyVersion -Register '.\AppxManifest.xml' -ErrorAction Stop
     } catch {
+        $existing = Get-AppxPackage -Name $PkgName -ErrorAction SilentlyContinue
         if ($existing) {
             Remove-AppxPackage -PreserveApplicationData -Package $existing.PackageFullName -ErrorAction SilentlyContinue
             Add-AppxPackage -ForceApplicationShutdown -ForceUpdateFromAnyVersion -Register '.\AppxManifest.xml' -ErrorAction Stop
         } else {
             throw
         }
+    }
+
+    $legacyWsa = Join-Path $env:LOCALAPPDATA 'AuraShell\android\wsa'
+    if ((Test-Path $legacyWsa) -and ($legacyWsa.TrimEnd('\') -ine $wsaDir.TrimEnd('\'))) {
+        try { Remove-Item -LiteralPath $legacyWsa -Recurse -Force -ErrorAction SilentlyContinue } catch {}
     }
 
     if ($needsReboot) {
@@ -1132,12 +1269,12 @@ where
     }
 
     let after_adb = detect_runtime();
-    if after_adb.wsa_installed {
+    if after_adb.kind == RuntimeKind::Wsa && after_adb.wsa_installed {
         return Ok(after_adb);
     }
 
     let wsa_dir = wsa_install_dir();
-    if !wsa_dir.join("AppxManifest.xml").is_file() {
+    if !is_wsa_root_intact(&wsa_dir) {
         on_progress(ProvisionProgress {
             step_index: 1,
             step_total: 3,
@@ -1197,6 +1334,16 @@ where
 
         let src_manifest_dir = find_manifest_dir(&extract_dir, 3)
             .ok_or_else(|| "Paquete WSA descargado sin AppxManifest.xml válido.".to_string())?;
+        let _ = run_hidden_cmd(
+            Path::new(r"C:\Windows\System32\taskkill.exe"),
+            &["/F", "/IM", "WsaClient.exe"],
+            &[],
+        );
+        let _ = run_hidden_cmd(
+            Path::new(r"C:\Windows\System32\taskkill.exe"),
+            &["/F", "/IM", "WsaService.exe"],
+            &[],
+        );
         let _ = fs::remove_dir_all(&wsa_dir);
         fs::rename(&src_manifest_dir, &wsa_dir)
             .or_else(|_| {
@@ -1330,6 +1477,57 @@ pub fn cleanup_legacy_emulator_files() -> u64 {
     freed
 }
 
+fn select_wsa_launch_exe(rt: &RuntimeInfo, alias: Option<PathBuf>) -> Option<PathBuf> {
+    alias.or_else(|| rt.wsa_client_exe.clone())
+}
+
+fn resolve_wsa_dll_root(exe: &Path, rt_root: Option<&Path>) -> Option<PathBuf> {
+    if let Some(root) = rt_root {
+        if root.is_dir() {
+            return Some(root.to_path_buf());
+        }
+    }
+    let parent = exe.parent()?;
+    if parent
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("WsaClient"))
+    {
+        if let Some(pkg_root) = parent.parent() {
+            return Some(pkg_root.to_path_buf());
+        }
+    }
+    Some(parent.to_path_buf())
+}
+
+fn spawn_wsa_client(
+    rt: &RuntimeInfo,
+    args: &[&str],
+    hidden: bool,
+) -> std::io::Result<std::process::Child> {
+    let exe = select_wsa_launch_exe(rt, find_windowsapps_wsa_alias()).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "WsaClient.exe not found")
+    })?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(args);
+    if !is_windowsapps_alias_path(&exe) {
+        if let Some(dll_root) = resolve_wsa_dll_root(&exe, rt.wsa_install_root.as_deref()) {
+            cmd.current_dir(&dll_root);
+            let old_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut merged = dll_root.into_os_string();
+            if !old_path.is_empty() {
+                merged.push(";");
+                merged.push(old_path);
+            }
+            cmd.env("PATH", merged);
+        }
+    }
+    if hidden {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+}
+
 /// Opens Windows Subsystem for Android Settings (`wsa-settings://`) so the user can toggle Developer Mode.
 pub fn open_wsa_settings(_rt: &RuntimeInfo) {
     win32_shell::launch_target(WSA_SETTINGS_URI, "");
@@ -1339,11 +1537,59 @@ pub fn open_wsa_install_guide() {
     win32_shell::launch_target(WSA_INSTALL_GUIDE_URL, "");
 }
 
+fn is_process_running_by_name(image_name: &str) -> bool {
+    let filter = format!("IMAGENAME eq {}", image_name);
+    let tasklist = Path::new(r"C:\Windows\System32\tasklist.exe");
+    match run_hidden_cmd(tasklist, &["/FI", &filter, "/NH"], &[]) {
+        Ok((0, stdout, _)) => stdout
+            .to_ascii_lowercase()
+            .contains(&image_name.to_ascii_lowercase()),
+        _ => false,
+    }
+}
+
+pub fn should_restart_wsa_for_stuck_unauthorized(elapsed_secs: u64, already_restarted: bool) -> bool {
+    !already_restarted && elapsed_secs >= 10
+}
+
+fn restart_wsa_for_clean_adb_auth<F: FnMut(&str)>(rt: &RuntimeInfo, on_status: &mut F) {
+    on_status("Reiniciando enlace ADB de WSA para mostrar el aviso de permiso...");
+    let _ = run_hidden_cmd(&rt.adb_exe, &["kill-server"], &[]);
+    let _ = spawn_wsa_client(rt, &["/shutdown"], true);
+
+    let stop_deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < stop_deadline {
+        if !is_process_running_by_name("vmmemWSA.exe") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    on_status("Abriendo WSA para solicitar permiso de depuración ADB...");
+    if spawn_wsa_client(rt, &["/launch", "wsa://com.android.settings"], false).is_err() {
+        win32_shell::launch_target("wsa://com.android.settings", "");
+    }
+
+    for sec in (1..=10).rev() {
+        on_status(&format!(
+            "Esperando arranque completo de WSA para pedir permiso ADB ({}s)...",
+            sec
+        ));
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    let _ = run_hidden_cmd(&rt.adb_exe, &["start-server"], &[]);
+    let _ = run_hidden_cmd(&rt.adb_exe, &["connect", WSA_ADB_TARGET], &[]);
+}
+
 /// Wakes Windows Subsystem for Android (WSA) if needed and connects ADB on `127.0.0.1:58526`.
 pub fn ensure_wsa_ready<F>(rt: &RuntimeInfo, mut on_status: F) -> Result<String, String>
 where
     F: FnMut(&str),
 {
+    if rt.kind == RuntimeKind::WsaCorrupted {
+        return Err("WSA está dañado o incompleto. Pulsa «Reparar WSA e Instalar».".into());
+    }
     if !rt.adb_exe.is_file() {
         return Err("Falta adb.exe (~6 MB). Haz clic en «Descargar ADB ligero» primero.".into());
     }
@@ -1351,68 +1597,148 @@ where
     on_status("Iniciando servicio ADB ligero...");
     let _ = run_hidden_cmd(&rt.adb_exe, &["start-server"], &[]);
 
+    if let Ok((_, raw_pre, _)) = run_hidden_cmd(&rt.adb_exe, &["devices"], &[]) {
+        if parse_adb_devices_has_offline(&raw_pre, WSA_ADB_TARGET)
+            || parse_adb_devices_has_unauthorized(&raw_pre, WSA_ADB_TARGET)
+        {
+            let _ = run_hidden_cmd(&rt.adb_exe, &["disconnect", WSA_ADB_TARGET], &[]);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
     on_status("Conectando con Windows Subsystem for Android (127.0.0.1:58526)...");
     let _ = run_hidden_cmd(&rt.adb_exe, &["connect", WSA_ADB_TARGET], &[]);
 
+    let mut saw_unauthorized = false;
     if let Ok((_, raw_devs, _)) = run_hidden_cmd(&rt.adb_exe, &["devices"], &[]) {
         let devs = parse_adb_devices_output(&raw_devs);
         if let Some(wsa) = devs.iter().find(|d| d.eq_ignore_ascii_case(WSA_ADB_TARGET)) {
             return Ok(wsa.clone());
         }
-        if !rt.wsa_installed {
+        if parse_adb_devices_has_unauthorized(&raw_devs, WSA_ADB_TARGET) {
+            saw_unauthorized = true;
+        } else if !rt.wsa_installed {
             if let Some(other) = devs.into_iter().next() {
                 return Ok(other);
             }
         }
     }
 
-    let Some(ref wsa_exe) = rt.wsa_client_exe else {
-        return Err(
-            "Windows Subsystem for Android (WSA) no detectado. Instálalo (o WSABuilds) y activa Modo de desarrollador."
-                .into(),
-        );
-    };
+    if !saw_unauthorized {
+        if rt.wsa_client_exe.is_none() && find_windowsapps_wsa_alias().is_none() {
+            return Err(
+                "Windows Subsystem for Android (WSA) no detectado. Pulsa «Instalar WSA y Abrir»."
+                    .into(),
+            );
+        }
 
-    on_status("Despertando Windows Subsystem for Android en segundo plano...");
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new(wsa_exe)
-            .arg("/launch")
-            .arg("wsa://system")
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .or_else(|_| {
-                std::process::Command::new(wsa_exe)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn()
-            });
+        let _ = run_hidden_cmd(&rt.adb_exe, &["disconnect", WSA_ADB_TARGET], &[]);
+        on_status("Despertando Windows Subsystem for Android en segundo plano...");
+        if spawn_wsa_client(rt, &["/launch", "wsa://system"], true).is_err()
+            && spawn_wsa_client(rt, &[], true).is_err()
+        {
+            win32_shell::launch_target("wsa://system", "");
+        }
+        for sec in (1..=9).rev() {
+            on_status(&format!("Esperando arranque completo de WSA ({}s)...", sec));
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    } else {
+        on_status("Acepta «Permitir depuración» en la ventana emergente de WSA...");
     }
 
-    let mut deadline = Instant::now() + Duration::from_secs(20);
-    let mut extended_for_auth = false;
+    let start = Instant::now();
+    let mut deadline = if saw_unauthorized {
+        start + Duration::from_secs(60)
+    } else {
+        start + Duration::from_secs(45)
+    };
+    let mut extended_for_auth = saw_unauthorized;
+    let mut last_auth_retrigger: Option<Instant> = if saw_unauthorized { Some(start) } else { None };
+    let mut unauth_since: Option<Instant> = if saw_unauthorized { Some(start) } else { None };
+    let mut restarted_wsa_for_auth = false;
+    let mut opened_settings_hint = false;
+    let mut last_connect_msg = String::new();
     while Instant::now() < deadline {
-        let _ = run_hidden_cmd(&rt.adb_exe, &["connect", WSA_ADB_TARGET], &[]);
+        let mut is_offline = false;
+        let mut is_unauth = false;
         if let Ok((_, raw_devs, _)) = run_hidden_cmd(&rt.adb_exe, &["devices"], &[]) {
             let devs = parse_adb_devices_output(&raw_devs);
             if let Some(wsa) = devs.iter().find(|d| d.eq_ignore_ascii_case(WSA_ADB_TARGET)) {
                 return Ok(wsa.clone());
             }
-            if parse_adb_devices_has_unauthorized(&raw_devs, WSA_ADB_TARGET) {
-                on_status("Acepta «Permitir depuración USB» en la ventana de WSA...");
-                if !extended_for_auth {
-                    deadline = Instant::now() + Duration::from_secs(30);
-                    extended_for_auth = true;
+            is_offline = parse_adb_devices_has_offline(&raw_devs, WSA_ADB_TARGET);
+            is_unauth = parse_adb_devices_has_unauthorized(&raw_devs, WSA_ADB_TARGET);
+        }
+
+        if is_unauth {
+            saw_unauthorized = true;
+            let since = *unauth_since.get_or_insert_with(Instant::now);
+            on_status("Acepta «Permitir depuración» en la ventana emergente de WSA...");
+            if !extended_for_auth {
+                deadline = deadline.max(Instant::now() + Duration::from_secs(60));
+                extended_for_auth = true;
+            }
+            if should_restart_wsa_for_stuck_unauthorized(since.elapsed().as_secs(), restarted_wsa_for_auth) {
+                restarted_wsa_for_auth = true;
+                restart_wsa_for_clean_adb_auth(rt, &mut on_status);
+                unauth_since = Some(Instant::now());
+                last_auth_retrigger = Some(Instant::now());
+                deadline = Instant::now() + Duration::from_secs(60);
+            } else {
+                let should_retrigger = last_auth_retrigger
+                    .map(|t| t.elapsed() >= Duration::from_secs(20))
+                    .unwrap_or(true);
+                if should_retrigger {
+                    let _ = run_hidden_cmd(&rt.adb_exe, &["disconnect", WSA_ADB_TARGET], &[]);
+                    std::thread::sleep(Duration::from_millis(300));
+                    let _ = run_hidden_cmd(&rt.adb_exe, &["connect", WSA_ADB_TARGET], &[]);
+                    last_auth_retrigger = Some(Instant::now());
                 }
             }
+        } else if is_offline {
+            let _ = run_hidden_cmd(&rt.adb_exe, &["disconnect", WSA_ADB_TARGET], &[]);
+            std::thread::sleep(Duration::from_millis(300));
+            if let Ok((_, out_conn, err_conn)) = run_hidden_cmd(&rt.adb_exe, &["connect", WSA_ADB_TARGET], &[]) {
+                let combined = format!("{} {}", out_conn.trim(), err_conn.trim()).trim().to_string();
+                if !combined.is_empty() {
+                    last_connect_msg = combined;
+                }
+            }
+        } else if let Ok((_, out_conn, err_conn)) = run_hidden_cmd(&rt.adb_exe, &["connect", WSA_ADB_TARGET], &[]) {
+            let combined = format!("{} {}", out_conn.trim(), err_conn.trim()).trim().to_string();
+            if !combined.is_empty() {
+                last_connect_msg = combined;
+            }
         }
-        std::thread::sleep(Duration::from_millis(900));
+
+        let elapsed = start.elapsed().as_secs();
+        if elapsed >= 15 && !opened_settings_hint && !saw_unauthorized {
+            opened_settings_hint = true;
+            on_status("WSA arrancando... si no conecta, activa «Modo de desarrollador» en Ajustes WSA.");
+        }
+        std::thread::sleep(Duration::from_millis(1000));
+    }
+
+    if saw_unauthorized {
+        return Err(
+            "WSA requiere tu permiso: acepta «Permitir» (marca «Permitir siempre») en el aviso de WSA y reintenta."
+                .into(),
+        );
     }
 
     open_wsa_settings(rt);
-    Err(
-        "Se abrieron Ajustes de WSA: activa «Modo de desarrollador» y vuelve a pulsar «Instalar y Abrir en WSA»."
-            .into(),
-    )
+    if last_connect_msg.contains("10061") || last_connect_msg.to_ascii_lowercase().contains("refused") {
+        Err(
+            "Ajustes WSA abierto: activa «Modo de desarrollador» (puerto 58526 cerrado) y reintenta."
+                .into(),
+        )
+    } else {
+        Err(
+            "Se abrieron Ajustes de WSA: activa «Modo de desarrollador» y vuelve a pulsar Instalar."
+                .into(),
+        )
+    }
 }
 
 pub fn install_apk_to_wsa<F>(
@@ -1557,16 +1883,13 @@ pub fn launch_android_app<F>(
 where
     F: FnMut(&str),
 {
-    if let Some(ref wsa_exe) = rt.wsa_client_exe {
+    if rt.wsa_client_exe.is_some() || find_windowsapps_wsa_alias().is_some() {
         on_status(&format!("Abriendo {} como ventana nativa WSA...", package));
         let launch_uri = format!("wsa://{}", package);
-        if std::process::Command::new(wsa_exe)
-            .args(["/launch", &launch_uri])
-            .spawn()
-            .is_ok()
-        {
+        if spawn_wsa_client(rt, &["/launch", &launch_uri], false).is_ok() {
             return Ok(());
         }
+        win32_shell::launch_target(&launch_uri, "");
     }
 
     let serial = ensure_wsa_ready(rt, &mut on_status)?;
@@ -2583,5 +2906,81 @@ R5CT30ABCDE\tdevice
         assert_eq!(meta.app_label, "WSA Test");
         assert!(meta.has_icon);
         assert_eq!(meta.abis, vec!["arm64-v8a".to_string()]);
+    }
+
+    #[test]
+    fn wsa_root_integrity_and_offline_adb_detection() {
+        let sample = "List of devices attached\n127.0.0.1:58526\toffline\nemulator-5554\tdevice\n";
+        assert!(parse_adb_devices_has_offline(sample, "127.0.0.1:58526"));
+        assert!(!parse_adb_devices_has_offline(sample, "emulator-5554"));
+
+        let tmp = std::env::temp_dir().join(format!("aura_wsa_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("WsaClient")).unwrap();
+        std::fs::write(tmp.join("WsaClient").join("WsaClient.exe"), b"mz").unwrap();
+        std::fs::write(tmp.join("system.vhdx"), b"vhdx").unwrap();
+        assert!(!is_wsa_root_intact(&tmp));
+
+        std::fs::write(tmp.join("AppxManifest.xml"), b"<Package/>").unwrap();
+        assert!(!is_wsa_root_intact(&tmp));
+
+        std::fs::write(tmp.join("WsaSettings.exe"), b"mz").unwrap();
+        assert!(is_wsa_root_intact(&tmp));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let wsa_dir = wsa_install_dir();
+        assert!(
+            wsa_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().eq_ignore_ascii_case("AuraWSA")
+                    || n.to_string_lossy().eq_ignore_ascii_case("wsa"))
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn windowsapps_alias_preferred_over_raw_wsa_client_exe() {
+        let alias = PathBuf::from(r"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\WsaClient.exe");
+        let raw_exe = PathBuf::from(r"C:\Users\demo\AppData\Local\AuraWSA\WsaClient\WsaClient.exe");
+        assert!(is_windowsapps_alias_path(&alias));
+        assert!(!is_windowsapps_alias_path(&raw_exe));
+
+        let rt = RuntimeInfo {
+            kind: RuntimeKind::Wsa,
+            label: "WSA".into(),
+            wsa_client_exe: Some(raw_exe.clone()),
+            wsa_install_root: Some(PathBuf::from(r"C:\Users\demo\AppData\Local\AuraWSA")),
+            adb_exe: PathBuf::from("adb.exe"),
+            wsa_installed: true,
+            adb_available: true,
+            wsa_connected: false,
+            wsa_unauthorized: false,
+            ready: true,
+        };
+        let picked = select_wsa_launch_exe(&rt, Some(alias.clone()));
+        assert_eq!(picked.as_deref(), Some(alias.as_path()));
+
+        let fallback = select_wsa_launch_exe(&rt, None);
+        assert_eq!(fallback.as_deref(), Some(raw_exe.as_path()));
+        let dll_root = resolve_wsa_dll_root(&raw_exe, None);
+        assert_eq!(
+            dll_root.as_deref(),
+            Some(Path::new(r"C:\Users\demo\AppData\Local\AuraWSA"))
+        );
+    }
+
+    #[test]
+    fn unauthorized_adb_devices_l_format_detected() {
+        let sample = "List of devices attached\n127.0.0.1:58526        unauthorized transport_id:1\n";
+        assert!(parse_adb_devices_has_unauthorized(sample, WSA_ADB_TARGET));
+        assert!(parse_adb_devices_output(sample).is_empty());
+    }
+
+    #[test]
+    fn stuck_unauthorized_triggers_single_wsa_restart() {
+        assert!(!should_restart_wsa_for_stuck_unauthorized(0, false));
+        assert!(!should_restart_wsa_for_stuck_unauthorized(9, false));
+        assert!(should_restart_wsa_for_stuck_unauthorized(10, false));
+        assert!(!should_restart_wsa_for_stuck_unauthorized(25, true));
     }
 }

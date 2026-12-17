@@ -121,6 +121,7 @@ impl ShellRuntime {
         if hwnd == self.hwnd_dock_menu { return Some(WinKind::DockMenu); }
         if hwnd == self.hwnd_cc { return Some(WinKind::ControlCenter); }
         if hwnd == self.hwnd_power { return Some(WinKind::PowerMenu); }
+        if hwnd == self.hwnd_radio_popover { return Some(WinKind::RadioPopover); }
         if hwnd == self.hwnd_calendar { return Some(WinKind::Calendar); }
         if hwnd == self.hwnd_clipboard { return Some(WinKind::Clipboard); }
         if hwnd == self.hwnd_share { return Some(WinKind::AuraShare); }
@@ -150,6 +151,7 @@ impl ShellRuntime {
             WinKind::NotifyPanel => &self.hits_notify_panel,
             WinKind::ControlCenter => &self.hits_cc,
             WinKind::PowerMenu => &self.hits_power,
+            WinKind::RadioPopover => &self.hits_radio_popover,
             WinKind::Calendar => &self.hits_calendar,
             WinKind::Clipboard => &self.hits_clipboard,
             WinKind::AuraShare => &self.hits_share,
@@ -177,6 +179,7 @@ impl ShellRuntime {
             WinKind::DockMenu => self.redraw_dock_menu(),
             WinKind::ControlCenter => self.redraw_cc(),
             WinKind::PowerMenu => self.redraw_power(),
+            WinKind::RadioPopover => self.redraw_radio_popover(),
             WinKind::Calendar => self.redraw_calendar(),
             WinKind::Clipboard => self.redraw_clipboard(),
             WinKind::AuraShare => self.redraw_share(),
@@ -474,6 +477,7 @@ impl ShellRuntime {
         self.close_mode_wheel();
         self.close_cc();
         self.close_power();
+        self.close_radio_popover();
         self.close_calendar();
         self.close_clipboard();
         self.close_share_window();
@@ -484,6 +488,8 @@ impl ShellRuntime {
         }
         self.state.bloom_notch_open = true;
         self.state.bloom_notch_hidden = false;
+        let _ = self.telemetry.tx.send(TelemetryCmd::RefreshControlCenter);
+        self.refresh_radio_previews_if_stale();
         self.top_autohide.force_reveal(Instant::now());
         self.sync_bloom_notch_target();
         self.sync_bloom_notch_bounds(true);
@@ -869,6 +875,142 @@ impl ShellRuntime {
         self.surf_power.draw(&mut self.gpu, |ctx| ui_power_menu::render_power_menu(ctx, state, hits));
     }
 
+    pub(crate) fn refresh_radio_previews_if_stale(&mut self) {
+        if self.state.cc_wifi_networks.is_empty() && !self.state.cc_wifi_scanning && self.state.radios.wifi_on {
+            self.state.cc_wifi_scanning = true;
+            let cur_ssid = self.state.radios.wifi_ssid.clone();
+            let tx = self.net_bg_tx.clone();
+            std::thread::spawn(move || {
+                let wifis = crate::radios::scan_wifi_networks_ex(&cur_ssid, false);
+                let vpns = crate::radios::list_vpn_profiles();
+                let details = crate::radios::query_network_details();
+                let _ = tx.send(crate::NetBgResult::WifiAndVpn { wifis, vpns, details });
+            });
+        }
+        if self.state.bt_devices.is_empty() && !self.state.bt_scanning && self.state.radios.bt_on {
+            self.state.bt_scanning = true;
+            let tx = self.net_bg_tx.clone();
+            std::thread::spawn(move || {
+                let bt = crate::radios::scan_bluetooth_devices(false);
+                let _ = tx.send(crate::NetBgResult::BluetoothDevices(bt));
+            });
+        }
+    }
+
+    pub(crate) fn sync_radio_popover_size(&mut self) {
+        let pw = crate::ui_radio_popover::RADIO_POPOVER_W as i32;
+        let ph = crate::ui_radio_popover::compute_popover_height(&self.state).round() as i32;
+        if self.surf_radio_popover.width as i32 == pw && self.surf_radio_popover.height as i32 == ph {
+            return;
+        }
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        let (mut px, mut py) = if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd_radio_popover, &mut rect).is_ok() } {
+            (rect.left, rect.top)
+        } else {
+            (self.screen_w - pw - 12, TOPBAR_HEIGHT as i32 + 6)
+        };
+        px = px.clamp(10, (self.screen_w - pw - 10).max(10));
+        py = py.clamp(10, (self.screen_h - ph - 10).max(10));
+        unsafe {
+            let _ = SetWindowPos(self.hwnd_radio_popover, HWND_TOPMOST, px, py, pw, ph, SWP_NOACTIVATE);
+        }
+        self.surf_radio_popover.ensure_size(&self.gpu, pw as u32, ph as u32);
+    }
+
+    pub(crate) fn redraw_radio_popover(&mut self) {
+        let h = self.surf_radio_popover.height as f32;
+        let state = &self.state;
+        let hits = &mut self.hits_radio_popover;
+        let mut content_h = 0.0;
+        self.surf_radio_popover.draw(&mut self.gpu, |ctx| {
+            content_h = crate::ui_radio_popover::render_radio_popover(ctx, state, h, hits);
+        });
+        self.radio_popover_content_h = content_h;
+    }
+
+    pub(crate) fn open_radio_popover(&mut self, kind: ui_state::RadioPopoverKind) {
+        self.close_dock_menu();
+        self.close_bloom_notch();
+        self.close_overview();
+        self.close_mode_wheel();
+        self.close_cc();
+        self.close_power();
+        self.close_calendar();
+        self.close_clipboard();
+        self.close_share_window();
+        self.close_notify_panel();
+        self.close_launchpad();
+
+        let was_closed = !self.state.radio_popover_open && self.state.radio_popover_anim.value <= 0.02;
+        self.state.radio_popover_kind = kind;
+        self.state.radio_popover_scroll = 0.0;
+        let tab_target = if kind == ui_state::RadioPopoverKind::Wifi { 0.0 } else { 1.0 };
+        if was_closed || self.state.settings.performance_mode {
+            self.state.radio_popover_tab_x.snap(tab_target);
+        } else {
+            self.state.radio_popover_tab_x.set_target(tab_target);
+        }
+
+        let pw = crate::ui_radio_popover::RADIO_POPOVER_W as i32;
+        let ph = crate::ui_radio_popover::compute_popover_height(&self.state).round() as i32;
+        let (cx, cy) = win32_shell::cursor_pos();
+        let px = if cy <= 56 {
+            cx - pw + 44
+        } else {
+            cx - pw / 2
+        }
+        .clamp(10, (self.screen_w - pw - 10).max(10));
+        let top_min = if self.state.settings.is_bloom_mode() { 46 } else { TOPBAR_HEIGHT as i32 + 6 };
+        let py = if cy <= 56 {
+            top_min
+        } else {
+            (cy - 22).clamp(top_min, (self.screen_h - ph - 10).max(top_min))
+        };
+
+        self.state.radio_popover_origin_x = ((cx - px) as f32).clamp(20.0, pw as f32 - 20.0);
+        self.state.radio_popover_origin_y = ((cy - py) as f32).clamp(12.0, 56.0);
+
+        unsafe {
+            let _ = SetWindowPos(self.hwnd_radio_popover, HWND_TOPMOST, px, py, pw, ph, SWP_NOACTIVATE);
+        }
+        self.surf_radio_popover.ensure_size(&self.gpu, pw as u32, ph as u32);
+        self.state.radio_popover_open = true;
+        if self.state.settings.performance_mode {
+            self.state.radio_popover_anim.snap(1.0);
+        } else {
+            if self.state.radio_popover_anim.value <= 0.02 {
+                self.state.radio_popover_anim.snap(0.05);
+            }
+            self.state.radio_popover_anim.set_target(1.0);
+        }
+        self.wake_anim_timer();
+        self.redraw_radio_popover();
+        self.redraw_topbar();
+        win32_shell::bring_to_front(self.hwnd_radio_popover);
+
+        match kind {
+            ui_state::RadioPopoverKind::Wifi => self.execute(ui_state::Action::ScanWifiNetworks),
+            ui_state::RadioPopoverKind::Bluetooth => self.execute(ui_state::Action::ScanBluetoothDevices(true)),
+        }
+    }
+
+    pub(crate) fn close_radio_popover(&mut self) {
+        if !self.state.radio_popover_open {
+            return;
+        }
+        self.state.radio_popover_open = false;
+        self.state.radio_popover_last_closed = Some(Instant::now());
+        self.hits_radio_popover.clear();
+        if self.state.settings.performance_mode {
+            self.state.radio_popover_anim.snap(0.0);
+            hide_and_trim(self.hwnd_radio_popover, &mut self.surf_radio_popover, &self.gpu);
+        } else {
+            self.state.radio_popover_anim.set_target(0.0);
+        }
+        self.wake_anim_timer();
+        self.redraw_topbar();
+    }
+
     pub(crate) fn redraw_calendar(&mut self) {
         let state = &self.state;
         let hits = &mut self.hits_calendar;
@@ -1049,6 +1191,7 @@ impl ShellRuntime {
         self.close_mode_wheel();
         self.close_cc();
         self.close_power();
+        self.close_radio_popover();
         self.close_calendar();
         self.close_clipboard();
         self.close_launchpad();
@@ -1273,9 +1416,7 @@ impl ShellRuntime {
                 cfg.y = ny;
             }
             if let Some(ww) = self.widget_wins.iter().find(|w| w.kind == kind) {
-                unsafe {
-                    let _ = SetWindowPos(ww.hwnd, HWND_BOTTOM, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-                }
+                win32_shell::position_desktop_widget(ww.hwnd, Some((nx, ny)), None, true);
             }
         }
     }
@@ -1337,6 +1478,17 @@ impl ShellRuntime {
         }
     }
 
+    pub(crate) fn ensure_widgets_above_desktop(&self) {
+        if !self.state.settings.show_desktop_widgets || self.dragging_widget.is_some() {
+            return;
+        }
+        for w in &self.widget_wins {
+            if self.state.widgets.get(w.kind).is_some_and(|c| c.enabled) {
+                win32_shell::send_to_desktop_bottom(w.hwnd);
+            }
+        }
+    }
+
     pub(crate) fn sync_widget_windows_visibility(&mut self) {
         let global_on = self.state.settings.show_desktop_widgets;
         for w in &mut self.widget_wins {
@@ -1345,7 +1497,12 @@ impl ShellRuntime {
                 unsafe {
                     if global_on && cfg.enabled {
                         w.surf.ensure_size(&self.gpu, ww as u32, wh as u32);
-                        let _ = SetWindowPos(w.hwnd, HWND_BOTTOM, cfg.x, cfg.y, ww, wh, SWP_NOACTIVATE);
+                        win32_shell::position_desktop_widget(
+                            w.hwnd,
+                            Some((cfg.x, cfg.y)),
+                            Some((ww, wh)),
+                            false,
+                        );
                         let _ = ShowWindow(w.hwnd, SW_SHOWNOACTIVATE);
                     } else {
                         hide_and_trim(w.hwnd, &mut w.surf, &self.gpu);
@@ -1416,6 +1573,9 @@ impl ShellRuntime {
         self.state.power_open = false;
         self.state.power_confirm = None;
         self.state.power_anim.snap(0.0);
+        self.state.radio_popover_open = false;
+        self.state.radio_popover_anim.snap(0.0);
+        self.hits_radio_popover.clear();
         self.state.calendar_open = false;
         self.state.calendar_anim.snap(0.0);
         self.state.clipboard_open = false;
@@ -1432,6 +1592,7 @@ impl ShellRuntime {
         hide_and_trim(self.hwnd_overview, &mut self.surf_overview, &self.gpu);
         hide_and_trim(self.hwnd_cc, &mut self.surf_cc, &self.gpu);
         hide_and_trim(self.hwnd_power, &mut self.surf_power, &self.gpu);
+        hide_and_trim(self.hwnd_radio_popover, &mut self.surf_radio_popover, &self.gpu);
         hide_and_trim(self.hwnd_calendar, &mut self.surf_calendar, &self.gpu);
         hide_and_trim(self.hwnd_clipboard, &mut self.surf_clipboard, &self.gpu);
         hide_and_trim(self.hwnd_share, &mut self.surf_share, &self.gpu);
@@ -1453,6 +1614,7 @@ impl ShellRuntime {
         self.close_mode_wheel();
         self.close_cc();
         self.close_power();
+        self.close_radio_popover();
         self.close_calendar();
         self.close_clipboard();
         self.close_share_window();
@@ -1467,6 +1629,7 @@ impl ShellRuntime {
         self.close_overview();
         self.close_cc();
         self.close_power();
+        self.close_radio_popover();
         self.close_calendar();
         self.close_clipboard();
         self.close_share_window();
@@ -1545,6 +1708,7 @@ impl ShellRuntime {
         self.close_mode_wheel();
         self.close_cc();
         self.close_power();
+        self.close_radio_popover();
         self.close_calendar();
         self.close_clipboard();
         self.close_share_window();
@@ -1608,6 +1772,7 @@ impl ShellRuntime {
         self.close_mode_wheel();
         self.close_cc();
         self.close_power();
+        self.close_radio_popover();
         self.close_clipboard();
         self.close_launchpad();
         let cal_x = (self.screen_w - CAL_WIDTH as i32) / 2;
@@ -1649,6 +1814,7 @@ impl ShellRuntime {
         self.close_mode_wheel();
         self.close_cc();
         self.close_power();
+        self.close_radio_popover();
         self.close_calendar();
         self.close_launchpad();
         self.surf_clipboard.ensure_size(&self.gpu, CLIP_WIDTH as u32, CLIP_HEIGHT as u32);
@@ -1676,6 +1842,7 @@ impl ShellRuntime {
         self.close_mode_wheel();
         self.close_cc();
         self.close_power();
+        self.close_radio_popover();
         self.close_calendar();
         self.close_clipboard();
         self.close_notify_panel();
@@ -1755,6 +1922,7 @@ impl ShellRuntime {
         self.close_overview();
         self.close_mode_wheel();
         self.close_power();
+        self.close_radio_popover();
         self.close_calendar();
         self.close_clipboard();
         self.close_share_window();
@@ -1777,6 +1945,7 @@ impl ShellRuntime {
 
         let _ = self.telemetry.tx.send(TelemetryCmd::SetControlCenterOpen(true));
         let _ = self.telemetry.tx.send(TelemetryCmd::RefreshControlCenter);
+        self.refresh_radio_previews_if_stale();
 
         self.state.cc_anim.snap(0.01);
         self.state.cc_anim.animate_to(1.0, 175.0, CubicBezier::EASE_OUT);
@@ -1807,6 +1976,7 @@ impl ShellRuntime {
         self.close_overview();
         self.close_mode_wheel();
         self.close_cc();
+        self.close_radio_popover();
         self.close_calendar();
         self.close_clipboard();
         self.close_share_window();
@@ -1849,6 +2019,7 @@ impl ShellRuntime {
         self.close_mode_wheel();
         self.close_cc();
         self.close_power();
+        self.close_radio_popover();
         self.close_calendar();
         self.close_clipboard();
         let top_px = if self.state.settings.is_bloom_mode() { 0 } else { TOPBAR_HEIGHT as i32 };
@@ -1859,6 +2030,9 @@ impl ShellRuntime {
         }
         self.surf_launchpad.ensure_size(&self.gpu, self.screen_w as u32, body_h);
         self.state.launchpad_query.clear();
+        self.state.launchpad_category = LaunchpadCategory::All;
+        self.state.launchpad_letter = None;
+        self.state.launchpad_cat_pill_x.snap(0.0);
         self.state.launchpad_scroll = 0.0;
         self.state.launchpad_scroll_target = 0.0;
         self.state.launchpad_open = true;
@@ -1953,6 +2127,7 @@ impl ShellRuntime {
         self.close_mode_wheel();
         self.close_cc();
         self.close_power();
+        self.close_radio_popover();
         self.close_calendar();
         self.close_clipboard();
         self.close_share_window();
@@ -2052,6 +2227,9 @@ impl ShellRuntime {
         }
         if !self.state.power_open && !self.state.power_anim.is_moving() {
             hide_if_visible_and_trim(self.hwnd_power, &mut self.surf_power, &self.gpu);
+        }
+        if !self.state.radio_popover_open && !self.state.radio_popover_anim.is_moving() {
+            hide_if_visible_and_trim(self.hwnd_radio_popover, &mut self.surf_radio_popover, &self.gpu);
         }
         if !self.state.calendar_open && !self.state.calendar_anim.is_moving() {
             hide_if_visible_and_trim(self.hwnd_calendar, &mut self.surf_calendar, &self.gpu);

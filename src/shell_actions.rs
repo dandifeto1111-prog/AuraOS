@@ -228,6 +228,13 @@ impl ShellRuntime {
                     self.redraw_bloom_notch();
                 }
             }
+            Action::RefreshWeather => {
+                self.state.weather.loaded = false;
+                self.state.weather.condition = "Ubicando...".to_string();
+                self.redraw_widget(WidgetKind::Clock);
+                self.redraw_widget(WidgetKind::Weather);
+                self.spawn_weather_refresh();
+            }
             Action::PomodoroToggle => {
                 self.state.pomodoro_active = !self.state.pomodoro_active;
                 if self.state.pomodoro_secs_left == 0 {
@@ -308,6 +315,43 @@ impl ShellRuntime {
                     self.redraw_launchpad();
                 }
             }
+            Action::SetLaunchpadCategory(cat) => {
+                self.state.launchpad_category = cat;
+                let idx = cat.index() as f32;
+                if self.state.settings.performance_mode {
+                    self.state.launchpad_cat_pill_x.snap(idx);
+                } else {
+                    self.state.launchpad_cat_pill_x.set_target(idx);
+                }
+                self.state.launchpad_scroll = 0.0;
+                self.state.launchpad_scroll_target = 0.0;
+                self.wake_anim_timer();
+                self.redraw_launchpad();
+            }
+            Action::SetLaunchpadLetter(letter) => {
+                if letter.is_some() && self.state.launchpad_letter == letter {
+                    self.state.launchpad_letter = None;
+                } else {
+                    self.state.launchpad_letter = letter;
+                }
+                self.state.launchpad_scroll = 0.0;
+                self.state.launchpad_scroll_target = 0.0;
+                self.redraw_launchpad();
+            }
+            Action::ResetLaunchpadFilters => {
+                self.state.launchpad_query.clear();
+                self.state.launchpad_category = LaunchpadCategory::All;
+                self.state.launchpad_letter = None;
+                if self.state.settings.performance_mode {
+                    self.state.launchpad_cat_pill_x.snap(0.0);
+                } else {
+                    self.state.launchpad_cat_pill_x.set_target(0.0);
+                }
+                self.state.launchpad_scroll = 0.0;
+                self.state.launchpad_scroll_target = 0.0;
+                self.wake_anim_timer();
+                self.redraw_launchpad();
+            }
             Action::ActiveWinClose => {
                 let target = self.resolve_traffic_light_target();
                 if self.state.bloom_notch_open {
@@ -349,7 +393,13 @@ impl ShellRuntime {
             | Action::ScanWifiNetworks
             | Action::ConnectWifi(_)
             | Action::DisconnectWifi
-            | Action::ToggleVpnProfile(_, _) => self.execute_network_action(action),
+            | Action::ToggleVpnProfile(_, _)
+            | Action::ToggleRadioPopover(_)
+            | Action::SwitchRadioPopoverTab(_)
+            | Action::CloseRadioPopover
+            | Action::ScanBluetoothDevices(_)
+            | Action::ToggleBluetoothDevice { .. }
+            | Action::OpenWindowsBluetoothSettings => self.execute_network_action(action),
 
             Action::SetBrightness(pct) => {
                 let p = pct.clamp(35, 100);
@@ -485,6 +535,74 @@ impl ShellRuntime {
                     is_minimized,
                 });
             }
+            Action::PinDockApp {
+                name,
+                target,
+                icon_path,
+            } => {
+                self.close_dock_menu();
+                if self
+                    .state
+                    .custom_items
+                    .pin_dock_app(name, target.clone(), icon_path.clone())
+                {
+                    save_custom_items(&self.state.custom_items);
+                    let icon = if !icon_path.trim().is_empty() {
+                        icon_path
+                    } else {
+                        target
+                    };
+                    self.gpu.prewarm_icons(vec![icon]);
+                    self.sync_dock_tight_bounds();
+                    self.redraw_dock();
+                    if self.state.launchpad_open {
+                        self.redraw_launchpad();
+                    }
+                }
+            }
+            Action::UnpinDockApp { target, name } => {
+                self.close_dock_menu();
+                if self.state.custom_items.unpin_dock_app(&target, &name) {
+                    save_custom_items(&self.state.custom_items);
+                    self.sync_dock_tight_bounds();
+                    self.redraw_dock();
+                    if self.state.launchpad_open {
+                        self.redraw_launchpad();
+                    }
+                }
+            }
+            Action::MoveDockPin {
+                target,
+                name,
+                delta,
+            } => {
+                self.close_dock_menu();
+                if self.state.custom_items.move_dock_pin(&target, &name, delta) {
+                    save_custom_items(&self.state.custom_items);
+                    self.redraw_dock();
+                }
+            }
+            Action::PickCustomDockApp => {
+                self.close_dock_menu();
+                self.spawn_file_picker(
+                    FilePickKind::CustomDockApp,
+                    "Seleccionar aplicación o acceso directo para el Dock",
+                    "Aplicaciones y accesos (*.exe;*.lnk;*.url;*.bat;*.cmd)",
+                    "*.exe;*.lnk;*.url;*.bat;*.cmd",
+                );
+            }
+            Action::ResetDefaultDockPins => {
+                self.close_dock_menu();
+                self.state
+                    .custom_items
+                    .reset_default_dock_pins(&self.state.all_apps);
+                save_custom_items(&self.state.custom_items);
+                self.sync_dock_tight_bounds();
+                self.redraw_dock();
+                if self.state.launchpad_open {
+                    self.redraw_launchpad();
+                }
+            }
             Action::MinimizeWindow(hwnd) => {
                 self.close_dock_menu();
                 self.start_genie_minimize_for(hwnd);
@@ -566,10 +684,14 @@ impl ShellRuntime {
             }
             Action::LaunchUpdater => {
                 self.hide_all_overlays_immediately();
-                let setup = app_data_dir().join("AuraShell-Setup.exe");
-                if setup.exists() {
-                    let arg = if self.state.update_available_ver.is_some() { "--silent-update" } else { "" };
-                    win32_shell::launch_target(&setup.to_string_lossy(), arg);
+                if let Some(upd) = self.state.pending_update.clone() {
+                    updater::trigger_apply_update(&upd);
+                } else {
+                    let setup = app_data_dir().join("AuraShell-Setup.exe");
+                    if setup.exists() {
+                        let arg = if self.state.update_available_ver.is_some() { "--silent-update" } else { "" };
+                        win32_shell::launch_target(&setup.to_string_lossy(), arg);
+                    }
                 }
             }
             Action::ApplyPendingUpdate => {
@@ -855,17 +977,21 @@ impl ShellRuntime {
                 self.redraw_cc();
             }
             Action::SelectAudioDevice(id) => {
-                if audio::set_default_audio_device(&id) {
-                    self.state.output_devices = audio::get_audio_devices(false);
-                    self.state.mic_devices = audio::get_audio_devices(true);
-                    let (mv, mm) = audio::get_master_volume();
-                    self.state.master_vol = mv;
-                    self.state.master_muted = mm;
-                    self.state.app_sessions = audio::get_app_audio_sessions();
-                    self.redraw_topbar();
-                    self.redraw_cc();
-                    if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
+                let switched = audio::set_default_audio_device(&id);
+                if switched {
+                    self.state.audio_switch_guard_until = Some(Instant::now() + std::time::Duration::from_millis(1200));
                 }
+                self.state.output_devices = audio::get_audio_devices(false);
+                self.state.mic_devices = audio::get_audio_devices(true);
+                let (mv, mm) = audio::get_master_volume();
+                self.state.master_vol = mv;
+                self.state.master_muted = mm;
+                self.state.app_sessions = audio::get_app_audio_sessions();
+                let _ = self.telemetry.tx.send(TelemetryCmd::RefreshControlCenter);
+                self.redraw_topbar();
+                if self.state.cc_open { self.redraw_cc(); }
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
+                if self.bloom_vol_hud_hwnd_visible { self.redraw_bloom_vol_hud(); }
             }
             Action::ToggleAppMute(pids, muted) => {
                 audio::set_app_session_mute(&pids, muted);
@@ -897,28 +1023,52 @@ impl ShellRuntime {
     fn execute_network_action(&mut self, action: Action) {
         match action {
             Action::ToggleWifiRadio => {
-                self.state.radios.wifi_on = !self.state.radios.wifi_on;
-                self.state.radios.net_label = if self.state.radios.wifi_on {
+                let next_on = !self.state.radios.wifi_on;
+                self.state.radios.wifi_on = next_on;
+                self.state.radios.net_label = if next_on {
                     "Activando Wi-Fi...".into()
                 } else {
                     "Apagando Wi-Fi...".into()
                 };
                 if self.state.cc_open { self.redraw_cc(); }
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
+                if self.state.radio_popover_open { self.redraw_radio_popover(); }
+                self.redraw_topbar();
                 let (tx, rx) = mpsc::channel();
                 self.radio_rx = Some(rx);
+                let bg_tx = self.net_bg_tx.clone();
                 std::thread::spawn(move || {
                     let _ = radios::toggle_wifi();
-                    let _ = tx.send(radios::query_radio_states());
+                    let r = radios::query_radio_states();
+                    let ssid = r.wifi_ssid.clone();
+                    let _ = tx.send(r);
+                    if next_on {
+                        std::thread::sleep(std::time::Duration::from_millis(650));
+                        let wifis = radios::scan_wifi_networks_ex(&ssid, true);
+                        let vpns = radios::list_vpn_profiles();
+                        let details = radios::query_network_details();
+                        let _ = bg_tx.send(NetBgResult::WifiAndVpn { wifis, vpns, details });
+                    }
                 });
             }
             Action::ToggleBluetoothRadio => {
-                self.state.radios.bt_on = !self.state.radios.bt_on;
+                let next_on = !self.state.radios.bt_on;
+                self.state.radios.bt_on = next_on;
                 if self.state.cc_open { self.redraw_cc(); }
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
+                if self.state.radio_popover_open { self.redraw_radio_popover(); }
+                self.redraw_topbar();
                 let (tx, rx) = mpsc::channel();
                 self.radio_rx = Some(rx);
+                let bg_tx = self.net_bg_tx.clone();
                 std::thread::spawn(move || {
                     let _ = radios::toggle_bluetooth();
                     let _ = tx.send(radios::query_radio_states());
+                    if next_on {
+                        std::thread::sleep(std::time::Duration::from_millis(600));
+                        let devs = radios::scan_bluetooth_devices(false);
+                        let _ = bg_tx.send(NetBgResult::BluetoothDevices(devs));
+                    }
                 });
             }
             Action::ToggleHotspot => {
@@ -978,15 +1128,87 @@ impl ShellRuntime {
             Action::ScanWifiNetworks => {
                 self.state.cc_wifi_scanning = true;
                 if self.state.cc_open { self.redraw_cc(); }
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
+                if self.state.radio_popover_open { self.redraw_radio_popover(); }
                 self.wake_anim_timer();
                 let cur_ssid = self.state.radios.wifi_ssid.clone();
                 let tx = self.net_bg_tx.clone();
                 std::thread::spawn(move || {
-                    let wifis = radios::scan_wifi_networks(&cur_ssid);
+                    let wifis = radios::scan_wifi_networks_ex(&cur_ssid, true);
                     let vpns = radios::list_vpn_profiles();
                     let details = radios::query_network_details();
                     let _ = tx.send(NetBgResult::WifiAndVpn { wifis, vpns, details });
                 });
+            }
+            Action::ToggleRadioPopover(kind) => {
+                if self.state.radio_popover_open {
+                    if self.state.radio_popover_kind == kind {
+                        self.close_radio_popover();
+                    } else {
+                        self.execute(Action::SwitchRadioPopoverTab(kind));
+                    }
+                } else if !AppState::was_just_closed(self.state.radio_popover_last_closed) {
+                    self.open_radio_popover(kind);
+                }
+            }
+            Action::SwitchRadioPopoverTab(kind) => {
+                self.state.radio_popover_kind = kind;
+                self.state.radio_popover_scroll = 0.0;
+                self.state.radio_popover_tab_x.set_target(if kind == ui_state::RadioPopoverKind::Wifi { 0.0 } else { 1.0 });
+                self.sync_radio_popover_size();
+                self.redraw_radio_popover();
+                self.wake_anim_timer();
+                match kind {
+                    ui_state::RadioPopoverKind::Wifi => self.execute(Action::ScanWifiNetworks),
+                    ui_state::RadioPopoverKind::Bluetooth => self.execute(Action::ScanBluetoothDevices(true)),
+                }
+            }
+            Action::CloseRadioPopover => self.close_radio_popover(),
+            Action::ScanBluetoothDevices(active) => {
+                self.state.bt_scanning = true;
+                if self.state.cc_open { self.redraw_cc(); }
+                if self.state.bloom_notch_open { self.redraw_bloom_notch(); }
+                if self.state.radio_popover_open { self.redraw_radio_popover(); }
+                self.wake_anim_timer();
+                let tx = self.net_bg_tx.clone();
+                std::thread::spawn(move || {
+                    let devs = radios::scan_bluetooth_devices(active);
+                    let _ = tx.send(NetBgResult::BluetoothDevices(devs));
+                });
+            }
+            Action::ToggleBluetoothDevice { address, connected, name } => {
+                let tx = self.net_bg_tx.clone();
+                self.state.cc_status_toast = Some((
+                    format!("{} {}...", if connected { "Desconectando" } else { "Conectando" }, name),
+                    true,
+                    Instant::now(),
+                ));
+                if self.state.cc_open { self.redraw_cc(); }
+                if self.state.radio_popover_open {
+                    self.sync_radio_popover_size();
+                    self.redraw_radio_popover();
+                }
+                self.wake_anim_timer();
+                std::thread::spawn(move || {
+                    match radios::toggle_bluetooth_device_connection(address, connected) {
+                        Ok(msg) => {
+                            let _ = tx.send(NetBgResult::ToastOnly(msg, true));
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
+                        Err(msg) => {
+                            if !connected {
+                                win32_shell::launch_target("ms-settings:bluetooth", "");
+                            }
+                            let _ = tx.send(NetBgResult::ToastOnly(msg, false));
+                        }
+                    }
+                    let devs = radios::scan_bluetooth_devices(false);
+                    let _ = tx.send(NetBgResult::BluetoothDevices(devs));
+                });
+            }
+            Action::OpenWindowsBluetoothSettings => {
+                self.close_radio_popover();
+                win32_shell::launch_target("ms-settings:bluetooth", "");
             }
             Action::ConnectWifi(ssid) => {
                 let tx = self.net_bg_tx.clone();

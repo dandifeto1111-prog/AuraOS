@@ -12,35 +12,23 @@
 //! - Zero extra crate dependencies: compiles HLSL via Windows' built-in `d3dcompiler_47.dll`!
 
 use crate::holo_mosaic::{self, HoloPreset};
-use crate::win32_shell::to_wide;
-use std::ffi::c_void;
 use std::path::Path;
-use windows::core::{Interface, PCSTR, PCWSTR};
+use windows::core::Interface;
 use windows::Win32::Foundation::{BOOL, HWND};
-use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
-    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VertexShader,
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ,
-    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
-    D3D11_USAGE_STAGING, D3D11_VIEWPORT,
+    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState,
+    ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
+    D3D11_BIND_RENDER_TARGET, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
+    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+    D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
-};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1,
-    DXGI_CREATE_FACTORY_FLAGS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice3, IDXGISwapChain1};
 
 pub const MAX_WAVES: usize = 6;
 const TILE_PX: f32 = 52.0;
@@ -402,62 +390,8 @@ float4 PSMain(VSOut inp) : SV_TARGET {
 }
 "#;
 
-type D3DCompileFn = unsafe extern "system" fn(
-    p_src_data: *const c_void,
-    src_data_size: usize,
-    p_source_name: PCSTR,
-    p_defines: *const c_void,
-    p_include: *const c_void,
-    p_entrypoint: PCSTR,
-    p_target: PCSTR,
-    flags1: u32,
-    flags2: u32,
-    pp_code: *mut Option<ID3DBlob>,
-    pp_error_msgs: *mut Option<ID3DBlob>,
-) -> windows::core::HRESULT;
-
 fn compile_hlsl(entry: &[u8], target: &[u8]) -> Result<Vec<u8>, String> {
-    unsafe {
-        let dll_name = to_wide("d3dcompiler_47.dll");
-        let hmod = LoadLibraryW(PCWSTR(dll_name.as_ptr())).map_err(|e| format!("LoadLibrary d3dcompiler_47: {e}"))?;
-        let proc = GetProcAddress(hmod, PCSTR(b"D3DCompile\0".as_ptr()))
-            .ok_or_else(|| "D3DCompile not found in d3dcompiler_47.dll".to_string())?;
-        let d3d_compile: D3DCompileFn = std::mem::transmute(proc);
-
-        let mut blob: Option<ID3DBlob> = None;
-        let mut errs: Option<ID3DBlob> = None;
-        let hr = d3d_compile(
-            HLSL_SRC.as_ptr() as *const c_void,
-            HLSL_SRC.len(),
-            PCSTR(b"holo_mosaic.hlsl\0".as_ptr()),
-            std::ptr::null(),
-            std::ptr::null(),
-            PCSTR(entry.as_ptr()),
-            PCSTR(target.as_ptr()),
-            1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
-            0,
-            &mut blob,
-            &mut errs,
-        );
-        if hr.is_err() || blob.is_none() {
-            let msg = if let Some(eb) = errs {
-                let ptr = eb.GetBufferPointer() as *const u8;
-                let len = eb.GetBufferSize();
-                if !ptr.is_null() && len > 0 {
-                    String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).to_string()
-                } else {
-                    format!("HRESULT {:?}", hr)
-                }
-            } else {
-                format!("HRESULT {:?}", hr)
-            };
-            return Err(format!("HLSL compile error: {msg}"));
-        }
-        let b = blob.unwrap();
-        let ptr = b.GetBufferPointer() as *const u8;
-        let len = b.GetBufferSize();
-        Ok(std::slice::from_raw_parts(ptr, len).to_vec())
-    }
+    crate::waves_gpu::compile_hlsl_src(HLSL_SRC, Some(b"holo_mosaic.hlsl\0"), entry, target)
 }
 
 #[derive(Clone, Copy)]
@@ -555,35 +489,7 @@ pub struct GpuHoloRenderer {
 
 impl GpuHoloRenderer {
     fn create_device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
-        unsafe {
-            let mut dev = None;
-            let mut ctx = None;
-            let res = D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut dev),
-                None,
-                Some(&mut ctx),
-            );
-            if res.is_err() || dev.is_none() {
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_WARP,
-                    None,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut dev),
-                    None,
-                    Some(&mut ctx),
-                )?;
-            }
-            Ok((dev.unwrap(), ctx.unwrap()))
-        }
+        crate::waves_gpu::create_d3d11_device_with_warp_fallback()
     }
 
     pub fn new_for_hwnd(
@@ -599,63 +505,19 @@ impl GpuHoloRenderer {
         let h = height.max(64);
         unsafe {
             let (device, ctx) = Self::create_device().map_err(|e| format!("D3D11CreateDevice: {e}"))?;
-            let dxgi_dev: IDXGIDevice = device.cast().map_err(|e| format!("cast IDXGIDevice: {e}"))?;
-            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
-                .map_err(|e| format!("CreateDXGIFactory2: {e}"))?;
-            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: w,
-                Height: h,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                ..Default::default()
-            };
-            let swap_chain = factory
-                .CreateSwapChainForComposition(&device, &sc_desc, None)
-                .map_err(|e| format!("CreateSwapChainForComposition: {e}"))?;
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev)
-                .map_err(|e| format!("DCompositionCreateDevice: {e}"))?;
-            let target = dcomp.CreateTargetForHwnd(hwnd, true).map_err(|e| format!("CreateTargetForHwnd: {e}"))?;
-            let visual = dcomp.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
-            visual.SetContent(&swap_chain).map_err(|e| format!("SetContent: {e}"))?;
-            let mut rc = windows::Win32::Foundation::RECT::default();
-            if windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc).is_ok() {
-                let dest_w = (rc.right - rc.left).max(1) as f32;
-                let dest_h = (rc.bottom - rc.top).max(1) as f32;
-                if (dest_w as u32) != w || (dest_h as u32) != h {
-                    let _ = visual.SetBitmapInterpolationMode(
-                        windows::Win32::Graphics::DirectComposition::DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    );
-                    let mat = windows::Foundation::Numerics::Matrix3x2 {
-                        M11: dest_w / (w as f32),
-                        M12: 0.0,
-                        M21: 0.0,
-                        M22: dest_h / (h as f32),
-                        M31: 0.0,
-                        M32: 0.0,
-                    };
-                    let _ = visual.SetTransform2(&mat);
-                }
-            }
-            target.SetRoot(&visual).map_err(|e| format!("SetRoot: {e}"))?;
-            dcomp.Commit().map_err(|e| format!("dcomp.Commit: {e}"))?;
-
-            let backbuf: ID3D11Texture2D = swap_chain.GetBuffer(0).map_err(|e| format!("GetBuffer: {e}"))?;
+            let bundle = crate::waves_gpu::create_hwnd_swapchain_with_dcomp_fallback(&device, hwnd, w, h)?;
+            let backbuf: ID3D11Texture2D = bundle.swap_chain.GetBuffer(0).map_err(|e| format!("GetBuffer: {e}"))?;
             let mut rtv = None;
             device.CreateRenderTargetView(&backbuf, None, Some(&mut rtv)).map_err(|e| format!("CreateRTV: {e}"))?;
 
             Self::finish_init(
                 device,
                 ctx,
-                Some(swap_chain),
+                Some(bundle.swap_chain),
                 None,
-                Some(dcomp),
-                Some(target),
-                Some(visual),
+                bundle.dcomp,
+                bundle.target,
+                bundle.visual,
                 rtv.unwrap(),
                 w,
                 h,
@@ -665,6 +527,10 @@ impl GpuHoloRenderer {
                 filter_name,
             )
         }
+    }
+
+    pub fn update_output_size(&self, dest_w: f32, dest_h: f32) {
+        crate::waves_gpu::update_dcomp_visual_size(&self._dcomp, &self._visual, self.width, self.height, dest_w, dest_h);
     }
 
     pub fn new_offscreen(

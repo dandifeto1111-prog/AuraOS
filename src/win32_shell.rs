@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 use windows::core::{PCWSTR, PWSTR};
@@ -46,15 +46,31 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     IsZoomed, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongW,
     SetWindowPos, ShowWindow, SystemParametersInfoW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT,
-    GW_OWNER, HWND_BOTTOM, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SPIF_SENDCHANGE, SPI_SETWORKAREA,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL, WM_INPUTLANGCHANGEREQUEST, WS_CAPTION, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    GW_HWNDPREV, GW_OWNER, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
+    SPIF_SENDCHANGE, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION,
+    WM_INPUTLANGCHANGEREQUEST, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_THICKFRAME,
 };
 
 static REGISTERED_APPBAR: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_HIDDEN_BY_US: AtomicBool = AtomicBool::new(false);
 static SAVED_TASKBAR_STATE: AtomicIsize = AtomicIsize::new(-1);
+static SAVED_MINIMIZED_ARRANGE: AtomicI32 = AtomicI32::new(-1);
+
+const SPI_GETMINIMIZEDMETRICS_CODE: SYSTEM_PARAMETERS_INFO_ACTION = SYSTEM_PARAMETERS_INFO_ACTION(0x002B);
+const SPI_SETMINIMIZEDMETRICS_CODE: SYSTEM_PARAMETERS_INFO_ACTION = SYSTEM_PARAMETERS_INFO_ACTION(0x002C);
+const ARW_HIDE_VAL: i32 = 0x0008;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MinimizedMetricsWin {
+    cb_size: u32,
+    i_width: i32,
+    i_horz_gap: i32,
+    i_vert_gap: i32,
+    i_arrange: i32,
+}
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -152,18 +168,164 @@ pub fn ensure_topmost(hwnd: HWND) {
     }
 }
 
-pub fn send_to_desktop_bottom(hwnd: HWND) {
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_BOTTOM,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+pub fn should_skip_widget_insert_after_candidate(
+    is_visible: bool,
+    is_topmost: bool,
+    is_own_pid: bool,
+    class_name: &str,
+) -> bool {
+    if !is_visible || is_topmost || is_own_pid {
+        return true;
     }
+    matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "SHELLDLL_DefView"
+            | "SysListView32"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "EdgeUiInputTopWndClass"
+    )
+}
+
+pub fn find_desktop_shell_top_hwnd() -> Option<HWND> {
+    unsafe {
+        let progman_cls = to_wide("Progman");
+        let progman = FindWindowW(PCWSTR(progman_cls.as_ptr()), None).ok()?;
+        if progman.is_invalid() {
+            return None;
+        }
+        let def_cls = to_wide("SHELLDLL_DefView");
+        if let Ok(def_in_progman) = FindWindowExW(progman, HWND::default(), PCWSTR(def_cls.as_ptr()), None) {
+            if !def_in_progman.is_invalid() {
+                return Some(progman);
+            }
+        }
+        struct DeskHostCtx {
+            found: HWND,
+        }
+        unsafe extern "system" fn cb(top: HWND, lp: LPARAM) -> BOOL {
+            let ctx = &mut *(lp.0 as *mut DeskHostCtx);
+            let def_cls = to_wide("SHELLDLL_DefView");
+            if let Ok(def) = FindWindowExW(top, HWND::default(), PCWSTR(def_cls.as_ptr()), None) {
+                if !def.is_invalid() {
+                    ctx.found = top;
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+        let mut ctx = DeskHostCtx { found: HWND::default() };
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut DeskHostCtx as isize));
+        if !ctx.found.is_invalid() {
+            Some(ctx.found)
+        } else {
+            Some(progman)
+        }
+    }
+}
+
+fn find_widget_z_anchor() -> (Option<HWND>, Option<HWND>) {
+    let Some(desktop_host) = find_desktop_shell_top_hwnd() else {
+        return (None, None);
+    };
+    let own_pid = std::process::id();
+    unsafe {
+        let mut cur = desktop_host;
+        for _ in 0..256 {
+            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else { break };
+            if prev.is_invalid() || prev == cur {
+                break;
+            }
+            cur = prev;
+            let vis = IsWindowVisible(cur).as_bool();
+            let ex = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
+            let topmost = (ex & WS_EX_TOPMOST.0) != 0;
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(cur, Some(&mut pid));
+            let mut cbuf = [0u16; 64];
+            let clen = GetClassNameW(cur, &mut cbuf);
+            let cls = from_wide(&cbuf[..clen.max(0) as usize]);
+            if !should_skip_widget_insert_after_candidate(vis, topmost, pid == own_pid, &cls) {
+                return (Some(desktop_host), Some(cur));
+            }
+        }
+        (Some(desktop_host), None)
+    }
+}
+
+fn is_widget_between_user_and_desktop(
+    widget: HWND,
+    desktop_host: HWND,
+    lowest_user: Option<HWND>,
+) -> bool {
+    unsafe {
+        let mut cur = widget;
+        for _ in 0..256 {
+            let Ok(next) = GetWindow(cur, GW_HWNDNEXT) else { break };
+            if next.is_invalid() || next == cur {
+                break;
+            }
+            if let Some(u) = lowest_user {
+                if next == u {
+                    return false;
+                }
+            }
+            if next == desktop_host {
+                return true;
+            }
+            cur = next;
+        }
+        false
+    }
+}
+
+/// Positions and/or anchors a desktop widget strictly ABOVE `Progman`/`WorkerW` and BELOW normal user windows.
+/// Never passes `HWND_BOTTOM`, which would bury the widget behind Windows 11 24H2+ Raised `Progman` wallpapers.
+pub fn position_desktop_widget(
+    hwnd: HWND,
+    pos: Option<(i32, i32)>,
+    size: Option<(i32, i32)>,
+    keep_zorder: bool,
+) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let mut flags = SWP_NOACTIVATE;
+    let (x, y) = match pos {
+        Some((px, py)) => (px, py),
+        None => {
+            flags |= SWP_NOMOVE;
+            (0, 0)
+        }
+    };
+    let (w, h) = match size {
+        Some((sw, sh)) => (sw, sh),
+        None => {
+            flags |= SWP_NOSIZE;
+            (0, 0)
+        }
+    };
+    unsafe {
+        if keep_zorder {
+            let _ = SetWindowPos(hwnd, HWND::default(), x, y, w, h, flags | SWP_NOZORDER);
+            return;
+        }
+        let (desktop_host, lowest_user) = find_widget_z_anchor();
+        if pos.is_none()
+            && size.is_none()
+            && desktop_host.is_some_and(|dh| is_widget_between_user_and_desktop(hwnd, dh, lowest_user))
+        {
+            return;
+        }
+        let insert_after = lowest_user.unwrap_or(HWND_TOP);
+        let _ = SetWindowPos(hwnd, insert_after, x, y, w, h, flags);
+    }
+}
+
+pub fn send_to_desktop_bottom(hwnd: HWND) {
+    position_desktop_widget(hwnd, None, None, false);
 }
 
 pub fn bring_to_front(hwnd: HWND) {
@@ -406,11 +568,128 @@ fn set_windows_taskbar_autohide(enable: bool) {
     }
 }
 
+/// Controls Windows `SPI_SETMINIMIZEDMETRICS` (`ARW_HIDE = 0x0008`) so hiding the Windows taskbar
+/// never causes Windows 10/11 to draw minimized titlebar stubs in the bottom-left desktop corner.
+pub fn set_minimized_windows_hidden(hide: bool) {
+    unsafe {
+        let cb = std::mem::size_of::<MinimizedMetricsWin>() as u32;
+        let mut mm = MinimizedMetricsWin {
+            cb_size: cb,
+            ..Default::default()
+        };
+        if SystemParametersInfoW(
+            SPI_GETMINIMIZEDMETRICS_CODE,
+            cb,
+            Some(&mut mm as *mut MinimizedMetricsWin as *mut _),
+            windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_err()
+        {
+            return;
+        }
+        if hide {
+            if SAVED_MINIMIZED_ARRANGE.load(Ordering::Relaxed) < 0 {
+                SAVED_MINIMIZED_ARRANGE.store(mm.i_arrange, Ordering::Relaxed);
+            }
+            if (mm.i_arrange & ARW_HIDE_VAL) == 0 {
+                mm.cb_size = cb;
+                mm.i_arrange = ARW_HIDE_VAL;
+                let _ = SystemParametersInfoW(
+                    SPI_SETMINIMIZEDMETRICS_CODE,
+                    cb,
+                    Some(&mut mm as *mut MinimizedMetricsWin as *mut _),
+                    SPIF_SENDCHANGE,
+                );
+            }
+        } else {
+            let prev = SAVED_MINIMIZED_ARRANGE.swap(-1, Ordering::Relaxed);
+            let restore = if prev >= 0 { prev } else { ARW_HIDE_VAL };
+            if mm.i_arrange != restore {
+                mm.cb_size = cb;
+                mm.i_arrange = restore;
+                let _ = SystemParametersInfoW(
+                    SPI_SETMINIMIZEDMETRICS_CODE,
+                    cb,
+                    Some(&mut mm as *mut MinimizedMetricsWin as *mut _),
+                    SPIF_SENDCHANGE,
+                );
+            }
+        }
+    }
+}
+
+/// Returns `true` when an iconic window rectangle looks like a Windows-placed minimized stub bar
+/// stranded near the bottom edge of the primary desktop (e.g. ~160x28 px).
+pub fn is_stranded_minimized_stub_rect(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    screen_h: i32,
+) -> bool {
+    if left <= -10000 || top <= -10000 {
+        return false;
+    }
+    let w = right - left;
+    let h = bottom - top;
+    w >= 1 && w <= 360 && h >= 1 && h <= 72 && bottom >= (screen_h - 140)
+}
+
+/// Parks any visible minimized top-level window stubs left on the desktop cleanly off-screen at `(-32000, -32000)`.
+/// Windows preserves `WINDOWPLACEMENT.rcNormalPosition`, so restoring from the Dock still works normally.
+pub fn sweep_stranded_minimized_windows() {
+    struct SweepCtx {
+        own_pid: u32,
+        screen_h: i32,
+        targets: Vec<HWND>,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut SweepCtx);
+        if !IsWindowVisible(hwnd).as_bool() || !IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.own_pid {
+            return BOOL(1);
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_ok()
+            && is_stranded_minimized_stub_rect(r.left, r.top, r.right, r.bottom, ctx.screen_h)
+        {
+            ctx.targets.push(hwnd);
+        }
+        BOOL(1)
+    }
+
+    let (_, sh) = screen_size();
+    let mut ctx = SweepCtx {
+        own_pid: std::process::id(),
+        screen_h: sh,
+        targets: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut SweepCtx as isize));
+        for hw in ctx.targets {
+            let _ = SetWindowPos(
+                hw,
+                HWND_BOTTOM,
+                -32000,
+                -32000,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+}
+
 pub fn set_taskbar_visibility(visible: bool) {
     unsafe {
         let (sw, sh) = screen_size();
         if !visible {
             set_windows_taskbar_autohide(true);
+            set_minimized_windows_hidden(true);
         }
 
         let cls = to_wide("Shell_TrayWnd");
@@ -439,7 +718,11 @@ pub fn set_taskbar_visibility(visible: bool) {
             sec = next;
         }
 
+        if !visible {
+            sweep_stranded_minimized_windows();
+        }
         if visible {
+            set_minimized_windows_hidden(false);
             set_windows_taskbar_autohide(false);
         }
         TASKBAR_HIDDEN_BY_US.store(!visible, Ordering::Relaxed);
@@ -447,6 +730,8 @@ pub fn set_taskbar_visibility(visible: bool) {
 }
 
 pub fn enforce_taskbar_suppressed() {
+    set_minimized_windows_hidden(true);
+    sweep_stranded_minimized_windows();
     unsafe {
         let cls = to_wide("Shell_TrayWnd");
         let Ok(primary) = FindWindowW(PCWSTR(cls.as_ptr()), None) else { return };
@@ -471,6 +756,7 @@ pub fn restore_windows_safely() {
     crate::notifications::restore_windows_toast_sound();
     crate::window_styler::restore_all_styled_windows();
     unregister_top_appbar();
+    set_minimized_windows_hidden(false);
     set_taskbar_visibility(true);
     let (sw, sh) = screen_size();
     set_work_area(0, 0, sw, sh - 48);
@@ -654,18 +940,31 @@ pub fn perform_complete_uninstall_and_restore() {
 
 // ==================== v5.1 LAPTOP BATTERY, BRIGHTNESS/NIGHT LIGHT, KEEP AWAKE & RAM TRIM ====================
 
+/// Parses raw `SYSTEM_POWER_STATUS` fields into `Some((pct, is_charging))`, or `None` when no battery exists.
+pub fn parse_battery_status(
+    battery_flag: u8,
+    ac_line_status: u8,
+    life_percent: u8,
+) -> Option<(u8, bool)> {
+    // 128 = No system battery; >100 (e.g. 255) = Unknown battery percentage.
+    // Ignore flag == 255 ("Unknown") when life_percent is a valid 0..=100 reading.
+    if (battery_flag & 128) != 0 && battery_flag != 255 {
+        return None;
+    }
+    if life_percent > 100 {
+        return None;
+    }
+    let charging = ac_line_status == 1 || (battery_flag != 255 && (battery_flag & 8) != 0);
+    Some((life_percent, charging))
+}
+
 /// Returns `Some((battery_pct, is_charging))` on laptops/UPS, or `None` on desktop PCs without battery!
 pub fn get_battery_status() -> Option<(u8, bool)> {
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     unsafe {
         let mut sps = SYSTEM_POWER_STATUS::default();
         if GetSystemPowerStatus(&mut sps).is_ok() {
-            // 128 = No system battery, 255 = Unknown
-            if (sps.BatteryFlag & 128) != 0 || sps.BatteryLifePercent > 100 {
-                return None;
-            }
-            let charging = sps.ACLineStatus == 1 || (sps.BatteryFlag & 8) != 0;
-            return Some((sps.BatteryLifePercent, charging));
+            return parse_battery_status(sps.BatteryFlag, sps.ACLineStatus, sps.BatteryLifePercent);
         }
     }
     None
@@ -2128,8 +2427,35 @@ pub fn is_pdf_ext(ext: &str) -> bool {
     ext.eq_ignore_ascii_case("pdf")
 }
 
+pub fn resolve_aura_pdf_path() -> Option<std::path::PathBuf> {
+    if let Some(p) = resolve_aura_app_path("AuraPDF.exe") {
+        return Some(p);
+    }
+    let dev = std::path::PathBuf::from(r"D:\AuraPdfCraft\pdfcraft.exe");
+    if dev.exists() {
+        return Some(dev);
+    }
+    None
+}
+
+pub fn launch_aura_pdf_checked(file: Option<&str>) -> bool {
+    let Some(exe) = resolve_aura_pdf_path() else {
+        return false;
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    if let Some(a) = file {
+        if !a.trim().is_empty() {
+            cmd.arg(a);
+        }
+    }
+    cmd.spawn().is_ok()
+}
+
 pub fn launch_aura_pdf(file: Option<&str>) {
-    if !launch_aura_app("AuraPDF.exe", file) {
+    if !launch_aura_pdf_checked(file) {
         if let Some(f) = file {
             launch_target(f, "");
         }
@@ -2438,7 +2764,7 @@ pub fn open_path_with_aura_suite(path: &Path) {
     if is_daw_project_ext(ext) && launch_aurabeats(Some(&path_str)) {
         return;
     }
-    if is_pdf_ext(ext) && launch_aura_app("AuraPDF.exe", Some(&path_str)) {
+    if is_pdf_ext(ext) && launch_aura_pdf_checked(Some(&path_str)) {
         return;
     }
     if is_image_ext(ext) && launch_aura_app("AuraPhotos.exe", Some(&path_str)) {
@@ -2947,5 +3273,54 @@ mod tests {
         assert!(is_aura_overlay_class_name("AuraShell_TopBar"));
         assert!(!is_aura_overlay_class_name("UnrealWindow"));
         assert!(!is_aura_overlay_class_name("CabinetWClass"));
+    }
+
+    #[test]
+    fn stranded_minimized_stub_rect_detection() {
+        // Classic bottom-left minimized stub bar (e.g., 160x27 near bottom of 1080p desktop)
+        assert!(is_stranded_minimized_stub_rect(8, 1044, 168, 1071, 1080));
+        // Normal off-screen Win32 minimized placement at (-32000, -32000) must not match
+        assert!(!is_stranded_minimized_stub_rect(-32000, -32000, -31840, -31973, 1080));
+        // Full app window touching bottom must not match
+        assert!(!is_stranded_minimized_stub_rect(0, 0, 1920, 1080, 1080));
+        // Top-of-screen small popup must not match
+        assert!(!is_stranded_minimized_stub_rect(10, 10, 210, 44, 1080));
+    }
+
+    #[test]
+    fn battery_status_parsing_handles_laptops_charging_and_desktops() {
+        // Desktop with no battery
+        assert_eq!(parse_battery_status(128, 1, 255), None);
+        assert_eq!(parse_battery_status(128, 1, 100), None);
+        // Unknown status with unknown percentage
+        assert_eq!(parse_battery_status(255, 1, 255), None);
+        // Laptop discharging on battery
+        assert_eq!(parse_battery_status(1, 0, 74), Some((74, false)));
+        // Laptop charging on AC
+        assert_eq!(parse_battery_status(9, 1, 88), Some((88, true)));
+        // Laptop at 100% plugged in (BatteryFlag == 0, ACLineStatus == 1)
+        assert_eq!(parse_battery_status(0, 1, 100), Some((100, true)));
+        // Laptop transiently reporting BatteryFlag == 255 with valid percentage
+        assert_eq!(parse_battery_status(255, 0, 62), Some((62, false)));
+    }
+
+    #[test]
+    fn widget_insert_after_candidate_filter_skips_shell_topmost_and_own_windows() {
+        assert!(should_skip_widget_insert_after_candidate(false, false, false, "Notepad"));
+        assert!(should_skip_widget_insert_after_candidate(true, true, false, "Notepad"));
+        assert!(should_skip_widget_insert_after_candidate(true, false, true, "AuraOS_Rust_v3_Wnd"));
+        for cls in [
+            "Progman",
+            "WorkerW",
+            "SHELLDLL_DefView",
+            "SysListView32",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "EdgeUiInputTopWndClass",
+        ] {
+            assert!(should_skip_widget_insert_after_candidate(true, false, false, cls));
+        }
+        assert!(!should_skip_widget_insert_after_candidate(true, false, false, "Notepad"));
+        assert!(!should_skip_widget_insert_after_candidate(true, false, false, "Chrome_WidgetWin_1"));
     }
 }

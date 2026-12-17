@@ -3357,7 +3357,7 @@ fn render_settings_ui(ctx: &mut DrawCtx<'_>, s: &SettingsSnap<'_>, hits: &mut Ve
                 ("st_ym", "AuraMusic", "AuraMusic.exe"),
                 ("st_yt", "AuraTube", "AuraTube.exe"),
                 ("st_apk", "AuraAPK (WSA)", "AuraAPK.exe"),
-                ("st_pdf", "AuraPDF Studio", "AuraPDF.exe"),
+                ("st_pdf", "AuraPDF (PdfCraft)", "AuraPDF.exe"),
                 ("st_ap", "AuraPhotos Studio", "AuraPhotos.exe"),
                 ("st_sh", "AuraShot Studio", "AuraShot.exe"),
                 ("st_at", "AuraTasks Monitor", "AuraTasks.exe"),
